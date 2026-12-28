@@ -1,0 +1,31 @@
+[package]
+name = "funga-armillaria"
+description = "WebSocket server and client plugins for funga-stroma."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["actor", "websocket", "transport", "network", "plugin"]
+categories = ["asynchronous", "network-programming"]
+
+[dependencies]
+async-channel.workspace = true
+async-io.workspace = true
+async-lock.workspace = true
+async-tungstenite.workspace = true
+funga-stroma.workspace = true
+futures-lite.workspace = true
+futures-util.workspace = true
+httparse.workspace = true
+parking_lot.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+async-io.workspace = true
+async-tungstenite.workspace = true
+futures-lite.workspace = true
+futures-util.workspace = true
+
+[lints]
+workspace = true

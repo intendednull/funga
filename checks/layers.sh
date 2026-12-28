@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
-for crate in funga-stroma-core funga-stroma-wire funga-stroma funga-xylaria; do
+for crate in funga-stroma-core funga-stroma-wire funga-stroma funga-xylaria funga-armillaria; do
     tree="$(cargo tree --locked -p "$crate" -e normal --prefix none --format '{p}')"
     for no in tokio wasmtime wasmtime-environ winit; do
         if grep -q "^$no " <<<"$tree"; then echo "$crate must not depend on $no"; fail=1; fi
