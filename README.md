@@ -19,6 +19,9 @@ as a WebAssembly module, and a runtime can be stepped by a test, with its own cl
 | [`funga-armillaria`](crates/funga-armillaria) | WebSocket server and outbound client plugins for Stroma |
 | [`funga-xylaria`](crates/funga-xylaria) | supervised child processes and pseudo-terminals as Stroma plugins (Unix) |
 
+**Load only modules you trust for now.** Permissions and limits are there and are being hardened; until this note is
+gone, don't rely on them against a module written to break them.
+
 `modules/` holds small example modules that can also run as plugins of a native program; tests hold the two against each
 other. `apps/` holds applications that drive the libraries. The first is a relay server for a group chat, which passes frames
 on without looking into them. There is no client for it here yet:
