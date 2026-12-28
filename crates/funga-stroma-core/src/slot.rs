@@ -1053,11 +1053,21 @@ mod failed_mailbox_tests {
         let sl_w = saw_live.clone();
         let writer = std::thread::spawn(move || {
             start_w.wait();
-            for i in 0..200_000u64 {
+            // A lock isn't fair: without waiting, the observer could be let in only between two rounds, and see one of the states.
+            let looked = |seen: &AtomicU64| {
+                let (before, since) = (seen.load(Ordering::Relaxed), std::time::Instant::now());
+                while seen.load(Ordering::Relaxed) == before && since.elapsed().as_secs() < 10 {
+                    std::thread::yield_now();
+                }
+            };
+            for i in 0..4_000u64 {
                 core_w.set_status(Status::Failed(format!("fail-{i}")));
+                if i % 100 == 0 {
+                    looked(&sf_w);
+                }
                 core_w.set_status(Status::Ready);
-                if i >= 4_000 && sf_w.load(Ordering::Relaxed) > 0 && sl_w.load(Ordering::Relaxed) > 0 {
-                    break;
+                if i % 100 == 0 {
+                    looked(&sl_w);
                 }
             }
             done_w.store(true, Ordering::Release);
