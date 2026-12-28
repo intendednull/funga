@@ -7,6 +7,7 @@ pub mod erased;
 pub mod faults;
 pub mod func;
 pub mod kind;
+mod names;
 pub mod notify;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin;

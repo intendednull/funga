@@ -8,7 +8,8 @@ use crate::handles::{
     StateSlot, To, ToFamily, WindowHandle,
 };
 use crate::params::{Ask, Ctx, HandedOnMark, HandlerErr, ParamMeta, Ret, RetOutcome, RunInput, StagedLookup, Window};
-use crate::pass::{PassMode, PassNodeMeta, PassTopology};
+use crate::pass::{PassMode, PassNodeMeta};
+use crate::pass_order::{PassOrder, Place};
 use crate::plugin::{ErasedGroupMember, Plugin, Setup, SetupError};
 use crate::v2_wire::{RawKeyRange, RawWindowSpec, WINDOW_MODE_AROUND, WINDOW_MODE_TAIL};
 use funga_stroma_core::chan::event::{EventOverload, EventRecv, EventSub};
@@ -31,7 +32,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::task::Poll;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 const FAMILY_WATCH_BIT: u64 = 1u64 << 63;
@@ -2558,6 +2559,8 @@ struct PassNodeRunner {
     out: NativeOutSlot,
     watches: Vec<NativeWatchEntry>,
     deps: Vec<NativeDepEntry>,
+    /// The scope of its plugin and those above.
+    under: Vec<ScopeId>,
 }
 
 #[allow(dead_code)]
@@ -2590,11 +2593,91 @@ impl ExternalWatch {
     }
 }
 
+/// A watch, by the node that has it and the slot.
+type WatchKey = (u64, u64);
+
+/// Which watches have something new for the driver of the passes, and how to wake it.
+#[derive(Default)]
+struct WatchCalls(Mutex<(BTreeSet<WatchKey>, Option<Waker>)>);
+
+struct WatchWaker {
+    key: WatchKey,
+    calls: Arc<WatchCalls>,
+}
+
+impl Wake for WatchWaker {
+    fn wake(self: Arc<Self>) {
+        let driver = {
+            let mut calls = self.calls.0.lock();
+            calls.0.insert(self.key);
+            calls.1.clone()
+        };
+        if let Some(driver) = driver {
+            driver.wake();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local!(static LOOKS_AT_WATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// How the driver hears of a watched slot that no handler of its own graph writes.
+struct Heard {
+    news: Listener,
+    rebirth: Option<Listener>,
+    waker: Waker,
+}
+
+impl Heard {
+    fn new(key: WatchKey, watch: &ExternalWatch, calls: &Arc<WatchCalls>) -> Self {
+        Self {
+            news: watch.notify.listener_from(0),
+            rebirth: watch.rebirth.as_ref().map(|n| n.listener_from(0)),
+            waker: Waker::from(Arc::new(WatchWaker {
+                key,
+                calls: Arc::clone(calls),
+            })),
+        }
+    }
+
+    fn listeners(&mut self) -> impl Iterator<Item = &mut Listener> {
+        std::iter::once(&mut self.news).chain(self.rebirth.as_mut())
+    }
+
+    /// Whether there was something new since the last time this was asked.
+    fn take_news(&mut self) -> bool {
+        let mut any = false;
+        for l in self.listeners() {
+            // Marked only after a change was seen: one that comes in between is looked at with it.
+            if l.has_changed() {
+                l.mark_seen();
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Call when there is something new. True if there is already.
+    fn arm(&mut self) -> bool {
+        let waker = self.waker.clone();
+        let mut cx = Context::from_waker(&waker);
+        let mut any = false;
+        for l in self.listeners() {
+            any |= l.poll_changed(&mut cx).is_ready();
+        }
+        any
+    }
+}
+
 #[allow(dead_code)]
 struct PassInner {
-    topo: PassTopology,
+    order: PassOrder,
     runners: HashMap<u64, PassNodeRunner>,
-    ext_watches: HashMap<(u64, u64), ExternalWatch>,
+    ext_watches: BTreeMap<WatchKey, ExternalWatch>,
+    /// Watches that are new or gone, or whose slot has got or lost a writer in this graph.
+    to_look_at: BTreeSet<WatchKey>,
+    /// The nodes in and below a scope, for each scope that has some.
+    under_scope: HashMap<ScopeId, BTreeSet<u64>>,
     /// Version of each slot we committed ourselves (prevents redundant re-triggering).
     self_committed: HashMap<u64, u64>,
 }
@@ -2611,15 +2694,53 @@ pub(crate) struct NativePassEngine {
     next_node: AtomicU64,
 }
 
+impl PassInner {
+    fn add_node(&mut self, meta: PassNodeMeta) {
+        let produced = meta.produced_slots.clone();
+        self.order.add_node(meta);
+        self.look_at_watchers(&produced);
+    }
+
+    fn look_at_watchers(&mut self, slots: &[u64]) {
+        for &slot in slots {
+            self.to_look_at
+                .extend(self.order.watchers(slot).map(|node| (node, slot)));
+        }
+    }
+
+    fn remove_node(&mut self, node_id: u64) -> Option<PassNodeRunner> {
+        let produced = self.order.remove_node(node_id);
+        self.look_at_watchers(&produced);
+        let watches = self.ext_watches.range((node_id, 0)..=(node_id, u64::MAX));
+        let watches: Vec<WatchKey> = watches.map(|(&key, _)| key).collect();
+        for key in watches {
+            self.ext_watches.remove(&key);
+            self.to_look_at.insert(key);
+        }
+        let runner = self.runners.remove(&node_id)?;
+        for scope in &runner.under {
+            if let Some(nodes) = self.under_scope.get_mut(scope) {
+                nodes.remove(&node_id);
+                if nodes.is_empty() {
+                    self.under_scope.remove(scope);
+                }
+            }
+        }
+        Some(runner)
+    }
+}
+
 impl NativePassEngine {
     pub(crate) fn new(sys: System) -> Arc<Self> {
         Arc::new(Self {
             sys,
             one_pass: parking_lot::ReentrantMutex::new(()),
             inner: Mutex::new(PassInner {
-                topo: PassTopology::default(),
+                order: PassOrder::default(),
                 runners: HashMap::new(),
-                ext_watches: HashMap::new(),
+                ext_watches: BTreeMap::new(),
+                to_look_at: BTreeSet::new(),
+                under_scope: HashMap::new(),
                 self_committed: HashMap::new(),
             }),
             wake: Notify::new(),
@@ -2653,6 +2774,7 @@ impl NativePassEngine {
             ..runner
         };
         for w in watches {
+            g.to_look_at.insert((node_id, w.slot_id));
             g.ext_watches.insert(
                 (node_id, w.slot_id),
                 ExternalWatch {
@@ -2668,7 +2790,10 @@ impl NativePassEngine {
                 },
             );
         }
-        g.topo.add_node(meta);
+        g.add_node(meta);
+        for &scope in &runner.under {
+            g.under_scope.entry(scope).or_default().insert(node_id);
+        }
         g.runners.insert(node_id, runner);
         drop(g);
         self.wake.notify();
@@ -2676,7 +2801,7 @@ impl NativePassEngine {
 
     fn register_producer_only(&self, node_id: u64, produced_slot: u64) {
         let mut g = self.inner.lock();
-        g.topo.add_node(PassNodeMeta {
+        g.add_node(PassNodeMeta {
             node_id,
             watched_slots: Vec::new(),
             dep_slots: Vec::new(),
@@ -2695,12 +2820,7 @@ impl NativePassEngine {
     }
 
     fn remove_node(&self, node_id: u64) {
-        let removed = {
-            let mut g = self.inner.lock();
-            g.topo.remove_node(node_id);
-            g.ext_watches.retain(|&(nid, _), _| nid != node_id);
-            g.runners.remove(&node_id)
-        };
+        let removed = self.inner.lock().remove_node(node_id);
         if let Some(r) = removed {
             self.end_runner(r);
         }
@@ -2710,19 +2830,12 @@ impl NativePassEngine {
     fn remove_nodes_under_scope(&self, root_scope: ScopeId) {
         let removed: Vec<PassNodeRunner> = {
             let mut g = self.inner.lock();
-            let nids: Vec<u64> = g
-                .runners
-                .iter()
-                .filter(|(_, r)| self.sys.is_scope_descendant(r.rec.scope, root_scope))
-                .map(|(&nid, _)| nid)
-                .collect();
-            let nid_set: HashSet<u64> = nids.iter().copied().collect();
-            g.ext_watches.retain(|(nid, _), _| !nid_set.contains(nid));
-            let mut out = Vec::with_capacity(nids.len());
-            for nid in nids {
-                g.topo.remove_node(nid);
-                if let Some(r) = g.runners.remove(&nid) {
-                    out.push(r);
+            let below: Vec<u64> = g.under_scope.get(&root_scope).into_iter().flatten().copied().collect();
+            let mut out = Vec::with_capacity(below.len());
+            for node_id in below {
+                let scope = g.runners.get(&node_id).map(|r| r.rec.scope);
+                if scope.is_some_and(|s| self.sys.is_scope_descendant(s, root_scope)) {
+                    out.extend(g.remove_node(node_id));
                 }
             }
             out
@@ -2734,12 +2847,12 @@ impl NativePassEngine {
     }
 
     fn add_chain(&self, ids: &[u64]) {
-        self.inner.lock().topo.add_chain(ids);
+        self.inner.lock().order.add_chain(ids);
         self.wake.notify();
     }
 
     fn check_acyclic(&self) -> Result<(), String> {
-        self.inner.lock().topo.ensure_sorted()
+        self.inner.lock().order.sort()
     }
 
     /// Execute one complete in-module synchronous pass starting from a single producer write and
@@ -2765,8 +2878,8 @@ impl NativePassEngine {
                 origin_stage(&self.sys, &mut txn, origin_arc.clone());
             }
             let mut dirty = BTreeSet::new();
-            if g.topo.ensure_sorted().is_ok() {
-                g.topo.seed_dirty(&[origin_slot], &mut dirty);
+            if g.order.sort().is_ok() {
+                g.order.add_watchers(origin_slot, None, &mut dirty);
             }
             // Asked only for somebody who computes from it: the commit compares them once more.
             if !dirty.is_empty() && !origin_is_eq(&origin_arc) {
@@ -2785,10 +2898,13 @@ impl NativePassEngine {
 
     /// Who watches these has run with them.
     fn mark_seen(&self, committed_slots: Vec<u64>) {
-        let committed_set: HashSet<u64> = committed_slots.into_iter().collect();
         let mut g = self.inner.lock();
-        for w in g.ext_watches.values_mut() {
-            if committed_set.contains(&w.slot_id) {
+        let g = &mut *g;
+        for slot in committed_slots {
+            for node_id in g.order.watchers(slot) {
+                let Some(w) = g.ext_watches.get_mut(&(node_id, slot)) else {
+                    continue;
+                };
                 let v_opt = {
                     let _sg = funga_stroma_core::seam::enter_sys(self.sys.sys_key());
                     let _ag = funga_stroma_core::seam::enter_actor(w.actor_id);
@@ -2806,7 +2922,7 @@ impl NativePassEngine {
     pub(crate) fn run_initial_pass_sync(&self) {
         let initial_nodes: Vec<u64> = {
             let mut g = self.inner.lock();
-            if g.topo.ensure_sorted().is_err() {
+            if g.order.sort().is_err() {
                 return;
             }
             let mut init = Vec::new();
@@ -2836,24 +2952,18 @@ impl NativePassEngine {
         if dirty_nodes.is_empty() {
             return;
         }
-        let dirty_set: HashSet<u64> = dirty_nodes.iter().copied().collect();
         let mut txn = funga_stroma_core::WriteTxn::new(0);
         let mut committed_slots = Vec::new();
         let one_pass = self.one_pass.lock();
         {
             let mut g = self.inner.lock();
-            if g.topo.ensure_sorted().is_err() {
+            if g.order.sort().is_err() {
                 return;
             }
             let mut staged = StagedMap {
                 by_slot: HashMap::new(),
             };
-            let mut dirty = BTreeSet::new();
-            for (rank, &nid) in g.topo.topo.iter().enumerate() {
-                if dirty_set.contains(&nid) {
-                    dirty.insert(rank);
-                }
-            }
+            let mut dirty: BTreeSet<Place> = dirty_nodes.iter().filter_map(|&n| g.order.place(n)).collect();
             self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut committed_slots);
         }
         let after = (!txn.is_empty()).then(|| self.sys.commit_writes(txn));
@@ -2869,14 +2979,13 @@ impl NativePassEngine {
     fn drain_dirty_locked(
         &self,
         g: &mut PassInner,
-        dirty: &mut BTreeSet<usize>,
+        dirty: &mut BTreeSet<Place>,
         staged: &mut StagedMap,
         parent_txn: &mut funga_stroma_core::WriteTxn,
         committed_slots: &mut Vec<u64>,
     ) {
-        while let Some(rank) = dirty.pop_first() {
-            let Some(&nid) = g.topo.topo.get(rank) else { continue };
-            let Some(runner) = g.runners.get_mut(&nid) else {
+        while let Some(place) = dirty.pop_first() {
+            let Some(runner) = g.runners.get_mut(&place.node) else {
                 continue;
             };
             let ready = {
@@ -2940,7 +3049,7 @@ impl NativePassEngine {
                                 }
                                 staged.by_slot.insert(sid, arc);
                                 committed_slots.push(sid);
-                                g.topo.mark_downstream(sid, rank, dirty);
+                                g.order.add_watchers(sid, Some(place), dirty);
                             }
                         }
                     }
@@ -2978,14 +3087,18 @@ impl NativePassEngine {
             let mut stopw = rec2.stop.wait();
             let mut wake_l = pass.wake.listener_from(0);
             let mut perm_l: Option<Listener> = sys.perm_notify().map(|n| n.listener_from(0));
-            let mut watch_listeners: HashMap<(u64, u64), Listener> = HashMap::new();
-            let mut rebirth_listeners: HashMap<(u64, u64), Listener> = HashMap::new();
+            let calls = Arc::new(WatchCalls::default());
+            let mut heard: HashMap<WatchKey, Heard> = HashMap::new();
+            // Those of `heard` that do not call at present.
+            let mut silent: BTreeSet<WatchKey> = BTreeSet::new();
+            // Their slot is gone. Asked each time whether there is another one under its name.
+            let mut lost: BTreeSet<WatchKey> = BTreeSet::new();
+            let mut look_at_all = false;
 
             // Initial startup pass: seed any watched slots (internal or external) that already hold
             // a value not yet processed by an earlier `commit_pass_with_txn` call (prevents double-fire).
             let initial_nodes: Vec<u64> = {
                 let mut g = pass.inner.lock();
-                let _ = g.topo.ensure_sorted();
                 let mut init = Vec::new();
                 for w in g.ext_watches.values_mut() {
                     let ver_opt = {
@@ -3007,24 +3120,36 @@ impl NativePassEngine {
             }
 
             loop {
-                // Collect external watched slots, check rebirth rebinding, and detect version changes.
+                // Rebind what was reborn, and find out which watched slots have another version.
                 let changed_nodes = {
                     let mut g = pass.inner.lock();
-                    let ext_ids = g.topo.external_watched_slots();
+                    let g = &mut *g;
+                    let mut keys = std::mem::take(&mut g.to_look_at);
+                    keys.append(&mut calls.0.lock().0);
+                    keys.extend(&lost);
+                    if std::mem::take(&mut look_at_all) {
+                        keys.extend(g.ext_watches.keys());
+                    }
                     let mut ch = Vec::new();
-                    let mut live_keys = HashSet::new();
-                    for (&key, w) in g.ext_watches.iter_mut() {
-                        if !ext_ids.contains(&w.slot_id) {
+                    for key in keys {
+                        #[cfg(test)]
+                        LOOKS_AT_WATCHES.with(|n| n.set(n.get() + 1));
+                        lost.remove(&key);
+                        let watch = g.ext_watches.get_mut(&key);
+                        // What this graph writes itself comes to its watchers in the pass that writes it.
+                        let Some(w) = watch.filter(|w| !g.order.is_produced(w.slot_id)) else {
+                            heard.remove(&key);
+                            silent.remove(&key);
                             continue;
+                        };
+                        let rebound = w.try_rebind();
+                        let entry = heard.entry(key).or_insert_with(|| Heard::new(key, w, &calls));
+                        if rebound {
+                            entry.news = w.notify.listener_from(0);
                         }
-                        live_keys.insert(key);
-                        if let Some(rb) = &w.rebirth {
-                            rebirth_listeners.entry(key).or_insert_with(|| rb.listener_from(0));
-                        }
-                        if w.try_rebind() {
-                            watch_listeners.insert(key, w.notify.listener_from(0));
-                        } else {
-                            watch_listeners.entry(key).or_insert_with(|| w.notify.listener_from(0));
+                        silent.insert(key);
+                        if w.rebind_fn.is_some() && w.core.as_ref().is_some_and(|c| c.is_gone()) {
+                            lost.insert(key);
                         }
                         let ver_opt = {
                             let _sg = funga_stroma_core::seam::enter_sys(sys.sys_key());
@@ -3038,9 +3163,6 @@ impl NativePassEngine {
                             ch.push(w.node_id);
                         }
                     }
-                    // Prune listeners for removed watches
-                    watch_listeners.retain(|k, _| live_keys.contains(k));
-                    rebirth_listeners.retain(|k, _| live_keys.contains(k));
                     ch
                 };
 
@@ -3061,18 +3183,29 @@ impl NativePassEngine {
                     if let Some(pl) = perm_l.as_mut()
                         && pl.poll_changed(cx).is_ready()
                     {
+                        look_at_all = true;
                         return Poll::Ready(());
                     }
-                    for l in watch_listeners.values_mut() {
-                        if l.poll_changed(cx).is_ready() {
+                    {
+                        let mut calls = calls.0.lock();
+                        if !calls.1.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                            calls.1 = Some(cx.waker().clone());
+                        }
+                        if !calls.0.is_empty() {
                             return Poll::Ready(());
                         }
                     }
-                    for l in rebirth_listeners.values_mut() {
-                        if l.poll_changed(cx).is_ready() {
-                            return Poll::Ready(());
-                        }
+                    let mut look_again = |take: fn(&mut Heard) -> bool| {
+                        let mut has_news = |key: &&WatchKey| heard.get_mut(key).is_some_and(take);
+                        let news: Vec<WatchKey> = silent.iter().filter(|k| has_news(k)).copied().collect();
+                        let any = !news.is_empty();
+                        calls.0.lock().0.extend(news);
+                        any
+                    };
+                    if look_again(Heard::take_news) || look_again(Heard::arm) {
+                        return Poll::Ready(());
                     }
+                    silent.clear();
                     Poll::Pending
                 });
                 let wait_any = std::pin::pin!(wait_any);
@@ -4516,6 +4649,7 @@ impl NativeSetupInner {
                 out,
                 watches: reg.watches,
                 deps: reg.deps,
+                under: self.sys.scope_and_ancestors(rec.scope),
             };
             self.pass.register_watch_node(nid, meta, runner);
             self.pass_nodes.push(nid);
@@ -9910,5 +10044,69 @@ pub fn send_dynamic_slot_native_async(kind: String, key_bytes: Vec<u8>, msg_byte
                 Ok(())
             }
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LOOKS_AT_WATCHES;
+    use crate::{Key, Out, Plugin, PluginHandle, Read, Runtime, Setup, SetupError, State, Watch};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone, Default, PartialEq, State)]
+    #[state(name = "scale/Outside@1")]
+    struct Outside(u32);
+
+    #[derive(Debug, Clone, Default, PartialEq, State)]
+    #[state(name = "scale/Own@1", key = Key)]
+    struct Own(u32);
+
+    struct Source;
+    impl Plugin for Source {
+        type Face = Read<Outside>;
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            Ok(s.state_with((), Outside(1)).read_only())
+        }
+    }
+
+    struct Watcher(Read<Outside>);
+    impl Plugin for Watcher {
+        type Face = ();
+        fn build(self, key: Key, s: &mut Setup) -> Result<(), SetupError> {
+            let own = s.state::<Own>(&key);
+            s.actor_to(|o: Watch<Outside>| Out(Own(o.value().0)), (self.0,), own);
+            Ok(())
+        }
+    }
+
+    struct Watchers(Read<Outside>, u64, Arc<Mutex<Vec<PluginHandle>>>);
+    impl Plugin for Watchers {
+        type Face = ();
+        fn build(self, _: Key, s: &mut Setup) -> Result<(), SetupError> {
+            for i in 0..self.1 {
+                let (handle, ()) = s.mount(Watcher(self.0), Key::from(format!("w{i}")))?;
+                self.2.lock().unwrap().push(handle);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_goes_costs_the_same_however_many_watch_the_same_state() {
+        let looks_with = |n: u64| {
+            let rt = Runtime::stepped(1);
+            let (_source, outside) = rt.add(Source, "source").unwrap();
+            let held = Arc::default();
+            let _all = rt.add(Watchers(outside, n, Arc::clone(&held)), "all").unwrap();
+            let _ = rt.run_until_settled(1_000_000);
+            LOOKS_AT_WATCHES.with(|l| l.set(0));
+            for handle in held.lock().unwrap().drain(..) {
+                handle.remove();
+                let _ = rt.run_until_settled(1_000_000);
+            }
+            LOOKS_AT_WATCHES.with(|l| l.get())
+        };
+        let (few, many) = (looks_with(30), looks_with(300));
+        assert!(few > 0 && many <= 11 * few, "{few} looks for 30, {many} for 300");
     }
 }

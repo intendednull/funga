@@ -1,3 +1,8 @@
+# Unreleased
+
+- Mounting and removing many plugins costs about as much for each as for the first: 5,000 with eight slots each mount in under a second instead of half a minute.
+- The stepped runtime takes the same steps for the same seed also when plugins are removed. Recorded traces of such runs may differ from those of 0.1.1.
+
 # 0.1.1
 
 - `funga-stroma-host` uses Wasmtime 50.0.5 or a later 50. Before, it was tied to 50.0.3, which has several known security holes. If you load modules,

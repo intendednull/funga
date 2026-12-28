@@ -10,6 +10,7 @@ use crate::chan::state::{ByteSnapCell, Cause, CellOps, CommitReadGuard, Deferred
 use crate::chan::table::{Table, TableBridge};
 use crate::erased::*;
 use crate::kind::{Bytes, Codec, EventKind, Key, Kind, RequestKind, StateKind};
+use crate::names::{Names, Shaped};
 use crate::notify::{CommitNotify, Flag, Listener, Notify};
 use crate::seam::{Rt, TimerClass};
 use crate::slot::*;
@@ -1328,6 +1329,46 @@ impl Drop for FamilyPin {
     }
 }
 
+fn private_ns(ns: &[u8]) -> Option<&[u8]> {
+    (ns.first() == Some(&PRIVATE_SLOT_NS_TAG)).then_some(ns)
+}
+
+impl Shaped for SlotCore {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn kind(&self) -> &Arc<str> {
+        &self.kind
+    }
+    fn private_ns(&self) -> Option<&[u8]> {
+        private_ns(&self.family_ns)
+    }
+    fn shape_fp(&self) -> u64 {
+        SlotCore::shape_fp(self)
+    }
+    fn is_gone(&self) -> bool {
+        SlotCore::is_gone(self)
+    }
+}
+
+impl Shaped for FamilyIdx {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn kind(&self) -> &Arc<str> {
+        &self.kind
+    }
+    fn private_ns(&self) -> Option<&[u8]> {
+        private_ns(&self.ns)
+    }
+    fn shape_fp(&self) -> u64 {
+        FamilyIdx::shape_fp(self)
+    }
+    fn is_gone(&self) -> bool {
+        false
+    }
+}
+
 impl FamilyIdx {
     /// Whether the family has a row for `key` now.
     pub(crate) fn has_key(&self, key: &[u8]) -> bool {
@@ -1580,15 +1621,23 @@ impl FamilyIdx {
     }
 }
 
+/// The ids of a set from the oldest to the newest. What ends does so in this order, and the stepped runtime
+/// with the same seed always does the same.
+fn in_order(ids: &HashSet<u64>) -> Vec<u64> {
+    let mut ids: Vec<u64> = ids.iter().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Kind, scope and shape of a family that was forgotten.
 type GoneFamily = (Arc<str>, Vec<u8>, u64);
 type Bridge = Arc<dyn Fn(&Arc<SlotCore>) -> Option<Erased> + Send + Sync>;
 
 type ModCoordRing = (VecDeque<SlotId>, HashMap<SlotId, ExportedCoord>);
 type SlotCoordKey = (Arc<str>, Vec<u8>, Vec<u8>);
-type SlotMap = HashMap<SlotCoordKey, Arc<SlotCore>>;
+type SlotMap = Names<SlotCoordKey, SlotCore>;
 type RebirthMap = HashMap<SlotCoordKey, Weak<Notify>>;
-type FamMap = HashMap<(Arc<str>, Vec<u8>), Arc<FamilyIdx>>;
+type FamMap = Names<(Arc<str>, Vec<u8>), FamilyIdx>;
 type NamedTimerMap = HashMap<(ScopeId, String), (u64, Arc<ActorRec>)>;
 
 /// Host permission hook consulted when a native plugin scope opts into host grant gating.
@@ -1625,7 +1674,8 @@ pub struct Sys {
     exported_coords: Mutex<(HashMap<u32, ModCoordRing>, HashMap<SlotId, u32>)>,
     /// Weak rebirth notifiers woken whenever a live exported slot is created or adopted at
     /// `(kind, ns, key)` (`Weak<Notify>` auto-prunes once watchers drop).
-    slot_rebirth: Mutex<RebirthMap>,
+    /// With the size at which those that nobody holds any more are thrown out next.
+    slot_rebirth: Mutex<(RebirthMap, usize)>,
     families: Mutex<FamMap>,
     families_by_id: Mutex<HashMap<FamilyId, Arc<FamilyIdx>>>,
     /// Bounded FIFO tombstone ring of recently removed family IDs (matching `gone_reasons` /
@@ -1900,8 +1950,11 @@ impl System {
     /// Register or fetch the weak rebirth notifier for `(kind, ns, key)` (imports follow the name).
     pub fn slot_rebirth_notify(&self, kind: &str, ns: &[u8], key: &[u8]) -> Arc<Notify> {
         let mut g = self.slot_rebirth.lock();
-        if g.len() >= 64 {
+        let (g, prune_at) = &mut *g;
+        if g.len() >= *prune_at {
             g.retain(|_, w| w.strong_count() > 0);
+            // As many more come before the next time as were gone through this time.
+            *prune_at = (2 * g.len()).max(64);
         }
         let coord = (Arc::<str>::from(kind), ns.to_vec(), key.to_vec());
         if let Some(existing) = g.get(&coord).and_then(|w| w.upgrade()) {
@@ -1915,7 +1968,7 @@ impl System {
     fn notify_slot_rebirth(&self, kind: &Arc<str>, ns: &[u8], key: &[u8]) {
         let coord = (kind.clone(), ns.to_vec(), key.to_vec());
         let n = {
-            let mut g = self.slot_rebirth.lock();
+            let g = &mut self.slot_rebirth.lock().0;
             match g.get(&coord).and_then(|w| w.upgrade()) {
                 Some(n) => Some(n),
                 None => {
@@ -2780,46 +2833,13 @@ impl System {
         if fp == 0 {
             return Ok(());
         }
-        let is_private = ns.first() == Some(&PRIVATE_SLOT_NS_TAG);
-        if is_private {
-            if let Some(fam) = self.lookup_family_scoped(kind, ns) {
-                let existing = fam.shape_fp();
-                if existing != 0 && existing != fp {
-                    return Err(Self::format_shape_fp_mismatch(kind, existing, fp));
-                }
-            }
-            let slots = self.slots.lock();
-            for ((k, sns, _), core) in slots.iter() {
-                if k.as_ref() == kind && sns.as_slice() == ns && !core.is_gone() {
-                    let existing = core.shape_fp();
-                    if existing != 0 && existing != fp {
-                        return Err(Self::format_shape_fp_mismatch(kind, existing, fp));
-                    }
-                }
-            }
-            return Ok(());
+        let private_ns = private_ns(ns);
+        let in_families = self.families.lock().other_shape(kind, private_ns, fp);
+        let existing = in_families.or_else(|| self.slots.lock().other_shape(kind, private_ns, fp));
+        match existing {
+            Some(existing) => Err(Self::format_shape_fp_mismatch(kind, existing, fp)),
+            None => Ok(()),
         }
-        {
-            let fams = self.families.lock();
-            for ((k, fns), fam) in fams.iter() {
-                if k.as_ref() == kind && fns.first() != Some(&PRIVATE_SLOT_NS_TAG) {
-                    let existing = fam.shape_fp();
-                    if existing != 0 && existing != fp {
-                        return Err(Self::format_shape_fp_mismatch(kind, existing, fp));
-                    }
-                }
-            }
-        }
-        let slots = self.slots.lock();
-        for ((k, sns, _), core) in slots.iter() {
-            if k.as_ref() == kind && sns.first() != Some(&PRIVATE_SLOT_NS_TAG) && !core.is_gone() {
-                let existing = core.shape_fp();
-                if existing != 0 && existing != fp {
-                    return Err(Self::format_shape_fp_mismatch(kind, existing, fp));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Record an explicit non-recoverable failure on `scope` (and any non-root parent plugin
@@ -3966,6 +3986,14 @@ impl System {
     /// Per-source bounded diagnostic log of commit-time one-way send failures.
     pub fn commit_send_failure_logs(&self) -> Vec<String> {
         self.commit_send_failure_logs.lock().all()
+    }
+
+    /// `scope` and the scopes above it that there are, from the inside out.
+    #[doc(hidden)]
+    pub fn scope_and_ancestors(&self, scope: ScopeId) -> Vec<ScopeId> {
+        let scopes = self.scopes.lock();
+        let up = |s: &ScopeId| scopes.get(s).and_then(|rec| rec.parent);
+        std::iter::successors(Some(scope), up).take(1024).collect()
     }
 
     pub fn is_scope_descendant(&self, child: ScopeId, ancestor: ScopeId) -> bool {
@@ -6963,7 +6991,7 @@ impl System {
             let (children, actors): (Vec<ScopeId>, Vec<ActorId>) = {
                 let sc = sys.scopes.lock();
                 match sc.get(&scope) {
-                    Some(r) => (r.children.iter().copied().collect(), r.actors.iter().copied().collect()),
+                    Some(r) => (in_order(&r.children), in_order(&r.actors)),
                     None => return rep,
                 }
             };
@@ -7042,7 +7070,7 @@ impl System {
                 .scopes
                 .lock()
                 .get(&scope)
-                .map(|r| r.children.iter().copied().collect())
+                .map(|r| in_order(&r.children))
                 .unwrap_or_default();
             for c in leftover_children {
                 let r = sys.stop_scope(c, true, &reason).await;
@@ -7050,14 +7078,14 @@ impl System {
                 sys.remove_scope(c);
             }
             // Take the slot map out first: removal is then O(1) per slot, not a scan of the scope.
-            let slots: HashMap<u64, Arc<SlotCore>> = {
+            let slots: BTreeMap<u64, Arc<SlotCore>> = {
                 let mut sc = sys.scopes.lock();
                 match sc.get_mut(&scope) {
                     Some(s) => {
                         s.stopped = true;
-                        std::mem::take(&mut s.slots)
+                        std::mem::take(&mut s.slots).into_iter().collect()
                     }
-                    None => HashMap::new(),
+                    None => BTreeMap::new(),
                 }
             };
             sys.cancel_scope_named_timers(scope);
@@ -7150,7 +7178,8 @@ impl System {
     fn leave_families(&self, scope: ScopeId, owned: HashSet<FamilyId>, held: HashSet<FamilyId>) {
         let known = |ids: HashSet<FamilyId>| -> Vec<Arc<FamilyIdx>> {
             let by_id = self.families_by_id.lock();
-            ids.iter().filter_map(|id| by_id.get(id).cloned()).collect()
+            let ids = in_order(&ids).into_iter();
+            ids.filter_map(|id| by_id.get(&id).cloned()).collect()
         };
         for fam in known(owned) {
             self.prune_owned_family(&fam, scope);

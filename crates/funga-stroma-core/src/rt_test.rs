@@ -160,6 +160,7 @@ struct PendingTimer {
 type AwaitHookFn = Arc<dyn Fn(&AwaitPoint) -> CrashAction + Send + Sync>;
 
 struct Shared {
+    /// The ids of the tasks that may run, each once and in order.
     ready: Mutex<Vec<usize>>,
     incoming: Mutex<Vec<(String, BoxFut)>>,
     timers: Mutex<BinaryHeap<std::cmp::Reverse<(u64, u64)>>>, // (deadline, timer id)
@@ -187,6 +188,15 @@ pub struct TestRt {
     sh: Arc<Shared>,
 }
 
+impl Shared {
+    fn set_ready(&self, id: usize) {
+        let mut ready = self.ready.lock();
+        if let Err(place) = ready.binary_search(&id) {
+            ready.insert(place, id);
+        }
+    }
+}
+
 struct TaskWaker {
     id: usize,
     sh: Arc<Shared>,
@@ -194,10 +204,10 @@ struct TaskWaker {
 
 impl Wake for TaskWaker {
     fn wake(self: Arc<Self>) {
-        self.sh.ready.lock().push(self.id);
+        self.sh.set_ready(self.id);
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.sh.ready.lock().push(self.id);
+        self.sh.set_ready(self.id);
     }
 }
 
@@ -593,7 +603,7 @@ impl TestExec {
         for t in new {
             let id = self.tasks.len();
             self.tasks.push(Some(t));
-            self.sh.ready.lock().push(id);
+            self.sh.set_ready(id);
         }
     }
 
@@ -687,14 +697,12 @@ impl TestExec {
         let id = {
             let sh = self.sh.clone();
             let mut r = sh.ready.lock();
-            r.sort_unstable();
-            r.dedup();
             if r.is_empty() {
                 return false;
             }
             let n = r.len() as u64;
             let pick = (rnd % n) as usize;
-            r.swap_remove(pick)
+            r.remove(pick)
         };
         self.steps += 1;
         let now_ns = self.sh.now.load(Ordering::Relaxed);

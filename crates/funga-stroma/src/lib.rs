@@ -31,6 +31,8 @@ mod clock_mark;
 pub mod guest_rt;
 #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
 pub(crate) mod native_rt;
+#[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+mod pass_order;
 #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
 mod state_check;
 
