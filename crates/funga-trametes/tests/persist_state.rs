@@ -166,6 +166,11 @@ fn whatever_makes_a_restore_fail_the_stored_value_stays_and_the_failure_is_told(
         assert!(store.held.put(KEY, stored.clone()).is_stored());
         store.get_fails.store(what == "the store fails", SeqCst);
         let (rt, app) = start(&store, owner);
+        if what == "the owner is gone" {
+            // It could be one that is still being set up, so it is waited for.
+            assert_eq!(app.persist.ready.get().unwrap(), Some(PersistReady::Pending));
+            rt.advance_by(Duration::from_secs(12), 100_000);
+        }
         let told = failure(&app.persist.ready.get().unwrap().unwrap()).is_some();
         set(&rt, &app, 5);
         store.get_fails.store(false, SeqCst);

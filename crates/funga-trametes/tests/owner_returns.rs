@@ -37,6 +37,10 @@ struct Owner {
     has: Option<(u64, &'static str)>,
     /// It takes nothing.
     refuses: bool,
+    /// How long its setup takes between what it owns and the message that takes what is stored.
+    pauses: Duration,
+    /// It has no message that takes what is stored.
+    deaf: bool,
 }
 impl Plugin for Owner {
     type Face = ();
@@ -46,6 +50,10 @@ impl Plugin for Owner {
         if let Some((k, text)) = self.has {
             rows.put(k, Row(text.into()))
                 .map_err(|e| SetupError::new("row", e.to_string(), ""))?;
+        }
+        std::thread::sleep(self.pauses);
+        if self.deaf {
+            return Ok(());
         }
         let edit = s.message::<Edit>(());
         let refuses = self.refuses;
@@ -414,6 +422,63 @@ fn an_owner_that_goes_during_the_restore_is_no_failure() {
         rig.until("back", || rig.look() == all);
         assert_eq!(rig.stored(), all);
     });
+}
+
+/// What an owner has is there before the message that takes what is stored. A restore in between is no failure: it is tried again.
+#[test]
+fn an_owner_that_is_slow_to_come_back_gets_what_is_stored() {
+    let mut rig = Rig::new(Runtime::builder().native_workers(4).build());
+    let all = filled(&rig);
+    for first in 1..4 {
+        rig.owner_goes();
+        rig.until_it_is_noticed_that_nobody_is_there();
+        rig.owner_comes(Owner {
+            first,
+            pauses: Duration::from_millis(600),
+            ..Owner::default()
+        });
+        rig.until("back", || rig.look() == all && rig.restored());
+        assert_eq!(rig.stored(), all);
+    }
+    rig.edit(Edit::Doc(Doc(78)));
+    rig.flush();
+    assert_eq!(rig.stored().0, Some(78), "changes are saved again");
+}
+
+/// It is not tried for ever: after ten seconds it is a failure that can be seen. The next owner gets what is stored all the same.
+#[test]
+fn an_owner_without_the_message_that_takes_what_is_stored_is_a_failure_in_the_end() {
+    let mut rig = Rig::new(Runtime::stepped(3));
+    let all = filled(&rig);
+    rig.owner_goes();
+    rig.until_it_is_noticed_that_nobody_is_there();
+    rig.owner_comes(Owner {
+        deaf: true,
+        ..Owner::default()
+    });
+    rig.pass();
+    // Whoever asks in between, however often, doesn't use up the tries.
+    for _ in 0..100 {
+        for saved in [rig.face.saved_doc, rig.face.saved_rows] {
+            assert!(
+                rig.rt
+                    .block_on(saved.flush.ask(PersistFlush))
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
+    assert_eq!(rig.ready(), [PersistReady::Pending, PersistReady::Pending]);
+    for _ in 0..6 {
+        rig.pass();
+    }
+    assert!(rig.ready().iter().all(|r| r.error().is_some()), "{:?}", rig.ready());
+    assert_eq!(rig.stored(), all);
+    rig.owner_goes();
+    rig.until_it_is_noticed_that_nobody_is_there();
+    rig.owner_comes(Owner::default());
+    rig.until("back", || rig.look() == all && rig.restored());
 }
 
 /// Whoever answers from the state waits for `Restored`, so that must not be said of an owner that has not got what is stored.

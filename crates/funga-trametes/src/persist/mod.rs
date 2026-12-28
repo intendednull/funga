@@ -162,18 +162,37 @@ impl<S: StateKind + Codec> Options<S> {
     }
 }
 
+/// Why the owner has not got what is stored.
+struct NotGiven {
+    error: StoreError,
+    /// Nobody was there to take it, so nobody has refused it either.
+    nobody: bool,
+}
+
+impl From<StoreError> for NotGiven {
+    fn from(error: StoreError) -> Self {
+        Self { error, nobody: false }
+    }
+}
+
+impl From<CallError> for NotGiven {
+    fn from(error: CallError) -> Self {
+        StoreError::from(error).into()
+    }
+}
+
 /// Gives the owner what was stored.
-async fn give<M>(apply: To<M>, message: M) -> Result<(), StoreError>
+async fn give<M>(apply: To<M>, message: M) -> Result<(), NotGiven>
 where
     M: RequestKind + Codec,
     M::Reply: RestoreAnswer,
 {
     let refused = |why: String| StoreError::Backend(format!("what was stored was not taken back: {why}"));
-    let answer = apply
-        .ask(message)
-        .await
-        .map_err(|e: CallError| refused(e.to_string()))?;
-    answer.refusal().map_or(Ok(()), |why| Err(refused(why)))
+    let answer = apply.ask(message).await.map_err(|e: CallError| NotGiven {
+        nobody: matches!(e, CallError::Gone(_) | CallError::Stopped),
+        error: refused(e.to_string()),
+    })?;
+    answer.refusal().map_or(Ok(()), |why| Err(refused(why).into()))
 }
 
 /// Whether the plugin is part of a WebAssembly module, and not of the program that loads modules.
@@ -200,7 +219,22 @@ struct Given<T> {
     to: Option<(OwnerId, bool)>,
     /// The last one to whom it was tried to give it.
     tried: Option<OwnerId>,
+    /// An owner that did not take the message yet, and how often it was looked for.
+    awaited: Option<(OwnerId, u32)>,
     start: T,
+}
+
+impl<T> Given<T> {
+    /// Has it given to `owner` anew after a while. Until then the owner counts as tried, so nobody else asks for it sooner. `false` if
+    /// that was done often enough, or if there is no clock.
+    fn look_again(&mut self, owner: OwnerId, restore: To<RestoreNow>) -> bool {
+        let looks = match self.awaited {
+            Some((awaited, looks)) if awaited == owner => looks + 1,
+            _ => 1,
+        };
+        self.awaited = Some((owner, looks));
+        looks <= LOOKS && funga_stroma::after(AWAIT, LOOK_AFTER, restore, RestoreNow).is_ok()
+    }
 }
 
 impl<T> Clone for Known<T> {
@@ -214,6 +248,7 @@ impl<T: Default> Known<T> {
         Self(Arc::new(Mutex::new(Given {
             to: None,
             tried: None,
+            awaited: None,
             start: T::default(),
         })))
     }
@@ -238,12 +273,17 @@ struct Restore<S, T> {
     known: Known<T>,
     /// Asked for when the owner has gone, because whoever saves then looks for the next one.
     save: To<SaveNow>,
+    /// The restore itself, for when nobody was there to take what is stored.
+    again: To<RestoreNow>,
 }
 
 impl<S: StateKind + Codec, T: Default> Restore<S, T> {
     /// Runs a restore, which is told who the owner is and whether it has the state already, and says whether anything was stored. If there is no
     /// owner, whoever saves is asked to look for the next one.
-    async fn run<F: Future<Output = Result<(bool, T), StoreError>>>(
+    ///
+    /// While a plugin is being set up, others see one of its slots after the other. So an owner may be there and the message that takes
+    /// what is stored not yet: then it is tried again after a while, up to [`LOOKS`] times.
+    async fn run<F: Future<Output = Result<(bool, T), NotGiven>>>(
         &self,
         ready: &mut PersistReady,
         restore: impl FnOnce(OwnerId, bool) -> F,
@@ -276,12 +316,13 @@ impl<S: StateKind + Codec, T: Default> Restore<S, T> {
                 PersistReady::Restored { anything }
             }
             // What the module has is right, and what is stored can only be older. Without knowing it, all is saved again.
-            Err(e) if still_there => {
+            Err(NotGiven { error: e, .. }) if still_there => {
                 funga_stroma::log(&format!("what is stored could not be compared after a restart: {e}"));
                 (known.to, known.start) = (Some((owner, true)), T::default());
                 PersistReady::Restored { anything: true }
             }
-            Err(e) => {
+            Err(NotGiven { nobody: true, .. }) if known.look_again(owner, self.again) => PersistReady::Pending,
+            Err(NotGiven { error: e, .. }) => {
                 // A plugin of the program would be marked as failed for good, also when the next owner has taken what is stored.
                 match self.options.halt && IN_A_MODULE {
                     true => envelope::halt(&e),
@@ -406,6 +447,11 @@ const RETRY: &str = "persist-retry";
 /// The timer for the next look for an owner, and how long it takes.
 const LOOK: &str = "persist-look";
 const LOOK_AFTER: Duration = Duration::from_millis(250);
+/// The timer for an owner that does not take what is stored yet. Another name than [`LOOK`], since whoever saves sets that one at the same
+/// time, and the later of two timers with one name replaces the other.
+const AWAIT: &str = "persist-await";
+/// How often an owner is looked at that does not take what is stored, before that is a failure.
+const LOOKS: u32 = 40;
 
 impl Saver {
     /// The owner whose changes are to be saved now, or why there are none. If there is another owner than the one that was given

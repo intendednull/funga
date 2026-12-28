@@ -2,8 +2,8 @@
 
 use super::family_save::{self, Cursor, FamilySaver, Member, Start, Written, on_change, on_flush, on_save};
 use super::{
-    Known, Options, PersistFace, PersistReady, ReadStored, Restore, RestoreAnswer, Saver, Slots, check_owned, give,
-    largest, on_restore_now,
+    Known, NotGiven, Options, PersistFace, PersistReady, ReadStored, Restore, RestoreAnswer, Saver, Slots, check_owned,
+    give, largest, on_restore_now,
 };
 use crate::envelope::{StoreError, encode_versioned};
 use crate::messages::{KeyQuery, Scan, StoreApi, StoreSync};
@@ -238,7 +238,7 @@ async fn give_all<S, M>(
     apply: To<M>,
     message: impl Fn(Portion<S::Key, S>) -> M,
     members: Vec<(usize, (S::Key, S))>,
-) -> Result<(), StoreError>
+) -> Result<(), NotGiven>
 where
     S: Member,
     M: RequestKind + Codec,
@@ -252,7 +252,7 @@ where
         let had_some = last && any_left(family, &earlier).await;
         if family.owner() != Some(owner) {
             // The next one begins with the first portion.
-            return Err(StoreError::Backend("the owner of the family has gone".into()));
+            return Err(StoreError::Backend("the owner of the family has gone".into()).into());
         }
         if !last {
             earlier.extend(members.iter().map(|(key, _)| key.clone()));
@@ -263,7 +263,8 @@ where
                 "with the last portion of what was stored the owner removed all that was left of the earlier ones: it has to add each \
                  portion to them, and to clear what it had before only if `Portion::first` is set"
                     .into(),
-            ));
+            )
+            .into());
         }
     }
     Ok(())
@@ -334,6 +335,7 @@ where
             options: self.options,
             known,
             save: slots.save,
+            again: slots.restore,
         });
         let read = RestoreConfig {
             prefix: self.prefix,

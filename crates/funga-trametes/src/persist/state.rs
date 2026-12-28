@@ -229,6 +229,7 @@ where
             options: self.options,
             known,
             save: slots.save,
+            again: slots.restore,
         });
         let read = RestoreConfig {
             key: self.key,
