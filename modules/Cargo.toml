@@ -1,7 +1,28 @@
 # Test and example modules. A workspace of its own, because a module is built with other settings than a program.
 [workspace]
 resolver = "3"
-members = ["clock", "make-call", "read-state", "use-timer", "watch-family"]
+members = [
+    "clock",
+    "make-call",
+    "read-state",
+    "use-timer",
+    "watch-family",
+    "test-deadline-only",
+    "test-decline",
+    "test-do",
+    "test-dual-pass",
+    "test-dual-writer",
+    "test-facts-reader",
+    "test-family-isolation",
+    "test-family-windows",
+    "test-group-borrow",
+    "test-hand-on",
+    "test-runtime-types",
+    "test-runtime-v1",
+    "test-runtime-v2",
+    "test-setup-err",
+    "test-timers",
+]
 
 [workspace.package]
 edition = "2024"

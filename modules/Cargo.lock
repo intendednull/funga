@@ -270,6 +270,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-deadline-only"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-decline"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-do"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-dual-pass"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-dual-writer"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-facts-reader"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-family-isolation"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-runtime-types",
+]
+
+[[package]]
+name = "test-family-windows"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-group-borrow"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-hand-on"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-runtime-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-runtime-v1"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-runtime-types",
+]
+
+[[package]]
+name = "test-runtime-v2"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-runtime-types",
+]
+
+[[package]]
+name = "test-setup-err"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-timers"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

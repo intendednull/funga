@@ -1,0 +1,20 @@
+[package]
+name = "engine-tests"
+description = "The host with another engine than Wasmtime. A crate of its own, so that the other tests see the host as it is by default."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+funga-stroma.workspace = true
+funga-stroma-core.workspace = true
+funga-stroma-host = { workspace = true, features = ["custom-engine"] }
+
+[dev-dependencies]
+parking_lot.workspace = true
+module-tests = { path = "../modules" }
+
+[lints]
+workspace = true

@@ -6,4 +6,5 @@ for profile in release ordinary; do
     CARGO_TARGET_DIR=target/modules cargo build --locked --profile "$profile" --manifest-path modules/Cargo.toml --target wasm32-unknown-unknown
 done
 cargo test --locked -p module-tests
+cargo test --locked -p engine-tests
 STROMA_MODULES="$PWD/target/modules/wasm32-unknown-unknown/ordinary" cargo test --locked -p module-tests --test both_ways

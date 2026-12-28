@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::disallowed_macros)]
 
 pub mod real;
+pub mod steps;
 pub mod synthetic;
 
 use funga_stroma::{Codec, Key, Plugin, Read, RequestKind, Runtime, Setup, SetupError, StateData, StateKind, To};
@@ -139,13 +140,23 @@ impl Rig {
     }
 }
 
-/// The file that `checks/modules.sh` built for the example `name`.
-pub fn wasm(name: &str) -> Vec<u8> {
-    let dir = std::env::var_os("STROMA_MODULES").map_or_else(
+/// The directory where built `.wasm` modules live (`STROMA_MODULES`, or `target/modules/.../release`).
+pub fn wasm_dir() -> PathBuf {
+    std::env::var_os("STROMA_MODULES").map_or_else(
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/modules/wasm32-unknown-unknown/release"),
         PathBuf::from,
-    );
-    let file = dir.join(format!("example_{}.wasm", name.replace('-', "_")));
+    )
+}
+
+/// The file that `checks/modules.sh` built for `name` (either `test-*` or an example module).
+pub fn wasm(name: &str) -> Vec<u8> {
+    let dir = wasm_dir();
+    let stem = name.replace('-', "_");
+    let file = if name.starts_with("test-") {
+        dir.join(format!("{stem}.wasm"))
+    } else {
+        dir.join(format!("example_{stem}.wasm"))
+    };
     std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}. checks/modules.sh builds it", file.display()))
 }
 

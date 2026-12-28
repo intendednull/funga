@@ -11,6 +11,7 @@ publish = false
 funga-stroma.workspace = true
 funga-stroma-core.workspace = true
 funga-stroma-host.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 example-clock = { path = "../../modules/clock" }
@@ -18,6 +19,8 @@ example-make-call = { path = "../../modules/make-call" }
 example-read-state = { path = "../../modules/read-state" }
 example-use-timer = { path = "../../modules/use-timer" }
 example-watch-family = { path = "../../modules/watch-family" }
+test-runtime-types = { path = "../../modules/test-runtime-types" }
+test-timers = { path = "../../modules/test-timers" }
 
 [lints]
 workspace = true
