@@ -408,13 +408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "test-scoped-timers"
-version = "0.0.0"
-dependencies = [
- "funga-stroma",
-]
-
-[[package]]
 name = "test-setup-err"
 version = "0.0.0"
 dependencies = [

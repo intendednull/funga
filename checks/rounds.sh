@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 rounds="${1:-20}" failed=0
 CARGO_TARGET_DIR=target/modules cargo build --locked --release --manifest-path modules/Cargo.toml --target wasm32-unknown-unknown
-tests=(cargo test --locked -q -p funga-stroma-core -p funga-stroma -p funga-stroma-host -p module-tests --tests)
+tests=(cargo test --locked -q -p funga-stroma-core -p funga-stroma -p funga-stroma-host -p funga-xylaria -p module-tests --tests)
 "${tests[@]}" --no-run
 for round in $(seq "$rounds"); do
     "${tests[@]}" -- --skip compile_fail || { failed=$((failed + 1)); echo "round $round failed"; }

@@ -26,7 +26,6 @@ members = [
     "test-runtime-types",
     "test-runtime-v1",
     "test-runtime-v2",
-    "test-scoped-timers",
     "test-setup-err",
     "test-timers",
 ]

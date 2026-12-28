@@ -8,7 +8,7 @@ use funga_stroma_host::module::{LoadOpts, ModStatus};
 use funga_stroma_host::wt::{WtConfig, engine as wt_engine};
 use module_tests::wasm;
 use std::time::Duration;
-use test_scoped_timers::{
+use test_timers::{
     ArmPaths, ArmPathsFired, ArmPathsGo, ScopedTimerArm, ScopedTimerFired, ScopedWatchFired, ScopedWatchPoke,
     TwoScopedTimers, TwoWatchScopedTimers,
 };
@@ -124,18 +124,18 @@ fn named_timers_belong_to_their_plugin_on_every_arming_path() {
         let host = core.loader.clone().expect("loader").host;
         let eng = wt_engine(WtConfig::deterministic()).expect("wt engine");
         let arr = Arrangement::for_runtime(&rt);
-        let bytes = wasm("test-scoped-timers");
+        let bytes = wasm("test-timers");
         let loaded = host
             .load(
                 &bytes,
                 &eng,
                 &arr,
                 LoadOpts {
-                    name: Some("scoped-timers".into()),
+                    name: Some("timers".into()),
                     ..Default::default()
                 },
             )
-            .expect("load test-scoped-timers");
+            .expect("load test-timers");
         let mut running = false;
         for _ in 0..400 {
             if matches!(loaded.m.status(), ModStatus::Running) {
@@ -145,12 +145,12 @@ fn named_timers_belong_to_their_plugin_on_every_arming_path() {
             let _ = rt.run_until_settled(2_000);
             let _ = rt.advance_by(Duration::from_millis(5), 2_000);
         }
-        assert!(running, "test-scoped-timers did not start: {:?}", loaded.m.status());
+        assert!(running, "test-timers did not start: {:?}", loaded.m.status());
         struct Bridge;
         impl Plugin for Bridge {
             type Face = Faces;
             fn build(self, _k: Key, s: &mut Setup) -> Result<Faces, SetupError> {
-                const M: &str = "scoped-timers";
+                const M: &str = "timers";
                 Ok(Faces {
                     arm: s.import_message_from::<ScopedTimerArm>(M, ()),
                     fired: s.import_state_from::<ScopedTimerFired>(M, ()),

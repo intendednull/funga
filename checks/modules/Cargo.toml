@@ -24,7 +24,6 @@ test-contract = { path = "../../modules/test-contract" }
 test-diamond = { path = "../../modules/test-diamond" }
 test-group-types = { path = "../../modules/test-group-types" }
 test-runtime-types = { path = "../../modules/test-runtime-types" }
-test-scoped-timers = { path = "../../modules/test-scoped-timers" }
 test-timers = { path = "../../modules/test-timers" }
 trybuild.workspace = true
 

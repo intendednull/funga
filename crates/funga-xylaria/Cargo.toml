@@ -1,0 +1,26 @@
+[package]
+name = "funga-xylaria"
+description = "Supervised child processes and pseudo-terminals as funga-stroma plugins (Unix)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["actor", "process", "pty", "terminal", "plugin"]
+categories = ["asynchronous", "os::unix-apis"]
+
+[target.'cfg(unix)'.dependencies]
+async-channel.workspace = true
+async-io.workspace = true
+async-process.workspace = true
+base64.workspace = true
+blocking.workspace = true
+funga-stroma.workspace = true
+futures-lite.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
+rustix-openpty.workspace = true
+
+[lints]
+workspace = true

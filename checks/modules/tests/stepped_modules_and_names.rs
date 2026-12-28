@@ -9,18 +9,26 @@ use funga_stroma_core::seam::RuntimeHostAccess;
 use funga_stroma_core::slot::Visibility;
 use funga_stroma_host::core_plugins::{CoreFace, CorePlugins};
 use funga_stroma_host::decl::DeclDiff;
-use funga_stroma_host::manager::{Arrangement, Loaded};
+use funga_stroma_host::manager::{Arrangement, Loaded, StagedModule};
 use funga_stroma_host::module::{Host, LoadOpts, ModRestart, ModShared, ModStatus, UnloadReport};
 use funga_stroma_host::native;
 use funga_stroma_host::perm::Dir;
-use funga_stroma_host::wt::{Interrupt, WtConfig, WtEngine, engine as wt_engine, ticker_wt};
+use funga_stroma_host::wt::{Interrupt, WtConfig, engine as wt_engine, ticker_wt};
 use module_tests::synthetic::{build_hijack_wasm, build_opening_wasm, build_strictly_opening_wasm};
 use module_tests::test_net::TestNetworkHub;
 use module_tests::wasm;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, OnceLock};
 use std::time::Duration;
 use test_peer::{BundleSum, PeerCmd, PeerState};
+
+fn peer_staged() -> &'static StagedModule {
+    static STAGED: OnceLock<StagedModule> = OnceLock::new();
+    STAGED.get_or_init(|| {
+        let eng = wt_engine(WtConfig::deterministic()).expect("deterministic wasmtime engine");
+        StagedModule::compile(&wasm("test-peer"), &eng).expect("compile test-peer")
+    })
+}
 
 fn ask_peer_stepped(rt: &mut TestRuntime, kind: &str, cmd: &PeerCmd) -> Result<String, CallError> {
     let req = native::req(rt.host_system(), kind, &[]).expect("peer req slot");
@@ -54,7 +62,6 @@ fn setup_stepped_peer_rt(
     funga_stroma::PluginHandle,
     CoreFace,
     Option<funga_stroma::PluginHandle>,
-    Arc<WtEngine>,
     Arrangement,
     Loaded,
 ) {
@@ -70,13 +77,10 @@ fn setup_stepped_peer_rt(
     host.grants()
         .grant(peer_name, "net/Recv@1", Dir::Subscribe, None, "net-test");
 
-    let eng = wt_engine(WtConfig::deterministic()).expect("deterministic wasmtime engine");
     let arr = Arrangement::for_runtime(&rt);
-    let bytes = wasm("test-peer");
     let loaded = host
-        .load(
-            &bytes,
-            &eng,
+        .load_staged(
+            peer_staged(),
             &arr,
             LoadOpts {
                 name: Some(peer_name.into()),
@@ -104,7 +108,7 @@ fn setup_stepped_peer_rt(
         host.decl_diffs(&loaded.m)
     );
     assert!(host.decl_diffs(&loaded.m).is_empty());
-    (rt, h_core, core, h_net, eng, arr, loaded)
+    (rt, h_core, core, h_net, arr, loaded)
 }
 
 fn unload_stepped(rt: &mut TestRuntime, host: &Host, m: &Arc<ModShared>) -> UnloadReport {
@@ -118,7 +122,7 @@ fn unload_stepped(rt: &mut TestRuntime, host: &Host, m: &Arc<ModShared>) -> Unlo
 #[test]
 fn stepped_runtime_serves_random_and_log_deterministically() {
     let run_once = |rng_seed: u64| -> (String, String, Vec<(String, String)>, u64) {
-        let (mut rt, h_core, core, _h_net, _eng, _arr, loaded) = setup_stepped_peer_rt(101, rng_seed, None, "alpha");
+        let (mut rt, h_core, core, _h_net, _arr, loaded) = setup_stepped_peer_rt(101, rng_seed, None, "alpha");
         let host = core.loader.as_ref().unwrap().host.clone();
         let log_history = core.log.as_ref().unwrap().history;
 
@@ -200,11 +204,9 @@ fn loader_assigned_names_isolate_duplicate_module_binaries() {
     let eng = wt_engine(WtConfig::deterministic()).expect("engine");
     let arr = Arrangement::for_runtime(&rt);
 
-    let peer_bytes = wasm("test-peer");
     let m_alpha = host
-        .load(
-            &peer_bytes,
-            &eng,
+        .load_staged(
+            peer_staged(),
             &arr,
             LoadOpts {
                 name: Some("alpha".into()),
@@ -213,9 +215,8 @@ fn loader_assigned_names_isolate_duplicate_module_binaries() {
         )
         .expect("load as alpha");
     let m_beta = host
-        .load(
-            &peer_bytes,
-            &eng,
+        .load_staged(
+            peer_staged(),
             &arr,
             LoadOpts {
                 name: Some("beta".into()),
@@ -283,11 +284,11 @@ struct LockstepResult {
 fn run_lockstep_scenario(seed: u64) -> LockstepResult {
     let hub = TestNetworkHub::new();
 
-    let (mut rt_a, h_core_a, core_a, h_net_a, _ea, _aa, mod_a) =
+    let (mut rt_a, h_core_a, core_a, h_net_a, _aa, mod_a) =
         setup_stepped_peer_rt(seed.wrapping_add(1), seed.wrapping_add(11), Some(&hub), "client-a");
-    let (mut rt_r, h_core_r, core_r, h_net_r, _er, _ar, mod_r) =
+    let (mut rt_r, h_core_r, core_r, h_net_r, _ar, mod_r) =
         setup_stepped_peer_rt(seed.wrapping_add(2), seed.wrapping_add(22), Some(&hub), "relay");
-    let (mut rt_b, h_core_b, core_b, h_net_b, _eb, _ab, mod_b) =
+    let (mut rt_b, h_core_b, core_b, h_net_b, _ab, mod_b) =
         setup_stepped_peer_rt(seed.wrapping_add(3), seed.wrapping_add(33), Some(&hub), "client-b");
 
     // Advance relay's virtual clock independently by 50ms.
@@ -428,7 +429,7 @@ fn multi_runtime_lockstep_network_simulation_replays_deterministically() {
     );
 
     // Infinite spin on a stepped runtime hits SettleOutcome::BudgetExceeded cleanly.
-    let (mut rt_spin, h_core, core, _hn, _e, _a, mod_spin) = setup_stepped_peer_rt(55, 55, None, "spinner");
+    let (mut rt_spin, h_core, core, _hn, _a, mod_spin) = setup_stepped_peer_rt(55, 55, None, "spinner");
     let host = core.loader.as_ref().unwrap().host.clone();
     let req = native::req(rt_spin.host_system(), "spinner/Cmd@1", &[]).unwrap();
     let _rx = req
@@ -581,7 +582,7 @@ fn declared_vs_actual_check_catches_all_four_mismatch_kinds() {
 
 #[test]
 fn module_input_bundle_supports_fourteen_named_fields() {
-    let (mut rt_w, h_core, core, _hn, _e, _a, loaded) = setup_stepped_peer_rt(506, 506, None, "bundle-wasm");
+    let (mut rt_w, h_core, core, _hn, _a, loaded) = setup_stepped_peer_rt(506, 506, None, "bundle-wasm");
     let host = core.loader.as_ref().unwrap().host.clone();
 
     let s0 = read_bundle_sum(&rt_w, "bundle-wasm/BundleSum@1");

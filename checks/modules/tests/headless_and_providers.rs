@@ -394,7 +394,7 @@ fn derived_declarations_exclude_private_slots_and_version_kinds() {
         "test-peer",
         "test-group-service",
         "test-group-caller",
-        "test-scoped-timers",
+        "test-timers",
     ] {
         let bytes = wasm(mod_name);
         let raw_decl = extract(&bytes).unwrap_or_else(|e| panic!("{mod_name}: extract failed: {e}"));
