@@ -1,6 +1,6 @@
 [package]
 name = "funga-stroma-wire"
-description = "The format in which a funga-stroma module says what it is, needs and offers, and its reader."
+description = "Shared codecs, ordered keys, shape fingerprints and module declarations for funga-stroma."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

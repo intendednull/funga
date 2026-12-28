@@ -13,6 +13,7 @@ default = []
 browser-rt = []
 
 [dependencies]
+funga-stroma-wire.workspace = true
 async-task.workspace = true
 parking_lot.workspace = true
 

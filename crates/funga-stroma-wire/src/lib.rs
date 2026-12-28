@@ -1,9 +1,21 @@
-//! Module declaration (`"stroma-decl"`), WASM binary validator, permission-prompt
+//! Shared data types, codecs, module declaration (`"stroma-decl"`), WASM binary validator, permission-prompt
 //! builder, and linear-memory capper for this interface.
 //!
 //! - Default features (`[]`): no external dependencies (`wasm32` guest-clean).
 //! - Feature `reader`: enables JSON declaration parsing (`ModuleDecl`, `read_v2_module`,
 //!   `build_permission_prompt`) shared by native Wasmtime hosts and `wasm32` browser hosts.
+
+mod codec;
+mod errors;
+mod key;
+mod kind;
+mod sort;
+
+pub use codec::*;
+pub use errors::*;
+pub use key::*;
+pub use kind::*;
+pub use sort::*;
 
 /// Custom section name for module declarations.
 pub const DECL_SECTION_V2: &str = "stroma-decl";

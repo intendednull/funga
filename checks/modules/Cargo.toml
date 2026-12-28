@@ -16,6 +16,7 @@ test-peer = { path = "../../modules/test-peer" }
 test-perm-types = { path = "../../modules/test-perm-types" }
 
 [dev-dependencies]
+wasmtime.workspace = true
 example-clock = { path = "../../modules/clock" }
 example-make-call = { path = "../../modules/make-call" }
 example-read-state = { path = "../../modules/read-state" }

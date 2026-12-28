@@ -786,6 +786,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "async-task",
  "crossbeam-deque",
+ "funga-stroma-wire",
  "parking_lot",
  "trybuild",
 ]
@@ -1165,6 +1166,7 @@ dependencies = [
  "test-timers",
  "trybuild",
  "wasmparser 0.263.0",
+ "wasmtime",
 ]
 
 [[package]]

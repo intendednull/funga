@@ -102,6 +102,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "async-task",
  "crossbeam-deque",
+ "funga-stroma-wire",
  "parking_lot",
 ]
 
@@ -321,6 +322,13 @@ version = "0.0.0"
 dependencies = [
  "funga-stroma",
  "test-abi-types",
+]
+
+[[package]]
+name = "test-codec"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
 ]
 
 [[package]]
