@@ -101,7 +101,7 @@ pub fn end_session(sid: u32, expected_leader_start_time: Option<u64>, grace: Dur
     #[cfg(not(target_os = "linux"))]
     {
         let _ = expected_leader_start_time;
-        unix_other::end_session_unix(sid, grace)
+        unix_other::end_session_unix(sid, grace, rustix::process::Signal::HUP)
     }
 }
 
@@ -111,7 +111,7 @@ pub fn end_session(sid: u32, expected_leader_start_time: Option<u64>, grace: Dur
 /// Reaches further than [`end_session`]: on Linux also its descendants that made sessions of their
 /// own (for example detached subshells), and whatever runs in those sessions. A process that left
 /// both the session and the parent chain before the call (`setsid` and its parent gone) is not
-/// found. On other Unix systems it is [`end_session`].
+/// found. On other Unix systems it reaches as far as [`end_session`], with `SIGTERM` first.
 ///
 /// Nothing foreign is signalled even if pids are used again meanwhile. (One case cannot be told apart from
 /// outside, for a caller that does not hold the child: before the call its session had emptied, a stranger
@@ -135,8 +135,8 @@ pub(crate) fn end_tree_then(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = after_first;
-        end_session(pid, expected_start_time, grace)
+        let _ = (after_first, expected_start_time);
+        unix_other::end_session_unix(pid, grace, rustix::process::Signal::TERM)
     }
 }
 
@@ -884,7 +884,7 @@ mod unix_other {
         read_single_lstart(pid).as_deref() == Some(expected_lstart)
     }
 
-    pub(super) fn end_session_unix(target_sid: u32, grace: Duration) -> EndSessionReport {
+    pub(super) fn end_session_unix(target_sid: u32, grace: Duration, first: Signal) -> EndSessionReport {
         if target_sid <= 1 {
             return EndSessionReport {
                 refused: true,
@@ -907,12 +907,12 @@ mod unix_other {
             return EndSessionReport::default();
         }
 
-        let mut hup_pids: BTreeSet<u32> = BTreeSet::new();
+        let mut asked_pids: BTreeSet<u32> = BTreeSet::new();
         for (&pid, lstart) in &known {
-            let hup = send_verified_unix(pid, target_sid, lstart, Signal::HUP);
+            let asked = send_verified_unix(pid, target_sid, lstart, first);
             let cont = send_verified_unix(pid, target_sid, lstart, Signal::CONT);
-            if hup || cont {
-                hup_pids.insert(pid);
+            if asked || cont {
+                asked_pids.insert(pid);
             }
         }
 
@@ -923,7 +923,7 @@ mod unix_other {
                 .any(|(&pid, lstart)| still_member_alive(pid, target_sid, lstart));
             if !any_alive {
                 return EndSessionReport {
-                    hup_sent: hup_pids.len(),
+                    hup_sent: asked_pids.len(),
                     kill_sent: 0,
                     still_alive: Vec::new(),
                     refused: false,
@@ -969,7 +969,7 @@ mod unix_other {
             .collect();
 
         EndSessionReport {
-            hup_sent: hup_pids.len(),
+            hup_sent: asked_pids.len(),
             kill_sent: kill_pids.len(),
             still_alive,
             refused: false,
