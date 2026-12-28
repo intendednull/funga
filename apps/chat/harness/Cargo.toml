@@ -1,0 +1,29 @@
+[package]
+name = "chat-harness"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "chat-driver"
+path = "src/bin/chat-driver.rs"
+
+[features]
+default = []
+faults = ["funga-stroma/faults", "funga-stroma-host/faults", "chat-relay/faults"]
+
+[dependencies]
+chat-crypto-core = { path = "../crypto-core", features = ["symbolic-wire"] }
+chat-proto = { path = "../proto", features = ["symbolic-wire"] }
+chat-relay = { path = "../relay" }
+funga-stroma.workspace = true
+funga-stroma-host.workspace = true
+funga-trametes.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

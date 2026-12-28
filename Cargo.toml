@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/chat/*", "checks/engine", "checks/modules", "checks/renamed"]
-exclude = ["modules"]
+exclude = ["apps/chat/modules", "modules"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"

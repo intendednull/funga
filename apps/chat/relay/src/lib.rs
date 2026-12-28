@@ -6,10 +6,18 @@
 //! - Reads only envelope metadata (`v`, `room`, `dst`, `src`, `class`), never `sealed_body`.
 //! - Forwards frames to `dst` if connected, else drops them; holds nothing across frames or restarts.
 
-use chat_proto::{Envelope, FrameClass, PROTOCOL_VERSION, PeerId, RoomId};
+use chat_proto::{
+    DEFAULT_QB, DEFAULT_QD, DEFAULT_QR, Envelope, FrameClass, MAX_FRAME_BYTES, PROTOCOL_VERSION, PeerId, RoomId,
+};
 use funga_stroma::{
-    Codec, Config, Emit, Event, EventRead, Face, In, Key, Message, Plugin, PluginHandle, Read, Reply, Runtime, Setup,
-    SetupError, State, To,
+    Codec, Config, Emit, Event, EventRead, Face, In, Key, Message, Plugin, PluginHandle, Queue, Read, Reply, Runtime,
+    Setup, SetupError, State, To,
+};
+
+/// Queue limits for `relay/Inbound@1` derived from the relay's per-class capacities and max frame size.
+const RELAY_INBOUND_QUEUE: Queue = Queue {
+    places: DEFAULT_QR + DEFAULT_QD + DEFAULT_QB,
+    bytes: (DEFAULT_QR + DEFAULT_QD + DEFAULT_QB) * MAX_FRAME_BYTES,
 };
 use std::collections::BTreeSet;
 
@@ -72,7 +80,7 @@ pub enum RelayForwardOutcome {
 
 /// Inbound frame arriving over `conn_peer`'s relay connection (`relay/Inbound@1`).
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "relay/Inbound@1", key = (), reply = RelayForwardOutcome)]
+#[message(name = "relay/Inbound@1", key = (), reply = RelayForwardOutcome, queue = RELAY_INBOUND_QUEUE)]
 pub struct RelayInbound {
     pub conn_peer: PeerId,
     pub envelope: Envelope,

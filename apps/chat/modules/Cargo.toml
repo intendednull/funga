@@ -1,0 +1,58 @@
+# Chat WebAssembly modules. A workspace of its own, because a module is built with other settings than a program.
+[workspace]
+resolver = "3"
+members = [
+    "room",
+    "snoop",
+    "crypto",
+    "recorder",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+funga-stroma = { path = "../../../crates/funga-stroma" }
+funga-trametes = { path = "../../../crates/funga-trametes" }
+chat-proto = { path = "../proto" }
+chat-crypto-core = { path = "../crypto-core" }
+
+# Library code does not panic: what can fail returns an error.
+[workspace.lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+disallowed_macros = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+# `strip = true` would also take the section in which a module says what it needs, and then no host loads it.
+strip = "debuginfo"
+
+# Compile pure-Rust crypto primitives for speed rather than size.
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+[profile.release.package.x25519-dalek]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.chat-crypto-core]
+opt-level = 3

@@ -21,7 +21,7 @@ mod ws;
 use chat_proto::{Envelope, FrameClass, PeerId, RoomId};
 use chat_relay::{RelayConfig, RelayConnect, RelayDisconnect, RelayFace, RelayInbound, RelayOutbound, assemble_relay};
 use chat_wire::{WireMsg, read_msg, write_msg};
-use funga_stroma::{Codec, In, Key, Local, Plugin, Runtime, Setup, SetupError, local_with};
+use funga_stroma::{CallError, Codec, In, Key, Local, Plugin, Runtime, Setup, SetupError, local_with};
 use parking_lot::{Condvar, Mutex};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
@@ -324,9 +324,11 @@ fn serve_conn(shared: Arc<Shared>, stream: TcpStream) {
     }
     let connect = shared.face.connect;
     let (r2, p2) = (room.clone(), peer.clone());
-    let _ = shared
-        .rt
-        .block_on(async move { connect.ask(RelayConnect { room: r2, peer: p2 }).await });
+    let _ = shared.rt.block_on(async move {
+        if let Ok(fut) = connect.start_ask(RelayConnect { room: r2, peer: p2 }).await {
+            let _ = fut.await;
+        }
+    });
 
     // Writer: drains highest-priority class (`rel > disp > bulk`), 1 frame in service at a time.
     let writer_out = out.clone();
@@ -364,10 +366,18 @@ fn serve_conn(shared: Arc<Shared>, stream: TcpStream) {
                     shared.dropped_wrong_room.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let _ = shared.face.inbound.try_send(RelayInbound {
+                let inbound = shared.face.inbound;
+                let msg = RelayInbound {
                     conn_peer: peer.clone(),
                     envelope,
-                });
+                };
+                match shared.rt.block_on(inbound.send(msg)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(CallError::Gone(_) | CallError::Stopped)) | Err(_) => break,
+                    Ok(Err(e)) => {
+                        eprintln!("relay: dropping inbound frame from `{peer}`: {e}");
+                    }
+                }
             }
             Ok(Some(WireMsg::Hello { .. })) => {
                 eprintln!("relay: second Hello on one connection from `{peer}`; ignoring it");
@@ -393,9 +403,11 @@ fn serve_conn(shared: Arc<Shared>, stream: TcpStream) {
     };
     if still_mine {
         let disconnect = shared.face.disconnect;
-        let _ = shared
-            .rt
-            .block_on(async move { disconnect.ask(RelayDisconnect { room, peer }).await });
+        let _ = shared.rt.block_on(async move {
+            if let Ok(fut) = disconnect.start_ask(RelayDisconnect { room, peer }).await {
+                let _ = fut.await;
+            }
+        });
     }
 }
 

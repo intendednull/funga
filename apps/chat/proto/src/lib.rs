@@ -22,7 +22,7 @@ pub use crypto::{
     ShownDisplayState, ShownParentState, WireCheckBulkCap, WireCheckRelCap, WireRecvRaw, WireSendRaw,
 };
 
-use funga_stroma::{Codec, DecodeError, Event, Key, Message, State};
+use funga_stroma::{Codec, DecodeError, Event, Key, Message, Queue, State};
 use std::collections::BTreeMap;
 
 /// Current wire protocol version (1).
@@ -55,6 +55,22 @@ pub const DEFAULT_QD: usize = 16;
 pub const DEFAULT_QB: usize = 32;
 pub const DEFAULT_CHARGE_CONST: u64 = 65_536;
 pub const DEFAULT_LOG_ENTRY_MAX: usize = 4_096;
+/// Largest wire frame payload accepted by the protocol (`4 MiB`: covers a full `Events` frame of
+/// `MAX_EVENTS_PER_FRAME` x `MAX_TEXT_BYTES` plus headers, proofs, and HPKE/CBOR overhead).
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Largest chunk, file-slice, or crypto-bridge message (`DEFAULT_CHUNK_MAX` + 64 KiB headroom for
+/// Merkle proofs, AEAD tags, headers, and metadata).
+pub const MAX_CHUNK_MSG_BYTES: usize = (DEFAULT_CHUNK_MAX as usize) + 64 * 1024;
+/// Explicit queue limits for frame-carrying native slots (`DEFAULT_QR` places x `MAX_FRAME_BYTES`).
+pub const FRAME_QUEUE: Queue = Queue {
+    places: DEFAULT_QR,
+    bytes: DEFAULT_QR * MAX_FRAME_BYTES,
+};
+/// Explicit queue limits for chunk/file-slice native slots (`DEFAULT_QB` places x `MAX_CHUNK_MSG_BYTES`).
+pub const CHUNK_QUEUE: Queue = Queue {
+    places: DEFAULT_QB,
+    bytes: DEFAULT_QB * MAX_CHUNK_MSG_BYTES,
+};
 /// Per-instance cap on concurrently open file saves and reads.
 pub const MAX_OPEN_SAVES_PER_ROOM: usize = 4;
 pub const MAX_OPEN_READS_PER_ROOM: usize = 8;
@@ -459,7 +475,7 @@ pub enum NetSendOutcome {
 
 /// Outbound frame request to the granted network provider (`net/SendFrame@1`, keyed by instance name).
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "net/SendFrame@1", key = String, reply = NetSendOutcome)]
+#[message(name = "net/SendFrame@1", key = String, reply = NetSendOutcome, queue = FRAME_QUEUE)]
 pub struct NetSendFrame {
     pub v: u16,
     pub room: RoomId,
@@ -634,7 +650,7 @@ pub struct FileSaveOpenReq {
 
 /// Write a bounded verified chunk (`data.len() <= CHUNK_MAX`) to an opaque caller-bound save handle (`fileio/SaveWrite@2`, keyed by instance name).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
-#[message(name = "fileio/SaveWrite@2", key = String, reply = Result<(), String>)]
+#[message(name = "fileio/SaveWrite@2", key = String, reply = Result<(), String>, queue = CHUNK_QUEUE)]
 pub struct FileSaveWriteReq {
     pub handle: String,
     pub offset: u64,

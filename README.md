@@ -24,8 +24,9 @@ as a WebAssembly module, and a runtime can be stepped by a test, with its own cl
 gone, don't rely on them against a module written to break them.
 
 `modules/` holds small example modules that can also run as plugins of a native program; tests hold the two against each
-other. `apps/` holds applications that drive the libraries. The first is a relay server for a group chat, which passes frames
-on without looking into them. There is no client for it here yet:
+other. `apps/` holds applications that drive the libraries. The first is a [group chat](apps/chat), encrypted between its members: its
+rules and its cryptography run as WebAssembly modules, tests break its network and crash its modules, and a relay server passes frames
+on without looking into them. The cryptography has not been audited, and there is no user interface yet. The relay runs with
 
     cargo run -p chat-relay-server -- --listen 127.0.0.1:0
 

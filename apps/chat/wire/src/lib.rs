@@ -12,7 +12,7 @@ use funga_stroma::Codec;
 use std::io::{self, Read, Write};
 
 /// Largest accepted message: 64 KiB of text plus a full `Events` frame of 32 events, with headroom.
-pub const MAX_WIRE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_WIRE_BYTES: usize = chat_proto::MAX_FRAME_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Codec)]
 pub enum WireMsg {

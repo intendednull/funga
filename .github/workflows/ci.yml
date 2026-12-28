@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [lint, test, modules, timing, package]
+        check: [lint, test, modules, chat, timing, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:

@@ -2,7 +2,9 @@
 //!
 //! Private keys and unshown plaintext never cross `PublicInfo@1` or `DebugState@1`.
 
-use crate::{Envelope, Event, EventBody, EventHdr, EventId, EventKind, FrameBody, NetSendOutcome, PeerId, RoomId};
+use crate::{
+    Envelope, Event, EventBody, EventHdr, EventId, EventKind, FRAME_QUEUE, FrameBody, NetSendOutcome, PeerId, RoomId,
+};
 use funga_stroma::{Codec, Event as EventDerive, Message, State};
 use std::collections::BTreeMap;
 
@@ -183,7 +185,7 @@ pub struct DisplayRow {
 
 /// Raw outbound wire frame handed from `"crypto"` to the host transport (`wire/SendRaw@1`).
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "wire/SendRaw@1", key = (), reply = NetSendOutcome)]
+#[message(name = "wire/SendRaw@1", key = (), reply = NetSendOutcome, queue = FRAME_QUEUE)]
 pub struct WireSendRaw {
     pub env: Envelope,
 }

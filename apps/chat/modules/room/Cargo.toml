@@ -1,0 +1,17 @@
+[package]
+name = "chat-room"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chat-proto.workspace = true
+funga-stroma.workspace = true
+funga-trametes.workspace = true
+
+[lints]
+workspace = true

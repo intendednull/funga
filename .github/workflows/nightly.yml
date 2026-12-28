@@ -49,6 +49,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: checks/rounds.sh 20
 
+  # Crash sweeps of the chat modules across many seeds.
+  chat-sweeps:
+    name: chat crash sweeps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build chat modules
+        run: CARGO_TARGET_DIR=target/chat-modules cargo build --locked --release --manifest-path apps/chat/modules/Cargo.toml --target wasm32-unknown-unknown
+      - name: Run crash sweeps with many seeds
+        env:
+          CHAT_SWEEP_SEEDS: 8
+        run: |
+          cargo test --locked -p chat-harness --test encrypted_crash_sweeps
+          cargo test --locked -p chat-harness --test attachments_and_presence -- --exact test_two_restart_await_sweep_all_awaiting_handlers
+
   faults:
     name: stepped faults
     runs-on: ubuntu-24.04

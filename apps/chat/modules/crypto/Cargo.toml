@@ -1,0 +1,24 @@
+[package]
+name = "chat-crypto"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# Test only: the readable stand-in for the cipher.
+symbolic-wire = ["chat-proto/symbolic-wire", "chat-crypto-core/symbolic-wire"]
+
+[dependencies]
+chat-crypto-core.workspace = true
+chat-proto.workspace = true
+funga-stroma.workspace = true
+funga-trametes.workspace = true
+zeroize = { version = "1.8", default-features = false }
+
+[lints]
+workspace = true
