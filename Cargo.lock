@@ -1155,8 +1155,10 @@ dependencies = [
  "proptest",
  "test-abi-types",
  "test-contract",
+ "test-data-types",
  "test-diamond",
  "test-group-types",
+ "test-ops-types",
  "test-peer",
  "test-perm-types",
  "test-runtime-types",
@@ -1702,6 +1704,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-data-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-diamond"
 version = "0.0.0"
 dependencies = [
@@ -1710,6 +1719,13 @@ dependencies = [
 
 [[package]]
 name = "test-group-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-ops-types"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",

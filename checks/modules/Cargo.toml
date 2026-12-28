@@ -24,8 +24,10 @@ example-watch-family = { path = "../../modules/watch-family" }
 proptest.workspace = true
 test-abi-types = { path = "../../modules/test-abi-types" }
 test-contract = { path = "../../modules/test-contract" }
+test-data-types = { path = "../../modules/test-data-types" }
 test-diamond = { path = "../../modules/test-diamond" }
 test-group-types = { path = "../../modules/test-group-types" }
+test-ops-types = { path = "../../modules/test-ops-types" }
 test-runtime-types = { path = "../../modules/test-runtime-types" }
 test-timers = { path = "../../modules/test-timers" }
 trybuild.workspace = true

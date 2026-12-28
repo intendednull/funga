@@ -331,6 +331,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-data-path"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-data-types",
+]
+
+[[package]]
+name = "test-data-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-deadline-only"
 version = "0.0.0"
 dependencies = [
@@ -370,6 +385,22 @@ name = "test-dual-writer"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+]
+
+[[package]]
+name = "test-exporter-v1"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-ops-types",
+]
+
+[[package]]
+name = "test-exporter-v2"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-ops-types",
 ]
 
 [[package]]
@@ -418,6 +449,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-group-local-bad"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-data-types",
+]
+
+[[package]]
 name = "test-group-service"
 version = "0.0.0"
 dependencies = [
@@ -440,6 +479,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-hostile"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-ops-types",
+]
+
+[[package]]
+name = "test-importer"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-ops-types",
+]
+
+[[package]]
 name = "test-log-flood"
 version = "0.0.0"
 dependencies = [
@@ -452,6 +507,21 @@ name = "test-old-facts"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+]
+
+[[package]]
+name = "test-ops-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-optional-export"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-data-types",
 ]
 
 [[package]]
@@ -493,6 +563,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-runtime-ops"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-ops-types",
+]
+
+[[package]]
 name = "test-runtime-types"
 version = "0.0.0"
 dependencies = [
@@ -520,6 +598,22 @@ name = "test-setup-err"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+]
+
+[[package]]
+name = "test-shape-bad-exporter"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-data-types",
+]
+
+[[package]]
+name = "test-shape-bad-importer"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-data-types",
 ]
 
 [[package]]
