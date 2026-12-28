@@ -91,6 +91,12 @@ impl<M: Send + 'static> Inner<M> {
             );
             unsaid -= 1;
         }
+        #[cfg(feature = "faults")]
+        if unsaid > 0
+            && let Some(c) = sys.ledger.faults.get()
+        {
+            c.record_many(crate::faults::Issue::CommitLost, &self.to, why.to_string(), unsaid);
+        }
         sys.commit_send_failures.fetch_add(unsaid, Ordering::Relaxed);
     }
 }

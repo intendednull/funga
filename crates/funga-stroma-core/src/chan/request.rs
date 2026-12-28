@@ -4,6 +4,8 @@
 //! (no reply) are reported through the send result, the per-sender drop counter, and the
 //! channel's dead-letter log.
 use crate::chan::state::Cause;
+#[cfg(feature = "faults")]
+use crate::faults::{Fault, Injector, Issue};
 use crate::notify::{Listener, Notify};
 use crate::seam::Instant;
 pub use funga_stroma_wire::{CallError, Refusal, RefusalReason};
@@ -361,6 +363,8 @@ impl std::fmt::Debug for StripedCounter {
 /// or dropped.
 #[derive(Debug)]
 pub struct Ledger {
+    #[cfg(feature = "faults")]
+    pub faults: std::sync::OnceLock<Injector>,
     pub submitted: StripedCounter,
     pub answered: StripedCounter,
     pub failed: StripedCounter,
@@ -396,6 +400,8 @@ impl Default for Ledger {
 impl Ledger {
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "faults")]
+            faults: std::sync::OnceLock::new(),
             submitted: StripedCounter::new(0),
             answered: StripedCounter::new(0),
             failed: StripedCounter::new(0),
@@ -425,6 +431,7 @@ impl Ledger {
             silent,
             send_seq,
             tell_dropped,
+            ..
         } = self;
         LedgerSnapshot {
             submitted: submitted.load(Ordering::Relaxed),
@@ -678,6 +685,10 @@ impl Reservations {
 }
 
 pub struct Mailbox<Q, R> {
+    #[cfg(feature = "faults")]
+    pub(crate) kind: std::sync::OnceLock<Arc<str>>,
+    #[cfg(feature = "faults")]
+    held: AtomicBool,
     /// Itself, for requests with a limit to tell when it is over.
     me: Weak<Mailbox<Q, R>>,
     q: Mutex<MailQueue<Q, R>>,
@@ -741,8 +752,62 @@ impl Drop for SpaceWaiterGuard<'_> {
 }
 
 impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
+    #[cfg(feature = "faults")]
+    fn injection(&self, accepts: impl Fn(Fault) -> bool) -> Option<Fault> {
+        self.ledger.faults.get()?.hit(self.kind.get()?, accepts)
+    }
+
+    // Leave the envelope in the queue so removal and expiry see the real request.
+    #[cfg(feature = "faults")]
+    fn admitted(&self, e: &mut Envelope<Q, R>, first: bool) {
+        let Some(control) = self.ledger.faults.get() else {
+            return;
+        };
+        let Some(sys) = control.system.upgrade() else { return };
+        if first
+            && !self.held.load(Ordering::Relaxed)
+            && let Some(Fault::Queued(delay)) = self.injection(|f| matches!(f, Fault::Queued(_)))
+        {
+            self.held.store(true, Ordering::Relaxed);
+            let mailbox = self.me.clone();
+            let wait = sys.rt.sleep(delay);
+            sys.rt.spawn("release queue", async move {
+                wait.await;
+                if let Some(mb) = mailbox.upgrade() {
+                    mb.held.store(false, Ordering::Relaxed);
+                    mb.notify.notify();
+                }
+            });
+        }
+        if e.reply.is_some()
+            && let Some(Fault::Answer(delay)) = self.injection(|f| matches!(f, Fault::Answer(_)))
+            && let Some(tx) = e.reply.take()
+        {
+            let watch = tx.watch();
+            let weak = control.system.clone();
+            e.reply = Some(ReplyTx::from_fn(
+                Box::new(move |answer| {
+                    if let Some(sys) = weak.upgrade() {
+                        let wait = sys.rt.sleep(delay);
+                        sys.rt.spawn("late answer", async move {
+                            wait.await;
+                            tx.send(answer);
+                        });
+                    } else {
+                        tx.send(answer);
+                    }
+                }),
+                watch,
+            ));
+        }
+    }
+
     pub fn new(cap: usize, strategy: Overload, ledger: Arc<Ledger>) -> Arc<Self> {
         Arc::new_cyclic(|me| Mailbox {
+            #[cfg(feature = "faults")]
+            kind: std::sync::OnceLock::new(),
+            #[cfg(feature = "faults")]
+            held: AtomicBool::new(false),
             me: me.clone(),
             q: Mutex::new(MailQueue {
                 q: VecDeque::new(),
@@ -847,11 +912,16 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
     /// (active-turn reservation), obeying the per-sender (`25%`) and total uncommitted (`50%`) shares.
     /// Does not bump refusal counters when fewer than `want` places are free; call [`Self::note_refused_full`]
     /// only when an actual guest send hits `0` available places.
-    /// The refusal check runs before `self.q.lock()` as a fast path; [`Self::commit_reserved_inner`]
+    /// The refusal check runs before `self.q.lock()` as a fast path; `commit_reserved_inner`
     /// re-checks under `self.q.lock()` and releases the reserved place before refusing.
     pub fn reserve_places(&self, sender_id: u64, want: usize) -> Result<usize, CallError> {
         if let Some(why) = self.refusal() {
             return Err(why);
+        }
+        // A guest receives its synchronous send credits on entry to a turn.
+        #[cfg(feature = "faults")]
+        if want != 0 && self.injection(|f| f == Fault::Full).is_some() {
+            return Ok(0);
         }
         if want == 0 {
             return Ok(0);
@@ -912,7 +982,7 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
     /// Reserve one slot for a staged one-way `tell` inside a `WriteTxn`.
     /// Returns `Err(CallError::Full)` immediately if the mailbox is full or this sender has
     /// reached its per-sender reservation share (`reserve_share_pct`, min 1 slot).
-    /// The refusal check runs before `self.q.lock()` as a fast path; [`Self::commit_reserved_inner`]
+    /// The refusal check runs before `self.q.lock()` as a fast path; `commit_reserved_inner`
     /// re-checks under `self.q.lock()` and releases the reserved place before refusing.
     pub fn reserve_slot(self: &Arc<Self>, sender_id: u64) -> Result<MailPermit<Q, R>, CallError> {
         if let Some(why) = self.refusal() {
@@ -926,6 +996,12 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
         let strat = self.strategy();
         let mut mq = self.q.lock();
         let held = mq.reserved_by_sender.held(sender_id);
+        #[cfg(feature = "faults")]
+        if self.injection(|f| f == Fault::Full).is_some() {
+            drop(mq);
+            self.note_refused_full();
+            return Err(CallError::Full);
+        }
         if held >= max_per_sender || mq.reserved_total >= max_total {
             drop(mq);
             self.stats.refused_full.fetch_add(1, Ordering::Relaxed);
@@ -1055,6 +1131,8 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
             if e.seq == 0 && mb.track_seq.load(Ordering::Relaxed) {
                 e.seq = mb.ledger.next_send_seq();
             }
+            #[cfg(feature = "faults")]
+            mb.admitted(&mut e, mq.q.is_empty());
             mb.do_charge(&e);
             mq.q.push_back(e);
             let d = mq.q.len() as u64;
@@ -1157,6 +1235,10 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
             drop(mq);
             return Err((Box::new(e), Some(why)));
         }
+        #[cfg(feature = "faults")]
+        if !waiting && self.injection(|f| f == Fault::Full).is_some() {
+            return Err((Box::new(e), None));
+        }
         if strat == Overload::NewestPerKey
             && let Some(k) = e.key
             && let Some(p) = mq.q.iter().position(|x| x.key == Some(k))
@@ -1198,6 +1280,8 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
         if e.seq == 0 && self.track_seq.load(Ordering::Relaxed) {
             e.seq = self.ledger.next_send_seq();
         }
+        #[cfg(feature = "faults")]
+        self.admitted(&mut e, mq.q.is_empty());
         self.do_charge(&e);
         mq.q.push_back(e);
         let d = mq.q.len() as u64;
@@ -1234,6 +1318,29 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
             ledger: &self.ledger,
             env: Some(e),
         };
+        #[cfg(feature = "faults")]
+        if self.refusal().is_none()
+            && let Some(f) = self.injection(|f| matches!(f, Fault::Wait(_) | Fault::Full))
+            && let Some(sys) = self.ledger.faults.get().and_then(|c| c.system.upgrade())
+        {
+            let delay = match f {
+                Fault::Wait(d) => d,
+                _ => std::time::Duration::from_millis(1),
+            };
+            let mut wait = sys.rt.sleep(delay);
+            drop(sys);
+            let mut space = self.space.listener();
+            std::future::poll_fn(|cx| {
+                if wait.as_mut().poll(cx).is_ready() || self.refusal().is_some() {
+                    return Poll::Ready(());
+                }
+                if space.poll_changed(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            })
+            .await;
+        }
         loop {
             let mut l = self.space.listener();
             let Some(e) = pending.env.take() else {
@@ -1269,7 +1376,11 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
 
     /// Work on the queue with no expired request at its head. Those found there are answered (their
     /// asker has its `Deadline` already) and their places are free, after the lock is given back.
-    fn at_head<T>(&self, f: impl FnOnce(&mut MailQueue<Q, R>) -> T) -> T {
+    fn at_head<T: Default>(&self, f: impl FnOnce(&mut MailQueue<Q, R>) -> T) -> T {
+        #[cfg(feature = "faults")]
+        if self.held.load(Ordering::Relaxed) {
+            return T::default();
+        }
         let mut over = Vec::new();
         let out = {
             let mut mq = self.q.lock();
@@ -1366,6 +1477,10 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
 
     /// Drain every currently waiting envelope in FIFO order (for `Batch<M>` handlers).
     pub fn try_recv_all(&self) -> Vec<Envelope<Q, R>> {
+        #[cfg(feature = "faults")]
+        if self.held.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let mut all: Vec<_> = self.q.lock().q.drain(..).collect();
         if !all.is_empty() {
             for e in &all {
@@ -1420,6 +1535,12 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
     }
     /// A message taken out of the queue unhandled: its asker is told, or a one-way message is written down.
     fn undelivered(&self, e: Envelope<Q, R>, why: CallError, now: Instant) {
+        #[cfg(feature = "faults")]
+        if e.reply.is_none()
+            && let (Some(f), Some(kind)) = (self.ledger.faults.get(), self.kind.get())
+        {
+            f.record(Issue::Discarded, kind, why.to_string());
+        }
         self.uncharge(&e);
         match e.reply {
             Some(tx) => tx.send(Err(why)),

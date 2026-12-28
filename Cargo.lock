@@ -701,6 +701,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-counter"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "example-make-call"
 version = "0.0.0"
 dependencies = [
@@ -827,6 +834,17 @@ dependencies = [
  "serde_json",
  "wasmparser 0.263.0",
  "wat",
+]
+
+[[package]]
+name = "funga-trametes"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "async-channel",
+ "funga-stroma",
+ "rustix",
+ "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1145,6 +1163,7 @@ name = "module-tests"
 version = "0.0.0"
 dependencies = [
  "example-clock",
+ "example-counter",
  "example-make-call",
  "example-read-state",
  "example-use-timer",
@@ -1152,6 +1171,7 @@ dependencies = [
  "funga-stroma",
  "funga-stroma-core",
  "funga-stroma-host",
+ "funga-trametes",
  "parking_lot",
  "proptest",
  "test-abi-types",
@@ -1160,9 +1180,11 @@ dependencies = [
  "test-diamond",
  "test-group-types",
  "test-ops-types",
+ "test-owner",
  "test-peer",
  "test-perm-types",
  "test-runtime-types",
+ "test-store",
  "test-timers",
  "trybuild",
  "wasmparser 0.263.0",
@@ -1734,6 +1756,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-owner"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-peer"
 version = "0.0.0"
 dependencies = [
@@ -1745,6 +1774,7 @@ name = "test-perm-types"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+ "funga-trametes",
 ]
 
 [[package]]
@@ -1752,6 +1782,14 @@ name = "test-runtime-types"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+]
+
+[[package]]
+name = "test-store"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "funga-trametes",
 ]
 
 [[package]]

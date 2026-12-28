@@ -130,9 +130,10 @@ macro_rules! impl_all {
             common_body!($($p),*);
         }
         #[allow(non_snake_case, unused_variables, clippy::too_many_arguments)]
-        impl<'a, F, R, Fut0, Fut, I: Trigger + 'a, $($p: Param + 'a),*> AsyncActorFnAt<'a, fn(I, $($p,)*) -> R> for F
-        where F: Send + 'static + FnMut(I, $($p),*) -> Fut0 + FnMut(I::Item<'a>, $($p::Item<'a>),*) -> Fut,
-              Fut0: Future<Output = R>, Fut: Future<Output = R> + Send + 'a,
+        impl<'a, F, R, Fut, I: Trigger + 'a, $($p: Param + 'a),*> AsyncActorFnAt<'a, fn(I, $($p,)*) -> R> for F
+        // Not `FnMut(I, ..) -> Fut0` beside the other `FnMut`: rustdoc 1.98 panics on two of them with different outputs.
+        where F: AsyncShape<fn(I, $($p,)*) -> R, Ret = R, St = (I::State, $($p::State,)*)> + FnMut(I::Item<'a>, $($p::Item<'a>),*) -> Fut,
+              Fut: Future<Output = R> + Send + 'a,
         {
             type Fut = Fut;
             fn call_at(&'a mut self, st: &'a mut Self::St, cx: &'a CallCx<'a>) -> Option<Fut> {
@@ -161,9 +162,10 @@ macro_rules! impl_all {
             common_body!($($p),*);
         }
         #[allow(non_snake_case, unused_variables, clippy::too_many_arguments)]
-        impl<'a, 'x, S: 'static, F, R, Fut0, Fut, I: Trigger + 'a, $($p: Param + 'a),*> AsyncGroupFnAt<'a, S, fn(&'x mut S, I, $($p,)*) -> R> for F
-        where F: Send + 'static + FnMut(&'x mut S, I, $($p),*) -> Fut0 + FnMut(&'a mut S, I::Item<'a>, $($p::Item<'a>),*) -> Fut,
-              Fut0: Future<Output = R>, Fut: Future<Output = R> + Send + 'a,
+        impl<'a, 'x, S: 'static, F, R, Fut, I: Trigger + 'a, $($p: Param + 'a),*> AsyncGroupFnAt<'a, S, fn(&'x mut S, I, $($p,)*) -> R> for F
+        where F: AsyncGroupShape<S, fn(&'x mut S, I, $($p,)*) -> R, Ret = R, St = (I::State, $($p::State,)*)>
+                + FnMut(&'a mut S, I::Item<'a>, $($p::Item<'a>),*) -> Fut,
+              Fut: Future<Output = R> + Send + 'a,
         {
             type Fut = Fut;
             fn call_at(&'a mut self, s: &'a mut S, st: &'a mut Self::St, cx: &'a CallCx<'a>) -> Option<Fut> {

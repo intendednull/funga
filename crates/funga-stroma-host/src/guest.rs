@@ -651,6 +651,29 @@ impl PendingReply {
         }
     }
     pub(crate) fn finish(mut self, res: Result<ReplyBody, CallError>) {
+        #[cfg(feature = "faults")]
+        if let Self::OneWay {
+            settlement,
+            trigger_core: Some(slot),
+            ..
+        }
+        | Self::Many {
+            oneway: settlement,
+            trigger_core: Some(slot),
+            ..
+        } = &self
+            && settlement.count > 0
+            && let Some(c) = settlement.ledger.faults.get()
+        {
+            match &res {
+                Ok(_) => c.recovered(slot),
+                Err(e) => {
+                    for _ in 0..settlement.count {
+                        c.failed(slot, e);
+                    }
+                }
+            }
+        }
         match &mut self {
             PendingReply::One { reply, .. } => {
                 if let Some(r) = reply.take() {
@@ -801,6 +824,9 @@ pub(crate) struct BatchRefusal {
 ///
 /// Exposes no public fields or methods.
 pub struct HostState {
+    // Asynchronous refusals belong to a turn, which may still roll back.
+    #[cfg(feature = "faults")]
+    full_targets: BTreeMap<u32, BTreeSet<String>>,
     pub(crate) m: Arc<ModShared>,
     pub(crate) scope: ScopeId,
     pub(crate) handles: BTreeMap<u32, Handle>,
@@ -874,6 +900,8 @@ impl HostState {
             .iter()
             .any(|n| n.need() == "core/Now@1" && n.dir() == "service");
         HostState {
+            #[cfg(feature = "faults")]
+            full_targets: BTreeMap::new(),
             m,
             scope,
             handles: BTreeMap::new(),
@@ -2001,6 +2029,8 @@ impl HostState {
     }
 
     pub(crate) fn abort_pending_turn(&mut self, actor_id: u32) {
+        #[cfg(feature = "faults")]
+        self.full_targets.remove(&actor_id);
         let Some(pt) = self.pending_turns.remove(&actor_id) else {
             return;
         };
@@ -6136,6 +6166,8 @@ impl HostState {
         p2: &mut Phase2BatchState,
     ) -> Result<(), BatchRefusal> {
         let default_actor = p2.default_actor;
+        #[cfg(feature = "faults")]
+        let mut committed_here = false;
         let allow_direct = !p2.has_setup_ops;
         // While the guest's setup is applied its slots exist without their servers.
         let _building = p2.has_setup_ops.then(|| self.m.sys.note_building());
@@ -6955,6 +6987,21 @@ impl HostState {
                     }
                 }
                 OpRef::ActorTurnDone { actor_id, committed } => {
+                    #[cfg(feature = "faults")]
+                    if let Some(c) = self.m.sys.ledger.faults.get() {
+                        committed_here |= committed;
+                        if let Some(targets) = self.full_targets.remove(&actor_id)
+                            && committed
+                        {
+                            for target in targets {
+                                c.record(
+                                    funga_stroma::faults::Issue::PassedFull,
+                                    &target,
+                                    self.m.name.to_string(),
+                                );
+                            }
+                        }
+                    }
                     if let Some(q) = p2.turn_direct_queue.get_mut(&actor_id) {
                         let _ = q.pop_front();
                     }
@@ -7169,6 +7216,19 @@ impl HostState {
                     self.halted_failed = Some(clamped.to_string());
                 }
                 OpRef::NoteSendFull { handle, count } => {
+                    // The guest appends synchronous refusal counts after its turn records.
+                    #[cfg(feature = "faults")]
+                    if committed_here
+                        && count > 0
+                        && let Some(c) = self.m.sys.ledger.faults.get()
+                        && let Some(hd) = self.handle(handle)
+                    {
+                        c.record(
+                            funga_stroma::faults::Issue::PassedFull,
+                            &hd.core.kind,
+                            self.m.name.to_string(),
+                        );
+                    }
                     if self.m.caps.trust_guest_telemetry {
                         if let Some(hd) = self.handle(handle)
                             && let Erased::Req(req) = &hd.erased
@@ -7406,6 +7466,13 @@ impl HostState {
                 );
             }
             Err(e) => {
+                #[cfg(feature = "faults")]
+                if e == CallError::Full && actor_id != 0 && self.m.sys.ledger.faults.get().is_some() {
+                    self.full_targets
+                        .entry(actor_id)
+                        .or_default()
+                        .insert(hd.core.kind.to_string());
+                }
                 self.m.budget.release(&self.m, charge);
                 self.insert_immediate_reply(
                     call_id,
@@ -7602,7 +7669,16 @@ impl HostState {
                     },
                 );
             }
-            Err(e) => reply_err(self, e),
+            Err(e) => {
+                #[cfg(feature = "faults")]
+                if e == CallError::Full && actor_id != 0 && self.m.sys.ledger.faults.get().is_some() {
+                    self.full_targets
+                        .entry(actor_id)
+                        .or_default()
+                        .insert(core.kind.to_string());
+                }
+                reply_err(self, e)
+            }
         }
     }
 

@@ -5,7 +5,7 @@
 use funga_stroma::facts::{
     ActorFactsReq, ActorFactsState, ClockFacts, CrashTraceReq, HealthPing, HealthState, LogEntry, LogHistory,
     ModuleFactsReq, ModuleFactsState, ModuleStatusReq, NowReq, RandomBytesReq, SlotFactsReq, SlotFactsState,
-    StoreStats, SupervisionCmd, SupervisionState, TimeReq, WallNowReq,
+    SupervisionCmd, SupervisionState, TimeReq, WallNowReq,
 };
 use funga_stroma::{
     ActorEnding, CallError, Codec, Ctx, Emit, FamilySlot, In, Key, Kind, Message, Plugin, Read, RefusalReason, Reply,
@@ -16,6 +16,7 @@ use funga_stroma_host::manager::{Arrangement, StagedModule};
 use funga_stroma_host::module::{Host, LoadOpts, ModRestart, ModShared, ModStatus};
 use funga_stroma_host::perm::{Dir, Grants, RateLimit, UserOnlyPolicy};
 use funga_stroma_host::wt::{WtConfig, WtEngine, engine as wt_engine};
+use funga_trametes::StoreStats;
 use module_tests::real::TestHostEnv;
 use module_tests::synthetic::build_single_clock_import_wasm;
 use module_tests::wasm;

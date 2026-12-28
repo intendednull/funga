@@ -10,6 +10,7 @@ keywords = ["actor", "runtime", "wasm", "plugin"]
 categories = ["asynchronous", "concurrency", "wasm"]
 
 [features]
+faults = ["funga-stroma-core?/faults"]
 default = []
 # The host's side also when built for wasm32, for a host that runs in a browser. Modules leave it off.
 host = ["dep:funga-stroma-core", "dep:parking_lot"]

@@ -610,6 +610,15 @@ fn library_crates_never_read_process_env_config() {
                     stack.push(ep);
                 } else if ep.extension().is_some_and(|e| e == "rs") {
                     let src = std::fs::read_to_string(&ep).expect("read .rs");
+                    // `sweep` drives tests and is not in a program's build. It takes the run to repeat
+                    // from the variable that a failed run prints.
+                    if ep.ends_with("funga-stroma/src/faults.rs") {
+                        assert_eq!(
+                            src.matches("std::env::var(\"STROMA_REPLAY\")").count(),
+                            src.matches("std::env::var").count()
+                        );
+                        continue;
+                    }
                     assert!(
                         !src.contains("std::env::var"),
                         "forbidden process-env config read found in {}",

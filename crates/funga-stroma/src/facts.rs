@@ -328,31 +328,6 @@ pub enum SupervisionCmd {
     GetState,
 }
 
-// Store Operational Facts (`store/Stats@1`)
-
-/// Operational and latency statistics published by a storage plugin (`store/Stats@1`).
-///
-/// Keyed by the storage plugin mount key (e.g. `"main"` or `()`) so slow or failing store
-/// operations are visible to diagnostic modules.
-#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
-#[state(name = "store/Stats@1")]
-pub struct StoreStats {
-    pub ops: u64,
-    pub puts: u64,
-    pub gets: u64,
-    pub batches: u64,
-    pub deletes: u64,
-    pub lists: u64,
-    pub scans: u64,
-    pub errors: u64,
-    pub fulls: u64,
-    /// Post-commit sync or backing cleanup warnings reported by the storage plugin.
-    pub unconfirmed_syncs: u64,
-    pub max_op_ms: u64,
-    pub total_op_us: u64,
-    pub inflight: u64,
-}
-
 // Loader Import Bindings (`core/BindingFacts@1`, `core/BindingFactsReq@1`)
 
 /// One active loader import binding (`core/BindingFacts@1`), recording both ends:

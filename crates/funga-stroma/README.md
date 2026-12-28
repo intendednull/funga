@@ -56,6 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Every message queue has a bound, and a full one says so.
 - The same plugin can be built as a WebAssembly module. `funga-stroma-host` loads such modules.
 
+Read the `guide` module in the API documentation (`funga_stroma::guide`) for a walkthrough from a first plugin through
+groups, sending, windows, timers, tests, WebAssembly modules, and shutdown.
+
 Early development: any release may break, and nobody should depend on it yet.
 
 Licensed under either of Apache-2.0 or MIT, at your option.

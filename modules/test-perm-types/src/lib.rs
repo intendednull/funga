@@ -992,7 +992,7 @@ pub struct DiagSnapshot {
     pub log_history: funga_stroma::facts::LogHistory,
     pub health: funga_stroma::facts::HealthState,
     pub supervision: funga_stroma::facts::SupervisionState,
-    pub store_stats: Option<funga_stroma::facts::StoreStats>,
+    pub store_stats: Option<funga_trametes::StoreStats>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]

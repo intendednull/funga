@@ -1051,7 +1051,31 @@ impl<S: StateKind> std::fmt::Debug for Read<S> {
     }
 }
 
+/// Tells the owner of a state or a family from every other one before and after it, also if they have the same name: see
+/// [`Read::owner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OwnerId(u64);
+
 impl<S: StateKind> Read<S> {
+    /// Who has this state now, or `None` while nobody has: for a plugin that keeps something about a state that is not its own.
+    ///
+    /// A handle follows the name of a state. If its owner is removed and one of that name is added, or a module is unloaded and
+    /// loaded again, the handle goes on, but the state begins with its first value, and this is another. It stays the same while
+    /// the state does: over a restart in place and a swap.
+    ///
+    /// A module is told this only of what it owns itself, and `None` of all else.
+    pub fn owner(self) -> Option<OwnerId> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            let (_, core) = funga_stroma_core::system::resolve_follow_handle(self.id).ok()?;
+            Some(OwnerId(core.id))
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            crate::guest_rt::owns_state(self.raw, self.intern).then_some(OwnerId(0))
+        }
+    }
+
     pub fn key_bytes(self) -> Vec<u8> {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
@@ -2556,6 +2580,21 @@ where
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
             crate::guest_rt::family_changes_since_guest::<S>(self.fh, self.intern, since_seq, limit)
+        }
+    }
+
+    /// Who has this family now, as [`Read::owner`] says it of a state. It is `None` from the moment on in which its owner begins to
+    /// end, before the first of the members goes: whoever finds members gone and then the same owner knows that it removed them.
+    pub fn owner(self) -> Option<OwnerId> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            let (sys, fam) = funga_stroma_core::system::resolve_family_handle(self.id).ok()?;
+            let owner = *fam.owner_scope.lock();
+            owner.filter(|&scope| !sys.is_scope_closing(scope)).map(OwnerId)
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            crate::guest_rt::owns_family(self.fh, self.intern).then_some(OwnerId(0))
         }
     }
 

@@ -3,7 +3,7 @@
 
 use funga_stroma::facts::{
     ActorFactsReq, ActorFactsState, ClockFacts, HealthPing, HealthState, LogHistory, ModuleFactsReq, ModuleFactsState,
-    NowReq, SlotFactsReq, SlotFactsState, StoreStats, SupervisionCmd, SupervisionState, TimeReq, WallNowReq,
+    NowReq, SlotFactsReq, SlotFactsState, SupervisionCmd, SupervisionState, TimeReq, WallNowReq,
 };
 use funga_stroma::{
     CallError, Codec, Emit, FamilySlot, In, Key, Message, Plugin, Read, Reply, Runtime, RuntimeApp, Setup, SetupError,
@@ -14,6 +14,7 @@ use funga_stroma_host::manager::{Arrangement, StagedModule};
 use funga_stroma_host::module::{Host, LoadOpts, LogBudget, ModShared, ModStatus};
 use funga_stroma_host::perm::{Dir, Grants, UserOnlyPolicy};
 use funga_stroma_host::wt::{WtConfig, WtEngine, engine as wt_engine};
+use funga_trametes::StoreStats;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant as StdInstant};

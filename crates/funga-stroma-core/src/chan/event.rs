@@ -377,7 +377,7 @@ impl<T: Send + Sync + 'static> EventSub<T> {
         self.q.notify.clone()
     }
 
-    /// Snapshot of per-subscriber [`SubQ`] counters.
+    /// Snapshot of per-subscriber `SubQ` counters.
     pub fn stats_snapshot(&self) -> EventSubStatsSnapshot {
         let SubQ {
             ring,

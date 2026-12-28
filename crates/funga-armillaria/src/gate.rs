@@ -106,7 +106,7 @@ impl Request {
             .filter(|v| !v.is_empty())
     }
 
-    /// Whether it wants to be a WebSocket. That it can is another question ([`Request::can_upgrade`]).
+    /// Whether it wants to be a WebSocket. Whether it can be one is looked at after a gate has taken it.
     pub fn wants_websocket(&self) -> bool {
         self.list("upgrade").any(|v| v.eq_ignore_ascii_case("websocket"))
     }

@@ -991,6 +991,35 @@ pub(crate) fn resolve_family_handle(fh: u64, intern: u32) -> Result<u64, CallErr
 
 // Single-encode typed reads and writes (0 warm allocations)
 
+/// Whether this module declared the state itself.
+pub(crate) fn owns_state(raw: u64, intern: u32) -> bool {
+    let Ok(h) = resolve_handle(raw, intern) else {
+        return false;
+    };
+    let (wid, _) = unpack_raw(h);
+    SLOTS.with(|s| {
+        let slots = s.borrow();
+        let entry = slots.get(wid as usize).and_then(|c| c.entry.as_ref());
+        entry.is_some_and(|e| e.own)
+    })
+}
+
+/// Whether this module declared the family itself, whichever of its handles this is.
+pub(crate) fn owns_family(fh: u64, intern: u32) -> bool {
+    let Ok(h) = resolve_family_handle(fh, intern) else {
+        return false;
+    };
+    let (wid, _) = unpack_raw(h);
+    FAMILIES.with(|f| {
+        let families = f.borrow();
+        let Some(this) = families.get(wid as usize).and_then(|c| c.entry.as_ref()) else {
+            return false;
+        };
+        let mut all = families.iter().filter_map(|c| c.entry.as_ref());
+        all.any(|e| e.writable && e.kind == this.kind && e.ns == this.ns)
+    })
+}
+
 pub fn slot_status(raw: u64, intern: u32) -> Status {
     let Ok(h) = resolve_handle(raw, intern) else {
         return Status::Gone("invalid handle".into());

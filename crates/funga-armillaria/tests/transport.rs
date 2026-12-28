@@ -2047,3 +2047,45 @@ fn ws_client_dials_a_host_by_its_name() {
     assert!(matches!(why(silent), EndReason::Handshake(_)));
     rt.shutdown();
 }
+
+#[cfg(feature = "faults")]
+#[test]
+fn fault_sweep_memory_echo_with_a_late_frame_answer() {
+    use funga_stroma::faults::{Fault, Plan, sweep};
+    let plan = Plan::default().once("transport/Inbound@2", Fault::Answer(Duration::from_millis(20)));
+    sweep(
+        0..std::env::var("STROMA_SEEDS").map_or(4, |s| s.parse().unwrap()),
+        [plan],
+        |rt| {
+            let (net, _) = memory_server(rt, funga_armillaria::DEFAULT_HIGH_WATER);
+            let client = connect(rt, &net, "/ws");
+            let client = echo_ok(rt, client, "one");
+            let client = echo_ok(rt, client, "two");
+            assert_eq!(rt.fault_report().hits.len(), 1);
+            drop(client);
+            rt.advance_by(Duration::from_millis(100), 10000);
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "faults")]
+#[test]
+#[ignore = "known fault: Consumer ignores Full between checking room and starting the frame request"]
+fn fault_sweep_first_frame_is_not_lost_if_admission_races_the_room_check() {
+    use funga_stroma::faults::{Fault, Plan, sweep};
+    sweep(0..1, [Plan::default().once("transport/Inbound@2", Fault::Full)], |rt| {
+        let (net, _) = memory_server(rt, funga_armillaria::DEFAULT_HIGH_WATER);
+        let mut client = connect(rt, &net, "/ws");
+        let got = run(rt, async move {
+            client.send(Message::text("first")).await.unwrap();
+            client.send(Message::text("second")).await.unwrap();
+            next_data(&mut client).await
+        });
+        assert_eq!(rt.fault_report().hits.len(), 1);
+        assert_eq!(got, Some(Message::text("first")));
+        Ok(())
+    })
+    .unwrap();
+}

@@ -3,6 +3,7 @@
 resolver = "3"
 members = [
     "clock",
+    "counter",
     "make-call",
     "read-state",
     "use-timer",
@@ -42,6 +43,7 @@ members = [
     "test-old-facts",
     "test-ops-types",
     "test-optional-export",
+    "test-owner",
     "test-peer",
     "test-perm-guest",
     "test-perm-req",
@@ -54,6 +56,7 @@ members = [
     "test-setup-err",
     "test-shape-bad-exporter",
     "test-shape-bad-importer",
+    "test-store",
     "test-strict-mem",
     "test-timers",
 ]

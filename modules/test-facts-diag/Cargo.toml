@@ -9,4 +9,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 funga-stroma.workspace = true
+funga-trametes = { path = "../../crates/funga-trametes" }
 test-perm-types = { path = "../test-perm-types" }

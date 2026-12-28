@@ -2025,7 +2025,7 @@ pub(crate) mod sealed {
 }
 
 /// Sealed module handle accepted by [`Host`] lifecycle & diagnostic methods without exposing
-/// `ModShared` from opaque custom-engine handles ([`EngineMod`]).
+/// `ModShared` from opaque custom-engine handles (`EngineMod`).
 pub trait ModHandle: sealed::Sealed {}
 
 impl sealed::Sealed for ModShared {
@@ -2612,7 +2612,7 @@ impl Host {
         self.sys.slot_decode_failures(kind)
     }
 
-    /// Return a [`crate::proxy::ConnCounterSnapshot`] for an unattached proxy [`crate::proxy::Conn`].
+    /// Return a [`crate::proxy::ConnCounterSnapshot`] for an unattached proxy `Conn`.
     pub fn unattached_conn_counter_snapshot(&self) -> crate::proxy::ConnCounterSnapshot {
         crate::proxy::Conn::unattached_counter_snapshot(self.sys.clone())
     }

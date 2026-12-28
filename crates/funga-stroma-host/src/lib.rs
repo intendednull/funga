@@ -6,7 +6,7 @@
 //!   `core_plugins`) compiles on both native targets and `wasm32-unknown-unknown`.
 //! - The Wasmtime engine (`wt`) and OS-thread scheduling (`manager`, `modthread`) compile on
 //!   native targets (`#[cfg(not(target_arch = "wasm32"))]`).
-//! - External engines (such as a browser Worker/SAB host) plug in through the sealed [`engine`]
+//! - External engines (such as a browser Worker/SAB host) plug in through the sealed `engine`
 //!   surface (feature `custom-engine` + `funga_stroma::EngineCap`), which does not expose
 //!   `System` or `ModShared` and does not widen what ordinary plugins can reach.
 pub mod decl;

@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Snapshot of [`Conn`] counters.
+/// Snapshot of `Conn` counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnCounterSnapshot {
     pub has_current: bool,

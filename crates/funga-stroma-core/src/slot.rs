@@ -308,6 +308,8 @@ impl SlotCore {
     /// Attach a request mailbox's stats and status-lock failed-mark hook, syncing any `Failed`
     /// status already recorded before attachment.
     pub(crate) fn attach_mailbox<Q: Send + 'static, R: Send + 'static>(&self, mb: &Arc<Mailbox<Q, R>>) {
+        #[cfg(feature = "faults")]
+        let _ = mb.kind.set(self.kind.clone());
         self.call_stats.attach_mailbox(mb);
         if self.mail.get().is_none() {
             let g = self.status.lock();

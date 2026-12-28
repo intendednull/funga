@@ -2,10 +2,10 @@
 //! `funga_stroma::facts` states.
 
 use funga_stroma::facts::{
-    ActorFactsState, ClockFacts, HealthState, LogHistory, ModuleFactsState, SlotFactsState, StoreStats,
-    SupervisionState,
+    ActorFactsState, ClockFacts, HealthState, LogHistory, ModuleFactsState, SlotFactsState, SupervisionState,
 };
 use funga_stroma::{CallError, In, Inputs, Read, Reply, Setup};
+use funga_trametes::StoreStats;
 use test_perm_types::{DiagInspectReq, DiagSnapshot};
 
 #[derive(Inputs)]

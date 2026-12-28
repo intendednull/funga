@@ -3,6 +3,8 @@ pub mod account;
 pub mod chan;
 pub mod coming;
 pub mod erased;
+#[cfg(feature = "faults")]
+pub mod faults;
 pub mod func;
 pub mod kind;
 pub mod notify;

@@ -1,0 +1,30 @@
+[package]
+name = "funga-trametes"
+description = "Trametes: storage for the Stroma runtime. Values by key, states that come back, and logs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["storage", "actor", "journal", "log", "persistence"]
+categories = ["database-implementations", "asynchronous", "wasm"]
+
+[features]
+default = []
+# The store plugin also when built for wasm32, for a host that runs in a browser. Modules leave it off.
+host = ["funga-stroma/host", "dep:async-channel"]
+
+[dependencies]
+async-channel = { workspace = true, optional = true }
+funga-stroma.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-channel.workspace = true
+sha2.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[lints]
+workspace = true

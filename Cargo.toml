@@ -17,6 +17,7 @@ funga-stroma-core = { path = "crates/funga-stroma-core", version = "=0.1.0-alpha
 funga-stroma-host = { path = "crates/funga-stroma-host", version = "=0.1.0-alpha.1" }
 funga-stroma-macros = { path = "crates/funga-stroma-macros", version = "=0.1.0-alpha.1" }
 funga-stroma-wire = { path = "crates/funga-stroma-wire", version = "=0.1.0-alpha.1" }
+funga-trametes = { path = "crates/funga-trametes", version = "=0.1.0-alpha.1" }
 funga-xylaria = { path = "crates/funga-xylaria", version = "=0.1.0-alpha.1" }
 async-channel = "2"
 async-io = "2"
@@ -40,6 +41,7 @@ rustix = "1.1.6"
 rustix-openpty = "0.2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
 syn = { version = "2", features = ["full", "extra-traits", "visit"] }
 trybuild = "1"
 wasmparser = "=0.263.0"

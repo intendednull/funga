@@ -829,19 +829,37 @@ fn stopped_answer(ctx: &Ctx) -> CallError {
 /// nobody did). Borrows the ledger from the mailbox it came from (no shared
 /// reference count touched per message).
 pub(crate) struct NativeOneWayGuard<'a> {
+    #[cfg(feature = "faults")]
+    slot: &'a funga_stroma_core::slot::SlotCore,
     ledger: &'a funga_stroma_core::chan::request::Ledger,
     settled: bool,
 }
 
 impl<'a> NativeOneWayGuard<'a> {
-    fn new(ledger: &'a funga_stroma_core::chan::request::Ledger) -> Self {
-        Self { ledger, settled: false }
+    fn new(
+        ledger: &'a funga_stroma_core::chan::request::Ledger,
+        #[cfg(feature = "faults")] slot: &'a funga_stroma_core::slot::SlotCore,
+    ) -> Self {
+        Self {
+            ledger,
+            settled: false,
+            #[cfg(feature = "faults")]
+            slot,
+        }
     }
     fn settle_ok(mut self) {
+        #[cfg(feature = "faults")]
+        if let Some(c) = self.ledger.faults.get() {
+            c.recovered(self.slot);
+        }
         self.settled = true;
         self.ledger.settle::<()>(&Ok(()));
     }
     fn settle_err(mut self, err: &CallError) {
+        #[cfg(feature = "faults")]
+        if let Some(c) = self.ledger.faults.get() {
+            c.failed(self.slot, err);
+        }
         self.settled = true;
         self.ledger.settle::<()>(&Err(err.clone()));
     }
@@ -850,6 +868,10 @@ impl<'a> NativeOneWayGuard<'a> {
 impl Drop for NativeOneWayGuard<'_> {
     fn drop(&mut self) {
         if !self.settled {
+            #[cfg(feature = "faults")]
+            if let Some(c) = self.ledger.faults.get() {
+                c.failed(self.slot, &CallError::Stopped);
+            }
             self.settled = true;
             self.ledger.settle::<()>(&Err(CallError::Stopped));
         }
@@ -998,6 +1020,54 @@ struct MemberRun<'a, S: Send + Sync + 'static> {
     reset: &'a mut Box<dyn FnMut() + Send>,
 }
 
+#[cfg(feature = "faults")]
+async fn stopped_during_mount(sys: &System, kind: &str, stop: &mut funga_stroma_core::notify::FlagWait) -> bool {
+    use crate::faults::Fault;
+    let Some(Fault::Mount(delay)) = sys
+        .ledger
+        .faults
+        .get()
+        .and_then(|c| c.hit(kind, |f| matches!(f, Fault::Mount(_))))
+    else {
+        return false;
+    };
+    matches!(
+        (Select2 {
+            a: stop,
+            b: sys.rt.sleep(delay)
+        })
+        .await,
+        Either::Left(())
+    )
+}
+
+#[cfg(feature = "faults")]
+async fn before_commit(
+    sys: &System,
+    kind: &str,
+    stop: &mut funga_stroma_core::notify::FlagWait,
+) -> Result<(), CallError> {
+    use crate::faults::Fault;
+    let hit = sys
+        .ledger
+        .faults
+        .get()
+        .and_then(|c| c.hit(kind, |f| matches!(f, Fault::Fail | Fault::Commit(_))));
+    match hit {
+        Some(Fault::Fail) => Err(CallError::Failed(format!("injected failure in {kind}"))),
+        Some(Fault::Commit(d)) => match (Select2 {
+            a: stop,
+            b: sys.rt.sleep(d),
+        })
+        .await
+        {
+            Either::Left(()) => Err(CallError::Stopped),
+            Either::Right(()) => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 /// Run a group member's handler once on `input` inside `txn`, sync or async, and settle what it
 /// came to: commit on success, count an error, reset after a crash, stop with the group.
 /// The one copy of this logic: messages, batches and handlers that may decline all use it. A
@@ -1032,7 +1102,7 @@ async fn run_once<S: Send + Sync + 'static>(
             Ok(fut) => {
                 let fut = WithRtCatch::new_actor(sys.clone(), cx.rec.name.clone(), actor_id, txn.clone(), fut);
                 let fut = TurnBound { turn: cx.turn, fut };
-                match (Select2 { a: stopw, b: fut }).await {
+                match (Select2 { a: &mut *stopw, b: fut }).await {
                     Either::Left(()) => return RunAnswer::Stopped,
                     Either::Right(Ok((new_state, res))) => Ok((Some(new_state), res)),
                     Either::Right(Err(msg)) => Err(msg),
@@ -1053,6 +1123,16 @@ async fn run_once<S: Send + Sync + 'static>(
             Err(e) => Err(funga_stroma_core::func::runner::panic_msg(&e)),
         }
     };
+    #[cfg(feature = "faults")]
+    if matches!(&ended, Ok((_, Ok(_))))
+        && let Err(e) = before_commit(sys, &m.slot.kind, stopw).await
+    {
+        if e == CallError::Stopped {
+            return RunAnswer::Stopped;
+        }
+        cx.rec.health.errors.fetch_add(1, Ordering::Relaxed);
+        return RunAnswer::Err(e);
+    }
     match ended {
         Ok((new_state, Ok((should_pub, _, reply_any)))) => {
             let Some(reply) = claim() else {
@@ -2197,7 +2277,11 @@ impl ErasedGroupMailbox {
             msg_any: e.msg_any,
             reply: e.reply,
             oneway: if e.oneway {
-                Some(NativeOneWayGuard::new(&self.ledger))
+                Some(NativeOneWayGuard::new(
+                    &self.ledger,
+                    #[cfg(feature = "faults")]
+                    &self.core,
+                ))
             } else {
                 None
             },
@@ -4888,6 +4972,14 @@ impl NativeSetupInner {
                                 let _tu = funga_stroma_core::turn::enter(&turn);
                                 f.run_sync(&mut st, &mut input, &crate::params::NoStaged)
                             }));
+                            #[cfg(feature = "faults")]
+                            let run_res = if matches!(&run_res, Ok(RetOutcome::Ok { .. }))
+                                && let Err(e) = before_commit(&sys, &mb.core.kind, &mut stopw).await
+                            {
+                                Ok(RetOutcome::Err(HandlerErr::Call(e)))
+                            } else {
+                                run_res
+                            };
                             let (run_res, reply) = match run_res {
                                 Ok(RetOutcome::Ok {
                                     reply_any: Some(v),
@@ -5701,6 +5793,12 @@ impl NativeSetupInner {
                                 let fut = TurnBound { turn: &turn, fut };
                                 let mut reply = env.reply;
                                 let mut ended = (Select2 { a: &mut stopw, b: fut }).await;
+                                #[cfg(feature = "faults")]
+                                if matches!(&ended, Either::Right(Ok(RetOutcome::Ok { .. })))
+                                    && let Err(e) = before_commit(&sys, &mb.core.kind, &mut stopw).await
+                                {
+                                    ended = Either::Right(Ok(RetOutcome::Err(HandlerErr::Call(e))));
+                                }
                                 if let Either::Right(Ok(done)) = &mut ended
                                     && let RetOutcome::Ok { reply_any: Some(v), .. } = &*done
                                 {
@@ -7027,6 +7125,11 @@ impl NativeSetupInner {
                         && let Some(item_read) = fam_handle.sync_slot_handle_internal(&k)
                     {
                         tried = true;
+                        #[cfg(feature = "faults")]
+                        if stopped_during_mount(&sys, S::NAME, &mut stopw).await {
+                            stopping_mid_loop = true;
+                            break;
+                        }
                         let label = format!("for_each_in:{}[{k:?}]", S::NAME);
                         let child_gate = SetupStartGate::new();
                         // Atomic parent-scope check under `scopes.lock()`: if `own_scope` is
@@ -7080,6 +7183,10 @@ impl NativeSetupInner {
                                 if let Some(err) = child_setup.errors.first() {
                                     rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                     *rec2.health.last_error.lock() = Some(err.to_string());
+                                    #[cfg(feature = "faults")]
+                                    if let Some(c) = sys.ledger.faults.get() {
+                                        c.record(crate::faults::Issue::Child, S::NAME, format!("{label} {err}"));
+                                    }
                                 }
                                 let h = child_setup.imp.finish(label);
                                 h.remove_async().await;
@@ -7087,6 +7194,10 @@ impl NativeSetupInner {
                             Ok(Err(err)) => {
                                 rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                 *rec2.health.last_error.lock() = Some(err.to_string());
+                                #[cfg(feature = "faults")]
+                                if let Some(c) = sys.ledger.faults.get() {
+                                    c.record(crate::faults::Issue::Child, S::NAME, format!("{label} {err}"));
+                                }
                                 let h = child_setup.imp.finish(label);
                                 h.remove_async().await;
                             }
@@ -7094,6 +7205,10 @@ impl NativeSetupInner {
                                 let msg = funga_stroma_core::func::runner::panic_msg(&e);
                                 rec2.health.crashes.fetch_add(1, Ordering::Relaxed);
                                 *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
+                                #[cfg(feature = "faults")]
+                                if let Some(c) = sys.ledger.faults.get() {
+                                    c.record(crate::faults::Issue::Child, S::NAME, format!("{label} crash: {msg}"));
+                                }
                                 let h = child_setup.imp.finish(label);
                                 h.remove_async().await;
                             }
@@ -7200,6 +7315,11 @@ impl NativeSetupInner {
                     let mut tried = false;
                     if let std::collections::btree_map::Entry::Vacant(vacant) = active.entry(kb) {
                         tried = true;
+                        #[cfg(feature = "faults")]
+                        if stopped_during_mount(&sys, K::NAME, &mut stopw).await {
+                            stopping_mid_loop = true;
+                            break;
+                        }
                         let label = format!("for_every_key:{}[{k:?}]", K::NAME);
                         let child_gate = SetupStartGate::new();
                         let Some(inner) =
@@ -7227,6 +7347,19 @@ impl NativeSetupInner {
                             let _ssg = funga_stroma_core::seam::enter_setup_scope(child_setup.imp.scope);
                             build_one(k, &mut child_setup);
                         })) {
+                            // The closure returns (), but individual setup operations can still fail.
+                            // Never open the start gate for a partially built child.
+                            Ok(()) if !child_setup.errors.is_empty() => {
+                                if let Some(err) = child_setup.errors.first() {
+                                    rec2.health.errors.fetch_add(1, Ordering::Relaxed);
+                                    *rec2.health.last_error.lock() = Some(err.to_string());
+                                    #[cfg(feature = "faults")]
+                                    if let Some(c) = sys.ledger.faults.get() {
+                                        c.record(crate::faults::Issue::Child, K::NAME, format!("{label} {err}"));
+                                    }
+                                }
+                                child_setup.imp.finish(label).remove_async().await;
+                            }
                             Ok(()) => {
                                 let h = child_setup.imp.finish(label);
                                 vacant.insert(h);
@@ -7248,6 +7381,10 @@ impl NativeSetupInner {
                                 let msg = funga_stroma_core::func::runner::panic_msg(&e);
                                 rec2.health.crashes.fetch_add(1, Ordering::Relaxed);
                                 *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
+                                #[cfg(feature = "faults")]
+                                if let Some(c) = sys.ledger.faults.get() {
+                                    c.record(crate::faults::Issue::Child, K::NAME, format!("{label} crash: {msg}"));
+                                }
                                 let h = child_setup.imp.finish(label);
                                 h.remove_async().await;
                             }
@@ -8081,6 +8218,14 @@ impl Runtime {
         Self::stepped(seed)
     }
 
+    #[cfg(feature = "faults")]
+    pub(crate) fn fault_seed(&self) -> Option<u64> {
+        if let RuntimeMode::Stepped(exec, _) = &self.mode {
+            Some(exec.lock().seed())
+        } else {
+            None
+        }
+    }
     pub fn is_stepped(&self) -> bool {
         matches!(self.mode, RuntimeMode::Stepped(..))
     }

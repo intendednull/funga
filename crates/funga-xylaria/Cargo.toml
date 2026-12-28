@@ -9,6 +9,9 @@ repository.workspace = true
 keywords = ["actor", "process", "pty", "terminal", "plugin"]
 categories = ["asynchronous", "os::unix-apis"]
 
+[features]
+faults = ["funga-stroma/faults"]
+
 [target.'cfg(unix)'.dependencies]
 async-channel.workspace = true
 async-io.workspace = true

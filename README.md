@@ -16,6 +16,7 @@ as a WebAssembly module, and a runtime can be stepped by a test, with its own cl
 | [`funga-stroma-core`](crates/funga-stroma-core) | the engine behind it: slots, scheduler, commits, the stepped runtime |
 | [`funga-stroma-macros`](crates/funga-stroma-macros) | the derives and `#[module]` |
 | [`funga-stroma-wire`](crates/funga-stroma-wire) | how a module says what it is, needs and offers |
+| [`funga-trametes`](crates/funga-trametes) | storage: values by key, states that come back after a restart, logs |
 | [`funga-armillaria`](crates/funga-armillaria) | WebSocket server and outbound client plugins for Stroma |
 | [`funga-xylaria`](crates/funga-xylaria) | supervised child processes and pseudo-terminals as Stroma plugins (Unix) |
 

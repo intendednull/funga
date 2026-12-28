@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Build once before the timed run. checks/modules.sh already supplies the module in CI.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export STROMA_SEEDS=${STROMA_SEEDS:-8} STROMA_MODULE_SEEDS=${STROMA_MODULE_SEEDS:-1}
+built=${CARGO_TARGET_DIR:-$PWD/target}/modules
+export STROMA_MODULES=${STROMA_MODULES:-"$built/wasm32-unknown-unknown/release"}
+if [[ ! -f "$STROMA_MODULES/example_make_call.wasm" ]]; then
+    CARGO_TARGET_DIR="$built" cargo build --locked --release --manifest-path modules/Cargo.toml \
+        --target wasm32-unknown-unknown -p example-make-call
+fi
+tests=(cargo test --locked --features faults -p funga-stroma -p module-tests -p funga-armillaria -p funga-xylaria -p chat-relay
+       --test faults --test hand_on_limits --test windows --test both_ways --test transport --test process)
+"${tests[@]}" --no-run
+for ((round=1; round<=${STROMA_ROUNDS:-1}; round++)); do
+    timeout "${SWEEP_LIMIT:-115}" "${tests[@]}" --no-fail-fast -- fault_sweep
+done

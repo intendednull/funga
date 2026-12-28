@@ -1181,3 +1181,47 @@ fn randomised_window_matches_plain_model() {
         }
     }
 }
+
+#[cfg(feature = "faults")]
+#[test]
+fn fault_sweep_a_failed_family_write_does_not_reach_the_window() {
+    use funga_stroma::faults::{Fault, Plan, sweep};
+    sweep(
+        0..std::env::var("STROMA_SEEDS").map_or(8, |s| s.parse().unwrap()),
+        [Plan::default().once("windows/PutRow@1", Fault::Fail)],
+        |rt| {
+            let (_, owner) = rt.add(FamilyOwner, ()).unwrap();
+            let obs = WinObs::new();
+            let (h, _) = rt
+                .add(
+                    FlexibleWatcher {
+                        heads: owner.heads,
+                        mode: WinMode::Around {
+                            spec: WindowSpec::around("k".to_owned(), 0, 0),
+                            default_limit: 1,
+                            wrapped: false,
+                        },
+                        attach: AttachKind::Group,
+                        optional: false,
+                        obs: obs.clone(),
+                        fail_setup: false,
+                    },
+                    "watcher",
+                )
+                .unwrap();
+            rt.run_until_settled(10_000);
+            let runs = obs.runs();
+            let put_row = |val| rt.block_on(owner.put.ask(PutRow { key: "k".into(), val })).unwrap();
+            assert!(matches!(put_row(1), Err(funga_stroma::CallError::Failed(_))));
+            rt.run_until_settled(10_000);
+            assert_eq!(obs.runs(), runs);
+            put_row(2).unwrap();
+            rt.run_until_settled(10_000);
+            assert_eq!(obs.last(), Some(vec![("k".into(), 2)]));
+            rt.remove(h);
+            assert_eq!(rt.native_window_count(), 0);
+            Ok(())
+        },
+    )
+    .unwrap();
+}

@@ -36,7 +36,10 @@ pub struct Rig {
 
 impl Rig {
     pub fn new(seed: u64) -> Self {
-        let rt = Runtime::stepped(seed);
+        Self::with_runtime(Runtime::stepped(seed), seed)
+    }
+
+    pub fn with_runtime(rt: Runtime, seed: u64) -> Self {
         let core = CorePlugins::default().memory_budget(64 << 20).with_seeded_random(seed);
         let (_core, face) = rt.add(core, ()).unwrap();
         let host = face.loader.unwrap().host;
@@ -94,21 +97,40 @@ impl Rig {
 
     /// Starts the module from its file.
     pub fn load(&self, name: &str) -> Loaded {
+        self.load_as(name, name)
+    }
+
+    /// Starts the module `file` under the name `name`.
+    pub fn load_as(&self, file: &str, name: &str) -> Loaded {
         let opts = LoadOpts {
             name: Some(name.into()),
             ..Default::default()
         };
-        let module = self
-            .host
-            .load(&wasm(name), &self.engine, &self.arrangement, opts)
-            .unwrap();
+        let module = self.try_load(file, opts).unwrap();
         self.wait_running(&module);
         module
+    }
+
+    /// Loads the module `file` and does not wait for it to run.
+    pub fn try_load(&self, file: &str, opts: LoadOpts) -> Result<Loaded, String> {
+        let loaded = self.host.load(&wasm(file), &self.engine, &self.arrangement, opts);
+        loaded.map_err(|e| format!("{e:?}"))
     }
 
     /// The face of a module that runs.
     pub fn import<F>(&self, name: &str, import: fn(&mut Setup, &str) -> F) -> F {
         self.rt.add(Import(import), name).unwrap().1
+    }
+
+    /// Puts the module `name` in the place of one that runs.
+    pub fn swap(&self, module: &Loaded, name: &str) {
+        let staged = self.host.stage(&wasm(name), &self.engine).unwrap();
+        let (host, m) = (self.host.clone(), module.m.clone());
+        self.rt
+            .block_on(async move { host.swap_staged_async(&m, staged).await })
+            .unwrap()
+            .unwrap();
+        self.wait_running(module);
     }
 
     pub fn restart(&self, module: &Loaded) {

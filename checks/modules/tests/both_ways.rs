@@ -318,3 +318,115 @@ fn a_module_that_only_tries_the_clock_runs_without_it() {
     rig.pass(Duration::from_millis(20));
     assert!(rig.ask(&face.time, Time) >= Some(20_000_000));
 }
+
+#[cfg(feature = "faults")]
+mod faults {
+    use super::*;
+    use funga_stroma::faults::{Fault, Plan, sweep};
+
+    fn seeds() -> std::ops::Range<u64> {
+        0..std::env::var("STROMA_MODULE_SEEDS").map_or(1, |n| n.parse().unwrap())
+    }
+
+    fn order() -> CheckoutReq {
+        CheckoutReq {
+            sku: "book".into(),
+            units: 3,
+        }
+    }
+
+    fn shop(rt: &funga_stroma::Runtime) -> (Rig, Read<Heard>) {
+        let rig = Rig::with_runtime(rt.clone(), 3);
+        rig.rt.add(Pricing, "pricing").unwrap();
+        let (_, heard) = rig.rt.add(Audit, "audit").unwrap();
+        rig.allow::<QuoteReq>("make-call", "pricing", &[Dir::Call]);
+        rig.allow::<AuditPing>("make-call", "audit", &[Dir::Call]);
+        (rig, heard)
+    }
+
+    #[test]
+    fn fault_sweep_guest_ask_and_staged_send_see_full() {
+        for target in ["pricing/Quote@1", "audit/Ping@1"] {
+            sweep(
+                seeds(),
+                [Plan::default().one_in(target, Fault::Full, 1, 8).expect(
+                    funga_stroma::faults::Issue::PassedFull,
+                    target,
+                    1,
+                )],
+                |rt| {
+                    let (rig, heard) = shop(rt);
+                    let face = rig.start(Way::Module, "make-call", MakeCallExamplePlugin, checkout);
+                    let result = rig.ask(&face.checkout, order());
+                    if target == "pricing/Quote@1" {
+                        assert_eq!(
+                            result.unwrap_err(),
+                            format!("quote failed: {}", funga_stroma::CallError::Full)
+                        );
+                    } else {
+                        assert_eq!(
+                            result.unwrap().audit_status,
+                            format!("skipped:{}", funga_stroma::CallError::Full)
+                        );
+                    }
+                    rig.settle();
+                    assert!(rig.look(&heard).0.is_empty());
+                    assert!(!rt.fault_report().hits.is_empty());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn fault_sweep_module_changes_while_waiting_for_a_quote() {
+        for action in ["unload", "restart", "revoke", "swap"] {
+            sweep(
+                seeds(),
+                [Plan::default().once("pricing/Quote@1", Fault::Answer(Duration::from_millis(50)))],
+                |rt| {
+                    let (rig, heard) = shop(rt);
+                    let loaded = rig.load("make-call");
+                    let face = rig.import("make-call", checkout);
+                    let pending = face.checkout.ask_timeout(order(), Duration::from_secs(2));
+                    rig.settle();
+                    assert_eq!(rt.fault_report().hits.len(), 1);
+                    assert!(rig.look(&heard).0.is_empty());
+                    match action {
+                        "unload" => {
+                            rig.host.unload_nowait(&loaded.m);
+                        }
+                        "restart" => rig.restart(&loaded),
+                        "revoke" => {
+                            assert!(
+                                rig.host
+                                    .grants()
+                                    .revoke_module::<AuditPing>("make-call", "audit", Dir::Call)
+                                    .unwrap()
+                            );
+                        }
+                        _ => rig.swap(&loaded, "make-call"),
+                    }
+                    rig.pass(Duration::from_millis(100));
+                    let result = rt.block_on(pending).unwrap();
+                    assert!(
+                        !matches!(result, Err(funga_stroma::CallError::Deadline)),
+                        "{action}: {result:?}"
+                    );
+                    if action == "revoke" {
+                        assert!(result.unwrap().unwrap().audit_status.contains("skipped"));
+                    } else {
+                        assert!(result.is_err(), "{action}: {result:?}");
+                    }
+                    assert!(rig.look(&heard).0.is_empty(), "{action}");
+                    if matches!(action, "restart" | "swap") {
+                        assert_eq!(rig.ask(&face.checkout, order()).unwrap().audit_status, "logged");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+    }
+}

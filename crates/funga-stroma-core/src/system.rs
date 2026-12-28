@@ -1697,7 +1697,7 @@ pub struct Sys {
     pub decline_refusal_logs: Mutex<VecDeque<String>>,
     /// Handlers that were answered `Full` and ended well all the same, and handlers that ended with
     /// `Full` where nobody waits for the answer, so their input is lost, by handler and target:
-    /// how often. At most [`FULL_PASSED_OVER_KEPT`] pairs.
+    /// how often. At most `FULL_PASSED_OVER_KEPT` pairs.
     pub full_passed_over: Mutex<BTreeMap<(String, String), u64>>,
     /// The posts there are ([`Self::watch_post`]).
     posts: Mutex<Vec<std::sync::Weak<dyn crate::post::PostWatch>>>,
@@ -3817,6 +3817,10 @@ impl System {
     /// Record and log a commit-time failure of a staged one-way send/emit (e.g. target went `Gone`
     /// between `tell` reservation and handler commit; never silently discarded).
     pub fn record_commit_send_failure(&self, sender_actor: ActorId, sender_mod: u32, target: &str, err: &CallError) {
+        #[cfg(feature = "faults")]
+        if let Some(f) = self.ledger.faults.get() {
+            f.record(crate::faults::Issue::CommitLost, target, err.to_string());
+        }
         self.commit_send_failures.fetch_add(1, Ordering::Relaxed);
         let sender_rec = if sender_actor != 0 {
             self.actors.lock().get(&sender_actor).cloned()
@@ -3898,6 +3902,10 @@ impl System {
             .get(&actor)
             .map_or_else(|| format!("actor {actor}"), |r| r.name.to_string());
         for kind in targets {
+            #[cfg(feature = "faults")]
+            if let Some(f) = self.ledger.faults.get() {
+                f.record(crate::faults::Issue::PassedFull, kind, handler.clone());
+            }
             let pair = (handler.clone(), kind.to_string());
             let first = {
                 let mut seen = self.full_passed_over.lock();
@@ -4257,7 +4265,7 @@ impl System {
         gf.1.insert(id, (fam.kind.clone(), fam.ns.clone(), fam.shape_fp()));
     }
 
-    /// A member of `fam` has left: forget the family if it is empty and nobody needs it ([`Self::family_is_needed`]).
+    /// A member of `fam` has left: forget the family if it is empty and nobody needs it (`family_is_needed`).
     pub fn try_prune_empty_family(&self, fam: &Arc<FamilyIdx>) {
         self.prune_family(fam, false)
     }

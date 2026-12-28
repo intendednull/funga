@@ -1029,3 +1029,28 @@ fn a_child_that_does_not_read_refuses_the_next_line() {
         Ok(0)
     );
 }
+
+#[cfg(all(feature = "faults", target_os = "linux"))]
+#[test]
+fn fault_sweep_a_slow_owner_gets_all_output_before_exit() {
+    use funga_stroma::faults::{Fault, Plan, sweep};
+    let plan = Plan::default().one_in("process/Event@2", Fault::Wait(Duration::from_millis(5)), 1, 3);
+    sweep(
+        0..std::env::var("STROMA_SEEDS").map_or(4, |s| s.parse().unwrap()),
+        [plan],
+        |rt| {
+            let rig = Rig::new(rt.clone());
+            rig.spawn("a", sh("printf 'one\\ntwo\\n'"));
+            rig.until("delayed output", || {
+                rt.advance_by(Duration::from_millis(5), 10000);
+                rig.exited("a").is_some()
+            });
+            assert_eq!(stdout(&rig.of("a")), ["one", "two"]);
+            assert!(matches!(rig.of("a").last(), Some(Output::Exited(_))));
+            assert_eq!(rt.fault_report().hits.len(), 3);
+            rig.members_become(&[]);
+            Ok(())
+        },
+    )
+    .unwrap();
+}

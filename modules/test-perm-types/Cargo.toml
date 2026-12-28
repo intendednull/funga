@@ -9,3 +9,4 @@ crate-type = ["rlib"]
 
 [dependencies]
 funga-stroma.workspace = true
+funga-trametes = { path = "../../crates/funga-trametes" }

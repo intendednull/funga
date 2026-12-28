@@ -1225,3 +1225,33 @@ fn crashed_at_every_wait_of_the_chain_the_asker_still_gets_one_word() {
         );
     }
 }
+
+#[cfg(feature = "faults")]
+#[test]
+fn fault_sweep_hand_on_waits_for_mount_and_preserves_the_original_answer() {
+    use funga_stroma::faults::{Fault, Plan, sweep};
+    let plan = Plan::default()
+        .once("hand_on_lim/Row@1", Fault::Mount(Duration::from_millis(10)))
+        .nth("hand_on_lim/KeeperRead@1", Fault::Full, 2);
+    sweep(
+        0..std::env::var("STROMA_SEEDS").map_or(8, |s| s.parse().unwrap()),
+        [plan],
+        |rt| {
+            let start = rt.now();
+            let t = T {
+                rt: rt.clone(),
+                name: "faults",
+            };
+            let (_, face, trace) = t.terminals(Kind::Group, &["a"]);
+            assert!(rt.now().since(start) >= Duration::from_millis(10));
+            assert_eq!(t.wait(face.read.ask(read("a", 1, Work::Answer))), Err(CallError::Full));
+            assert!(trace.lock().is_empty());
+            assert_eq!(t.wait(face.read.ask(read("a", 2, Work::Answer))), Ok(by_member("a", 2)));
+            assert_eq!(&*trace.lock(), &[("a".to_string(), 2)]);
+            assert_eq!(rt.fault_report().hits.len(), 2);
+            t.settled();
+            Ok(())
+        },
+    )
+    .unwrap();
+}

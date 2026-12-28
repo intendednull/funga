@@ -1128,7 +1128,7 @@ impl Sched {
         }
         s
     }
-    /// Snapshot of all [`WorkerHot`] and [`ExtStats`] counters across every scheduler worker.
+    /// Snapshot of all `WorkerHot` and [`ExtStats`] counters across every scheduler worker.
     pub fn worker_counter_snapshot(&self) -> SchedWorkerCounterSnapshot {
         let ExtStats {
             wakes_cross: ext_wakes_cross,

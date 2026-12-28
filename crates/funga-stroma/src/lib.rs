@@ -2,11 +2,17 @@
 //!
 //! Application, plugin, component, and view code uses the same types, derives, traits, and
 //! handler signatures on both native and WASM.
+//!
+//! New to Stroma? Start with the [`guide`].
 extern crate self as funga_stroma;
 
 pub mod codec;
 pub mod decl;
 pub mod facts;
+#[cfg(all(feature = "faults", any(not(target_arch = "wasm32"), feature = "host")))]
+pub mod faults;
+#[cfg(any(doc, doctest))]
+pub mod guide;
 pub mod handler;
 pub mod handles;
 pub mod params;
@@ -47,7 +53,7 @@ pub use facts::{
     ActorFactsEntry, ActorFactsReq, ActorFactsState, BindingFactEntry, BindingFactsReq, BindingFactsState, ClockFacts,
     CrashTraceReq, HealthPing, HealthState, LogDropCounts, LogEntry, LogHistory, ModuleFacts, ModuleFactsReq,
     ModuleFactsState, ModuleStatusReq, NowReq, PermissionRefusalEntry, RandomBytesReq, SlotFactsEntry, SlotFactsReq,
-    SlotFactsState, StoreStats, SupervisionCmd, SupervisionState, TimeReq, WallNowReq,
+    SlotFactsState, SupervisionCmd, SupervisionState, TimeReq, WallNowReq,
 };
 #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
 pub use funga_stroma_core::FamilyChanges;
@@ -56,8 +62,8 @@ pub use handler::{GroupHandler, GroupTrigger, Handler, IntoWiring, LocalGroupHan
 pub use handles::RangeWatch;
 pub use handles::{
     ActorRef, AskFut, Emit, EventRead, Exportable, Face, FaceField, FamFut, FamilyDelta, FamilyHandle,
-    FamilyRangeResult, FamilyRead, FamilySlot, GrantedInstancesHandle, LogRead, LogSlot, PluginHandle, Read, SendFut,
-    StateSlot, To, ToFamily, WindowHandle, WindowSpec, prefix,
+    FamilyRangeResult, FamilyRead, FamilySlot, GrantedInstancesHandle, LogRead, LogSlot, OwnerId, PluginHandle, Read,
+    SendFut, StateSlot, To, ToFamily, WindowHandle, WindowSpec, prefix,
 };
 #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
 pub use params::Declined;

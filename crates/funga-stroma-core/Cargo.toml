@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+faults = []
 default = []
 # The runtime for a page's main thread, for hosts that are themselves built for wasm32.
 browser-rt = []
