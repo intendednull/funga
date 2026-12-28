@@ -260,6 +260,10 @@ fn a_failed_handler_leaves_the_committed_value_as_it_was() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        // A message counts as done a moment after what its handler wrote can be seen.
+        while !rt.check_invariants().is_empty() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
         assert_eq!(rt.check_invariants(), Vec::<String>::new());
     }
 }
