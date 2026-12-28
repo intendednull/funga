@@ -1,0 +1,12 @@
+[package]
+name = "test-perm-req"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+funga-stroma.workspace = true
+test-perm-types = { path = "../test-perm-types" }

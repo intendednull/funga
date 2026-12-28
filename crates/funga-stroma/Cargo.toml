@@ -27,5 +27,8 @@ parking_lot.workspace = true
 [dev-dependencies]
 trybuild.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

@@ -270,6 +270,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-abi-suite"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-abi-types",
+]
+
+[[package]]
+name = "test-abi-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-alloc"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-abi-types",
+]
+
+[[package]]
+name = "test-bad-clock"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-bad-opt"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-perm-types",
+]
+
+[[package]]
+name = "test-bind-recorder"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-abi-types",
+]
+
+[[package]]
+name = "test-bind-target"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-abi-types",
+]
+
+[[package]]
 name = "test-contract"
 version = "0.0.0"
 dependencies = [
@@ -316,6 +370,14 @@ name = "test-dual-writer"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+]
+
+[[package]]
+name = "test-facts-diag"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-perm-types",
 ]
 
 [[package]]
@@ -378,10 +440,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-log-flood"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-perm-types",
+]
+
+[[package]]
+name = "test-old-facts"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-peer"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+]
+
+[[package]]
+name = "test-perm-guest"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-perm-types",
+]
+
+[[package]]
+name = "test-perm-req"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-perm-types",
+]
+
+[[package]]
+name = "test-perm-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-room-family"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-abi-types",
 ]
 
 [[package]]
@@ -412,6 +520,14 @@ name = "test-setup-err"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
+]
+
+[[package]]
+name = "test-strict-mem"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-abi-types",
 ]
 
 [[package]]

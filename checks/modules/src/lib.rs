@@ -1,6 +1,8 @@
 //! A stepped runtime with a module host in it, for tests. `checks/modules.sh` builds the modules.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::disallowed_macros)]
 
+pub mod fake_store;
+pub mod perm_harness;
 pub mod real;
 pub mod steps;
 pub mod synthetic;

@@ -13,6 +13,7 @@ funga-stroma-core.workspace = true
 funga-stroma-host.workspace = true
 parking_lot.workspace = true
 test-peer = { path = "../../modules/test-peer" }
+test-perm-types = { path = "../../modules/test-perm-types" }
 
 [dev-dependencies]
 example-clock = { path = "../../modules/clock" }
@@ -20,12 +21,15 @@ example-make-call = { path = "../../modules/make-call" }
 example-read-state = { path = "../../modules/read-state" }
 example-use-timer = { path = "../../modules/use-timer" }
 example-watch-family = { path = "../../modules/watch-family" }
+proptest.workspace = true
+test-abi-types = { path = "../../modules/test-abi-types" }
 test-contract = { path = "../../modules/test-contract" }
 test-diamond = { path = "../../modules/test-diamond" }
 test-group-types = { path = "../../modules/test-group-types" }
 test-runtime-types = { path = "../../modules/test-runtime-types" }
 test-timers = { path = "../../modules/test-timers" }
 trybuild.workspace = true
+wasmparser.workspace = true
 
 [lints]
 workspace = true

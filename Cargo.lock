@@ -776,6 +776,7 @@ dependencies = [
  "funga-stroma-macros",
  "funga-stroma-wire",
  "parking_lot",
+ "proptest",
  "trybuild",
 ]
 
@@ -1151,13 +1152,17 @@ dependencies = [
  "funga-stroma-core",
  "funga-stroma-host",
  "parking_lot",
+ "proptest",
+ "test-abi-types",
  "test-contract",
  "test-diamond",
  "test-group-types",
  "test-peer",
+ "test-perm-types",
  "test-runtime-types",
  "test-timers",
  "trybuild",
+ "wasmparser 0.263.0",
 ]
 
 [[package]]
@@ -1683,6 +1688,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-abi-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-contract"
 version = "0.0.0"
 dependencies = [
@@ -1705,6 +1717,13 @@ dependencies = [
 
 [[package]]
 name = "test-peer"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-perm-types"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
