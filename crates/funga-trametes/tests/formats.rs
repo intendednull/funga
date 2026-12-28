@@ -123,7 +123,9 @@ fn a_home() {
     }
     let home = Home::open_on(Arc::new(copy), "/h", "test").unwrap();
     let log = home.log("chat", kind, small).unwrap();
-    let entries = log.range(1, 1, 9, 9, funga_trametes::log::Order::Forward).unwrap();
+    let entries = log
+        .range(1, 1, 9, 9, u64::MAX, funga_trametes::log::Order::Forward)
+        .unwrap();
     assert_eq!(
         entries.iter().map(|e| e.bytes.as_slice()).collect::<Vec<_>>(),
         [b"one".as_slice(), b"two", b"three"]

@@ -9,8 +9,9 @@ use funga_stroma::{
 };
 use funga_trametes::Home;
 use funga_trametes::log::{
-    Append, Deliver, Delivery, DropLog, LogCursor, LogFace, LogFailure, LogKind, LogOptions, LogPlugin, LogWatcher,
-    NewGeneration, Order, Page, ReadRange, Retention, TailCache,
+    Append, Deliver, Delivery, DropLog, ENTRY_OVERHEAD, LogCursor, LogEntry, LogFace, LogFailure, LogKind, LogOptions,
+    LogPlugin, LogWatcher, MAX_BATCH_BYTES, MAX_STAMP_BYTES, NewGeneration, Order, Page, ReadRange, Retention, Stamp,
+    TailCache,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,6 +131,7 @@ impl Plugin for Rig {
                 sink,
                 start,
                 page: self.page,
+                page_bytes: 4 << 20,
                 retry: self.options.watch_retry,
             };
             s.add(w, format!("watch-{key}").as_str())?;
@@ -242,6 +244,7 @@ fn append_range_head_and_generations_through_the_face() {
             from,
             to: to_,
             limit,
+            bytes: u64::MAX,
             order,
             stamps_after: None,
         };
@@ -514,6 +517,7 @@ fn the_tail_cache_keeps_its_total_budget_across_many_logs() {
         from: 1,
         to: 2,
         limit: 2,
+        bytes: u64::MAX,
         order: Order::Forward,
         stamps_after: None,
     };
@@ -611,6 +615,7 @@ impl Plugin for SweepRig {
                 sink,
                 start: LogCursor::default(),
                 page: 4,
+                page_bytes: 4 << 20,
                 retry: Duration::from_millis(20),
             },
             "watch",
@@ -678,7 +683,7 @@ fn run_sweep_case(
     let log = home.log("k", KIND, LogOptions::default()).unwrap();
     let h = log.head();
     let in_log = log
-        .range(1, 1, h.last, usize::MAX, funga_trametes::log::Order::Forward)
+        .range(1, 1, h.last, usize::MAX, u64::MAX, funga_trametes::log::Order::Forward)
         .unwrap()
         .into_iter()
         .map(|e| String::from_utf8(e.bytes).unwrap())
@@ -838,6 +843,7 @@ fn a_watcher_without_a_head_does_not_follow_the_next_log() {
             sink,
             start: LogCursor::default(),
             page: 16,
+            page_bytes: 4 << 20,
             retry: options.watch_retry,
         },
         "watch-b",
@@ -860,4 +866,479 @@ fn a_watcher_without_a_head_does_not_follow_the_next_log() {
         1,
         "asked at its start, and its own head never changed"
     );
+}
+
+fn read(rt: &Runtime, log: &LogFace, r: ReadRange) -> Page {
+    rt.block_on(log.range.ask(r)).unwrap().unwrap().unwrap()
+}
+
+/// From memory or from the disk, a page says whether it is the last one.
+#[test]
+fn a_page_says_whether_there_are_more_entries_and_stamps() {
+    for cached in [true, false] {
+        let rt = Runtime::stepped(7);
+        let mut cache = TailCache::default();
+        if !cached {
+            cache.per_log_entries = 0;
+        }
+        let home = Home::open_on(Arc::new(SimDisk::new()), "/h", "test").unwrap();
+        let plugin = LogPlugin {
+            home,
+            kind: KIND,
+            options: LogOptions::default(),
+            cache,
+        };
+        let (_, log) = rt.add(plugin, "log").unwrap();
+        for _ in 0..10 {
+            append(&rt, &log, "k", &[&"x".repeat(1_000)]).unwrap();
+        }
+        for position in 1..=4 {
+            let stamp = Stamp {
+                key: "k".into(),
+                generation: 1,
+                position,
+                bytes: vec![b's'; 500],
+            };
+            rt.block_on(log.stamp.ask(stamp)).unwrap().unwrap().unwrap();
+        }
+        let ask = |from, to, limit, bytes, order| {
+            let page = read(
+                &rt,
+                &log,
+                ReadRange {
+                    key: "k".into(),
+                    generation: None,
+                    from,
+                    to,
+                    limit,
+                    bytes,
+                    order,
+                    stamps_after: Some(1),
+                },
+            );
+            let entries: Vec<u64> = page.entries.iter().map(|e| e.position).collect();
+            let stamps: Vec<u64> = page.stamps.iter().map(|s| s.seq).collect();
+            ((entries, page.more), (stamps, page.more_stamps))
+        };
+        let (forward, backward) = (Order::Forward, Order::Backward);
+        let all: Vec<u64> = (1..=10).collect();
+        assert_eq!(
+            ask(1, u64::MAX, 99, u64::MAX, forward),
+            ((all, false), (vec![2, 3, 4], false))
+        );
+        assert_eq!(
+            ask(5, u64::MAX, 99, 2_100, forward),
+            ((vec![5, 6], true), (vec![2, 3, 4], false))
+        );
+        assert_eq!(
+            ask(9, u64::MAX, 99, 2_100, forward),
+            ((vec![9, 10], false), (vec![2, 3, 4], false))
+        );
+        assert_eq!(ask(1, 10, 99, 1_100, backward), ((vec![10], true), (vec![2, 3], true)));
+        assert_eq!(ask(1, 10, 1, u64::MAX, backward), ((vec![10], true), (vec![2], true)));
+        assert_eq!(
+            ask(1, 1, 1, 0, backward),
+            ((vec![1], false), (vec![2], true)),
+            "one in any case"
+        );
+        assert_eq!(
+            ask(11, 20, 9, 9_999, forward),
+            ((vec![], false), (vec![2, 3, 4], false))
+        );
+    }
+}
+
+/// The largest that is documented passes through its message, and what is larger is refused with what to do about it.
+#[test]
+fn the_largest_batch_and_the_largest_stamp_are_taken_and_larger_ones_are_refused() {
+    let rt = Runtime::stepped(8);
+    let home = Home::open_on(Arc::new(SimDisk::new()), "/h", "test").unwrap();
+    let plugin = LogPlugin {
+        home,
+        kind: KIND,
+        options: LogOptions::default(),
+        cache: TailCache::default(),
+    };
+    let (_, log) = rt.add(plugin, "log").unwrap();
+    let append = |entries: Vec<Vec<u8>>| {
+        rt.block_on(log.append.ask(Append {
+            key: "k".into(),
+            expect_next: None,
+            entries,
+        }))
+        .unwrap()
+    };
+    let largest = MAX_BATCH_BYTES as usize - 9;
+    assert_eq!(append(vec![vec![0; largest]]).unwrap().unwrap().last, 1);
+    let refused = append(vec![vec![0; largest + 1]]).unwrap().unwrap_err();
+    assert!(
+        matches!(&refused, LogFailure::Refused { reason } if reason.contains("split it")),
+        "{refused:?}"
+    );
+    let refused = append(vec![vec![0; largest]; 3]).unwrap_err();
+    assert!(refused.to_string().contains("split it"), "{refused}");
+    // Many small ones: their lengths are counted too.
+    let many = MAX_BATCH_BYTES as usize / 10;
+    assert!(append(vec![vec![0]; many]).unwrap().is_ok());
+    let stamp = |bytes: usize| {
+        rt.block_on(log.stamp.ask(Stamp {
+            key: "k".into(),
+            generation: 1,
+            position: 1,
+            bytes: vec![0; bytes],
+        }))
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(stamp(MAX_STAMP_BYTES), Ok(1));
+    let refused = stamp(MAX_STAMP_BYTES + 1);
+    assert!(
+        matches!(&refused, Err(LogFailure::Refused { reason }) if reason.contains("smaller")),
+        "{refused:?}"
+    );
+    let page = read(
+        &rt,
+        &log,
+        ReadRange {
+            key: "k".into(),
+            generation: None,
+            from: 1,
+            to: 1,
+            limit: 1,
+            bytes: 0,
+            order: Order::Forward,
+            stamps_after: None,
+        },
+    );
+    assert_eq!(page.entries[0].bytes.len(), largest);
+    assert_eq!(page.entries[0].stamp.as_ref().map(Vec::len), Some(MAX_STAMP_BYTES));
+}
+
+fn read_answer(rt: &Runtime, log: &LogFace, r: ReadRange) -> Result<Page, LogFailure> {
+    rt.block_on(log.range.ask(r)).unwrap().unwrap()
+}
+
+fn set_stamp(rt: &Runtime, log: &LogFace, position: u64, bytes: Vec<u8>) -> u64 {
+    let stamp = Stamp {
+        key: "k".into(),
+        generation: 1,
+        position,
+        bytes,
+    };
+    rt.block_on(log.stamp.ask(stamp)).unwrap().unwrap().unwrap()
+}
+
+/// From the disk, from memory, and from both: whatever is asked for, the pages together have all of it once, none is larger than asked,
+/// and each says rightly whether there is more.
+#[test]
+fn all_pages_together_are_the_range_wherever_they_come_from() {
+    let caches = [
+        (
+            "disk-only",
+            TailCache {
+                per_log_entries: 0,
+                per_log_bytes: 0,
+                total_bytes: 0,
+                max_open: 16,
+            },
+        ),
+        (
+            "partial-tail",
+            TailCache {
+                per_log_entries: 10,
+                per_log_bytes: 8_000,
+                total_bytes: 16_000,
+                max_open: 16,
+            },
+        ),
+        ("full-tail", TailCache::default()),
+    ];
+
+    // 40 entries with mixed sizes (0B, tiny, 50B, 300B, 1400B) across multiple segments & index strides (16).
+    let payloads: Vec<Vec<u8>> = (1..=40u64)
+        .map(|i| {
+            let len = match i % 5 {
+                0 => 0,
+                1 => 3,
+                2 => 50,
+                3 => 300,
+                _ => 1400,
+            };
+            let mut b = vec![b'a' + (i % 26) as u8; len];
+            if len >= 3 {
+                let tag = format!("{i:02}:");
+                b[..3].copy_from_slice(tag.as_bytes());
+            }
+            b
+        })
+        .collect();
+
+    for (label, cache) in caches {
+        let rt = Runtime::stepped(101);
+        let disk = Arc::new(SimDisk::new());
+        let home = Home::open_on(disk, "/h", "test").unwrap();
+        let options = LogOptions {
+            segment_bytes: 2_000, // forces many segments + multi-stride segments
+            ..LogOptions::default()
+        };
+        let (_, log) = rt
+            .add(
+                LogPlugin {
+                    home,
+                    kind: KIND,
+                    options,
+                    cache,
+                },
+                "log",
+            )
+            .unwrap();
+
+        for chunk in payloads.chunks(4) {
+            let to = log.append;
+            let entries = chunk.to_vec();
+            rt.block_on(async move {
+                to.ask(Append {
+                    key: "k".into(),
+                    expect_next: None,
+                    entries,
+                })
+                .await
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        }
+
+        // Add stamps of varied sizes (including re-stamping pos 5 to verify latest wins and seq ordering).
+        let mut expected_stamps: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+        for (idx, pos) in [1u64, 5, 16, 17, 25, 32, 33, 40, 5].into_iter().enumerate() {
+            let sz = [0usize, 10, 80, 250, 900, 15, 40, 500, 60][idx];
+            let data = vec![b's' + (idx as u8 % 5); sz];
+            let seq = set_stamp(&rt, &log, pos, data.clone());
+            expected_stamps.retain(|(_, p, _)| *p != pos);
+            expected_stamps.push((seq, pos, data));
+        }
+        expected_stamps.sort_by_key(|(s, ..)| *s);
+
+        let stamp_of = |pos: u64| {
+            expected_stamps
+                .iter()
+                .find(|(_, p, _)| *p == pos)
+                .map(|(_, _, b)| b.clone())
+        };
+
+        // Check limit == 0 on non-empty and empty ranges.
+        let p_zero_nonempty = read_answer(
+            &rt,
+            &log,
+            ReadRange {
+                key: "k".into(),
+                generation: Some(1),
+                from: 1,
+                to: 40,
+                limit: 0,
+                bytes: 1000,
+                order: Order::Forward,
+                stamps_after: Some(0),
+            },
+        )
+        .unwrap();
+        assert!(p_zero_nonempty.entries.is_empty(), "{label}");
+        assert!(p_zero_nonempty.more, "{label}: limit=0 non-empty must set more=true");
+        assert!(p_zero_nonempty.stamps.is_empty(), "{label}");
+        assert!(
+            p_zero_nonempty.more_stamps,
+            "{label}: limit=0 non-empty stamps must set more_stamps=true"
+        );
+
+        let p_zero_empty = read_answer(
+            &rt,
+            &log,
+            ReadRange {
+                key: "k".into(),
+                generation: Some(1),
+                from: 41,
+                to: 50,
+                limit: 0,
+                bytes: 1000,
+                order: Order::Forward,
+                stamps_after: Some(99),
+            },
+        )
+        .unwrap();
+        assert!(p_zero_empty.entries.is_empty(), "{label}");
+        assert!(!p_zero_empty.more, "{label}: empty range must set more=false");
+        assert!(
+            !p_zero_empty.more_stamps,
+            "{label}: empty stamps must set more_stamps=false"
+        );
+
+        // Exhaustive pagination over (order, range, limit, bytes).
+        for order in [Order::Forward, Order::Backward] {
+            for (from, to) in [(1u64, 40u64), (1, 1), (16, 17), (15, 34), (30, 40)] {
+                for limit in [1u32, 3, 17, 100] {
+                    for bytes in [0u64, 1, ENTRY_OVERHEAD, 90, 350, 1500, u64::MAX] {
+                        let mut got: Vec<LogEntry> = Vec::new();
+                        let (mut cur_from, mut cur_to) = (from, to);
+                        loop {
+                            let p = read_answer(
+                                &rt,
+                                &log,
+                                ReadRange {
+                                    key: "k".into(),
+                                    generation: Some(1),
+                                    from: cur_from,
+                                    to: cur_to,
+                                    limit,
+                                    bytes,
+                                    order,
+                                    stamps_after: None,
+                                },
+                            )
+                            .unwrap();
+                            assert!(
+                                !p.entries.is_empty(),
+                                "{label} {order:?} {from}..={to} limit={limit} bytes={bytes}"
+                            );
+                            assert!(p.entries.len() <= limit as usize);
+                            if p.entries.len() > 1 {
+                                let sum: u64 = p
+                                    .entries
+                                    .iter()
+                                    .map(|e| {
+                                        ENTRY_OVERHEAD
+                                            + e.bytes.len() as u64
+                                            + e.stamp.as_ref().map_or(0, Vec::len) as u64
+                                    })
+                                    .sum();
+                                assert!(sum <= bytes, "{label} {order:?} over budget: sum={sum} > bytes={bytes}");
+                            }
+                            let last_pos = p.entries.last().unwrap().position;
+                            got.extend(p.entries);
+                            let remaining = match order {
+                                Order::Forward => last_pos < to,
+                                Order::Backward => last_pos > from,
+                            };
+                            assert_eq!(
+                                p.more, remaining,
+                                "{label} {order:?} {from}..={to} limit={limit} bytes={bytes} last={last_pos}: more mismatch"
+                            );
+                            if !p.more {
+                                break;
+                            }
+                            match order {
+                                Order::Forward => cur_from = last_pos + 1,
+                                Order::Backward => cur_to = last_pos - 1,
+                            }
+                        }
+                        let mut want_pos: Vec<u64> = (from..=to).collect();
+                        if order == Order::Backward {
+                            want_pos.reverse();
+                        }
+                        let got_pos: Vec<u64> = got.iter().map(|e| e.position).collect();
+                        assert_eq!(
+                            got_pos, want_pos,
+                            "{label} {order:?} {from}..={to} limit={limit} bytes={bytes}"
+                        );
+                        for e in &got {
+                            assert_eq!(e.bytes, payloads[(e.position - 1) as usize]);
+                            assert_eq!(e.stamp, stamp_of(e.position));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact-fit byte boundary test on two consecutive entries: verify `more` is false when no 3rd entry exists,
+        // and true when a 3rd entry exists.
+        let e1_sz = ENTRY_OVERHEAD + payloads[0].len() as u64 + stamp_of(1).map_or(0, |s| s.len() as u64);
+        let e2_sz = ENTRY_OVERHEAD + payloads[1].len() as u64 + stamp_of(2).map_or(0, |s| s.len() as u64);
+        let exact_2 = e1_sz + e2_sz;
+        let p_fit_end = read_answer(
+            &rt,
+            &log,
+            ReadRange {
+                key: "k".into(),
+                generation: Some(1),
+                from: 1,
+                to: 2,
+                limit: 10,
+                bytes: exact_2,
+                order: Order::Forward,
+                stamps_after: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(p_fit_end.entries.len(), 2, "{label}");
+        assert!(!p_fit_end.more, "{label}: exact fit at end must have more=false");
+
+        let p_fit_more = read_answer(
+            &rt,
+            &log,
+            ReadRange {
+                key: "k".into(),
+                generation: Some(1),
+                from: 1,
+                to: 3,
+                limit: 10,
+                bytes: exact_2,
+                order: Order::Forward,
+                stamps_after: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(p_fit_more.entries.len(), 2, "{label}");
+        assert!(
+            p_fit_more.more,
+            "{label}: exact fit with more entries must have more=true"
+        );
+
+        // Move to generation 2 so we also test stamp pagination on an old generation (from disk).
+        let to_ng = log.new_generation;
+        let gen2 = rt
+            .block_on(async move { to_ng.ask(NewGeneration { key: "k".into() }).await })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen2, 2);
+
+        for limit in [1u32, 3, 20] {
+            for bytes in [0u64, ENTRY_OVERHEAD, 120, 400, u64::MAX] {
+                let mut after = 0u64;
+                let mut got_stamps = Vec::new();
+                loop {
+                    let p = read_answer(
+                        &rt,
+                        &log,
+                        ReadRange {
+                            key: "k".into(),
+                            generation: Some(1),
+                            from: 41,
+                            to: 41,
+                            limit,
+                            bytes,
+                            order: Order::Forward,
+                            stamps_after: Some(after),
+                        },
+                    )
+                    .unwrap();
+                    assert!(!p.stamps.is_empty());
+                    after = p.stamps.last().unwrap().seq;
+                    got_stamps.extend(p.stamps.into_iter().map(|s| (s.seq, s.position, s.bytes)));
+                    let remaining = expected_stamps.iter().any(|(s, ..)| *s > after);
+                    assert_eq!(
+                        p.more_stamps, remaining,
+                        "{label} stamps limit={limit} bytes={bytes} after={after}: more_stamps mismatch"
+                    );
+                    if !p.more_stamps {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    got_stamps, expected_stamps,
+                    "{label} stamps limit={limit} bytes={bytes}"
+                );
+            }
+        }
+    }
 }

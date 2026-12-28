@@ -29,6 +29,9 @@ use std::time::Duration;
 /// log that can't be read is damage.
 pub const MAX_BATCH_BYTES: u64 = 4 << 20;
 
+/// What each entry and each stamp counts for beside its bytes, where a reader says how many bytes it wants at most.
+pub const ENTRY_OVERHEAD: u64 = 32;
+
 /// What a log holds: the name of a kind, its version, and how an older version is read.
 ///
 /// The upgrade is there from version 1 on, where it refuses everything. So the first change of the kind adds a case to it, and does
@@ -91,6 +94,41 @@ pub struct LogEntry {
     pub bytes: Vec<u8>,
     /// What was set on it after it was written.
     pub stamp: Option<Vec<u8>>,
+}
+
+impl LogEntry {
+    fn size(&self) -> u64 {
+        ENTRY_OVERHEAD + (self.bytes.len() + self.stamp.as_ref().map_or(0, Vec::len)) as u64
+    }
+}
+
+/// What a reader gets, up to a number of bytes. The first one always fits, else a reader could not get past it.
+struct Taken<T> {
+    items: Vec<T>,
+    left: u64,
+}
+
+impl<T> Taken<T> {
+    fn new(bytes: u64) -> Self {
+        Self {
+            items: Vec::new(),
+            left: bytes,
+        }
+    }
+
+    fn fits(&self, size: u64) -> bool {
+        self.items.is_empty() || size <= self.left
+    }
+
+    /// Whether nothing more fits, however small.
+    fn is_full(&self) -> bool {
+        !self.fits(ENTRY_OVERHEAD)
+    }
+
+    fn push(&mut self, item: T, size: u64) {
+        self.left = self.left.saturating_sub(size);
+        self.items.push(item);
+    }
 }
 
 /// A stamp and the entry it is on. Stamps are numbered in the order in which they were set.

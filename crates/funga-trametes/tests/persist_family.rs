@@ -1,15 +1,16 @@
 //! `PersistFamilyPlugin`: the members of a family come back at the start, and each change is saved.
 
 use funga_stroma::{
-    CallError, Codec, CrashRestartMode, DecodeError, FamilyRead, FamilySlot, In, Key, Message, Plugin, Reader, Reply,
-    Runtime, Setup, SetupError, State, To, crash_sweep_await_points,
+    CallError, Codec, CrashAction, CrashRestartMode, DecodeError, FamilyRead, FamilySlot, In, Key, Message, Plugin,
+    Queue, Reader, Reply, Runtime, Setup, SetupError, State, To, crash_sweep_await_points,
 };
 use funga_trametes::{
-    KeyQuery, MemBacking, PersistFace, PersistFamilyPlugin, PersistFlush, PersistRetry, PutOutcome, Rows, StoreApi,
-    StoreBacking, StoreFace, StoreFuture, StorePlugin, SyncStoreBacking, decode_versioned, encode_versioned,
-    family_key,
+    KeyQuery, MAX_VALUE_BYTES, MemBacking, PersistFace, PersistFamilyPlugin, PersistFlush, PersistReady, PersistRetry,
+    Portion, PutOutcome, Rows, StoreApi, StoreBacking, StoreFace, StoreFuture, StorePlugin, SyncStoreBacking,
+    decode_versioned, encode_versioned, family_key, member_key,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,7 +69,7 @@ impl Plugin for App {
             Ok(Reply(Ok(())))
         };
         s.actor(on_edit, (edit, rows));
-        let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.api, edit, Edit::Restore);
+        let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.api, edit, |p| Edit::Restore(p.members));
         let persist = s.add(persist, "persist")?;
         Ok(AppFace {
             rows: rows.read_only(),
@@ -236,6 +237,7 @@ enum Many {
     Put(Vec<u64>, String),
     Remove(Vec<u64>),
     Swap { goes: u64, comes: u64 },
+    Grow { key: u64, bytes: usize },
 }
 
 struct Synced {
@@ -271,6 +273,7 @@ impl Plugin for Synced {
                         rows.remove(k)?;
                     }
                 }
+                Many::Grow { key, bytes } => rows.put(key, Row("x".repeat(bytes)))?,
                 Many::Swap { goes, comes } => {
                     rows.remove(goes)?;
                     rows.put(comes, Row(format!("swapped {comes}")))?;
@@ -279,7 +282,9 @@ impl Plugin for Synced {
             Ok(Reply(()))
         };
         s.actor(on_many, (many, rows));
-        let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.store.api, many, Many::Restore);
+        let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.store.api, many, |p| {
+            Many::Restore(p.members)
+        });
         let persist = persist
             .with_sync(self.store.sync)
             .with_page_size(self.page)
@@ -553,7 +558,7 @@ fn nothing_is_deleted_while_a_member_cannot_be_read() {
                 Ok(Reply(()))
             };
             s.actor(on_edit, (edit, written));
-            let persist = PersistFamilyPlugin::new(read, "shy/", self.0, edit, ShyEdit::Restore);
+            let persist = PersistFamilyPlugin::new(read, "shy/", self.0, edit, |p| ShyEdit::Restore(p.members));
             Ok((edit, s.add(persist, "persist")?))
         }
     }
@@ -689,7 +694,8 @@ fn a_member_removed_right_after_it_came_back_is_deleted() {
             s.group(all)
                 .on_with(restored, on_restored, (rows, expire))
                 .on_with(expire, on_expire, rows);
-            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.0, restored, Restored);
+            let persist =
+                PersistFamilyPlugin::new(rows.read_only(), "rows/", self.0, restored, |p| Restored(p.members));
             s.add(persist, "persist")
         }
     }
@@ -772,7 +778,7 @@ fn a_member_removed_before_the_first_save_is_deleted_whatever_the_number_of_chan
             s.group(turns)
                 .on_with(taken, on_taken, (rows, work))
                 .on_with(work, on_work, rows);
-            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.store, taken, Taken);
+            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.store, taken, |p| Taken(p.members));
             s.add(persist, "persist")
         }
     }
@@ -842,12 +848,13 @@ fn a_change_at_any_moment_of_the_start_is_saved() {
                             rows.put(k, Row(format!("{text} {k}")))?;
                         }
                     }
-                    Many::Remove(_) | Many::Swap { .. } => {}
+                    Many::Remove(_) | Many::Swap { .. } | Many::Grow { .. } => {}
                 }
                 Ok(Reply(()))
             };
             s.actor(on_many, (many, rows));
-            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.0, many, Many::Restore);
+            let persist =
+                PersistFamilyPlugin::new(rows.read_only(), "rows/", self.0, many, |p| Many::Restore(p.members));
             let persist = s.add(persist, "persist")?;
             Ok(SyncedFace {
                 rows: rows.read_only(),
@@ -896,4 +903,452 @@ fn a_change_at_any_moment_of_the_start_is_saved() {
         lost.len(),
         &lost[..lost.len().min(5)]
     );
+}
+
+/// A family that grew larger than one message comes back in several, and nothing of it is written again. The owner takes no member twice.
+#[test]
+fn a_family_larger_than_a_message_comes_back_in_several() {
+    const EACH: usize = 1 << 20;
+    let slow = Slow::default();
+    let rt = Runtime::stepped(1);
+    let app = synced(&rt, &slow, 512);
+    rt.run_until_settled(1_000);
+    for k in 0..20 {
+        many(&rt, &app, Many::Put(vec![k], "x".repeat(EACH)));
+    }
+    flush(&rt, &app).unwrap();
+    drop(rt);
+    let rt = Runtime::stepped(1);
+    let (_, store) = rt.add(StorePlugin::with_backing(slow.clone()), "main").unwrap();
+    let (_, app) = rt.add(Synced { store, page: 3 }, "synced").unwrap();
+    rt.advance_by(Duration::from_secs(1), 1_000_000);
+    assert!(app.persist.ready.get().unwrap().unwrap().is_restored());
+    assert_eq!(rt.block_on(app.rows.len()).unwrap(), 20);
+    assert_eq!(
+        rt.block_on(app.rows.try_change_seq()).unwrap().unwrap(),
+        20,
+        "each came once"
+    );
+    many(&rt, &app, Many::Remove(vec![7]));
+    flush(&rt, &app).unwrap();
+    assert_eq!(store.stats.get().unwrap().unwrap().puts, 0);
+    assert_eq!(stored(&slow.held).len(), 19);
+}
+
+/// A member may be too large for the owner's queue by itself. The restore fails and says what helps, and nothing is written.
+#[test]
+fn a_member_larger_than_the_owners_queue_fails_the_restore_and_says_why() {
+    #[derive(Debug, Clone, Message)]
+    #[message(name = "test/Narrow@1", key = (), reply = (), queue = Queue { places: 4, bytes: 4 * 2_000 })]
+    struct Narrow(Vec<(u64, Row)>);
+    struct App(StoreApi);
+    impl Plugin for App {
+        type Face = PersistFace;
+        fn build(self, _: Key, s: &mut Setup) -> Result<PersistFace, SetupError> {
+            let rows = s.family_slot::<Row>(());
+            let narrow = s.message::<Narrow>(());
+            let on_narrow = |m: In<Narrow>, rows: FamilySlot<Row>| -> Result<Reply<()>, CallError> {
+                for (k, row) in m.into_inner().0 {
+                    rows.put(k, row)?;
+                }
+                Ok(Reply(()))
+            };
+            s.actor(on_narrow, (narrow, rows));
+            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.0, narrow, |p| Narrow(p.members));
+            s.add(persist, "persist")
+        }
+    }
+    for (size, comes_back) in [(1_500, true), (2_000, false)] {
+        let held = MemBacking::new();
+        for k in 0..5 {
+            let row = encode_versioned(&Row("x".repeat(if k == 3 { size } else { 900 })));
+            assert!(held.put(&family_key::<Row>("rows/", &k), row).is_stored());
+        }
+        let before = held.scan(&KeyQuery::all(), 99).unwrap();
+        let rt = Runtime::stepped(1);
+        let (_, store) = rt.add(StorePlugin::with_sync_backing(held.clone()), "main").unwrap();
+        let (_, persist) = rt.add(App(store.api), ()).unwrap();
+        rt.advance_by(Duration::from_secs(1), 1_000_000);
+        let ready = persist.ready.get().unwrap().unwrap();
+        assert_eq!(ready.is_restored(), comes_back, "{ready:?}");
+        if let Some(e) = ready.error() {
+            assert!(e.to_string().contains("larger `Queue`"), "{e}");
+        }
+        assert_eq!(held.scan(&KeyQuery::all(), 99).unwrap(), before);
+    }
+}
+
+/// A member that no store takes holds up what comes after it, and that is told. Once it is smaller, all is saved.
+#[test]
+fn a_member_too_large_for_the_store_is_told_and_all_is_saved_when_it_is_smaller() {
+    for size in [MAX_VALUE_BYTES, 3 * MAX_VALUE_BYTES] {
+        let (rt, slow) = (Runtime::stepped(1), Slow::default());
+        let app = synced(&rt, &slow, 512);
+        rt.run_until_settled(1_000);
+        many(&rt, &app, Many::Put(vec![1], "small".into()));
+        many(&rt, &app, Many::Grow { key: 2, bytes: size });
+        many(&rt, &app, Many::Put(vec![3], "small".into()));
+        let why = flush(&rt, &app).unwrap_err();
+        assert!(why.contains("more than a store takes"), "{why}");
+        let health = app.persist.health.get().unwrap().unwrap();
+        assert!(health.dirty && health.last_error.is_some_and(|e| e.contains("more than a store takes")));
+        many(&rt, &app, Many::Put(vec![2], "small".into()));
+        flush(&rt, &app).unwrap();
+        assert_eq!(stored(&slow.held), ["small 1", "small 2", "small 3"]);
+    }
+}
+
+#[derive(Debug, Clone, Message)]
+#[message(name = "test/RestoreSome@1", key = (), reply = Result<(), String>, queue = Queue { places: 4, bytes: 4 * 2_000 })]
+struct Restore(Vec<(u64, Row)>);
+
+/// Of these a message to the owner has room for one.
+fn six_portions() -> MemBacking {
+    let held = MemBacking::new();
+    for k in 0..6 {
+        let row = encode_versioned(&Row(format!("v{k}:{}", "x".repeat(900))));
+        assert!(held.put(&family_key::<Row>("rows/", &k), row).is_stored());
+    }
+    held
+}
+
+fn stored_keys(held: &MemBacking) -> BTreeSet<u64> {
+    held.scan(&KeyQuery::prefix("rows/"), 999)
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| {
+            let _ = decode_versioned::<Row>(&k, &v).unwrap();
+            member_key::<Row>("rows/", &k).unwrap()
+        })
+        .collect()
+}
+
+/// Neither a refusal in the middle nor a crash between two portions deletes anything, and a restore that is tried again gives all.
+#[test]
+fn a_restore_that_ends_between_two_portions_deletes_nothing() {
+    #[derive(Clone, Default)]
+    struct Behavior {
+        refuse_on_call: Option<usize>,
+        calls: Arc<AtomicUsize>,
+    }
+    struct App {
+        store: StoreApi,
+        behavior: Behavior,
+    }
+    impl Plugin for App {
+        type Face = (FamilyRead<Row>, PersistFace);
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let rows = s.family_slot::<Row>(());
+            let cmd = s.message::<Restore>(());
+            let beh = self.behavior;
+            s.actor(
+                move |m: In<Restore>, rows: FamilySlot<Row>| -> Result<Reply<Result<(), String>>, CallError> {
+                    let n = beh.calls.fetch_add(1, SeqCst) + 1;
+                    if beh.refuse_on_call == Some(n) {
+                        return Ok(Reply(Err("not this one".into())));
+                    }
+                    for (k, r) in m.into_inner().0 {
+                        rows.put(k, r)?;
+                    }
+                    Ok(Reply(Ok(())))
+                },
+                (cmd, rows),
+            );
+            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.store, cmd, |p| Restore(p.members));
+            let face = s.add(persist, "persist")?;
+            Ok((rows.read_only(), face))
+        }
+    }
+
+    // The third portion is refused.
+    {
+        let held = six_portions();
+        let rt = Runtime::stepped(301);
+        let (_, store) = rt.add(StorePlugin::with_sync_backing(held.clone()), "main").unwrap();
+        let beh = Behavior {
+            refuse_on_call: Some(3),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let (_, (rows, persist)) = rt
+            .add(
+                App {
+                    store: store.api,
+                    behavior: beh.clone(),
+                },
+                (),
+            )
+            .unwrap();
+        rt.advance_by(Duration::from_secs(2), 2_000_000);
+        assert_eq!(beh.calls.load(SeqCst), 3, "stopped on portion 3");
+        assert!(persist.ready.get().unwrap().unwrap().error().is_some());
+        assert_eq!(rt.block_on(rows.len()).unwrap(), 2, "owner took portions 1-2");
+        assert_eq!(
+            stored_keys(&held),
+            (0..6).collect(),
+            "refusal on portion 3 deletes nothing"
+        );
+    }
+
+    // Whoever restores crashes after the second one.
+    {
+        let held = six_portions();
+        let rt = Runtime::stepped(302);
+        let (_, store) = rt.add(StorePlugin::with_sync_backing(held.clone()), "main").unwrap();
+        let beh = Behavior::default();
+        let (_, (rows, persist)) = rt
+            .add(
+                App {
+                    store: store.api,
+                    behavior: beh.clone(),
+                },
+                (),
+            )
+            .unwrap();
+
+        let crashed = Arc::new(AtomicBool::new(false));
+        let c = crashed.clone();
+        let calls_c = beh.calls.clone();
+        rt.set_await_hook(move |ap| {
+            if ap.target.contains("PersistReady@1") && calls_c.load(SeqCst) == 2 && !c.swap(true, SeqCst) {
+                CrashAction::Crash("crash between portions 2 and 3".into())
+            } else {
+                CrashAction::Continue
+            }
+        });
+
+        rt.advance_by(Duration::from_secs(2), 2_000_000);
+        assert!(crashed.load(SeqCst), "crash fired between portions 2 and 3");
+        assert_eq!(persist.ready.get().unwrap().unwrap(), PersistReady::Pending);
+        assert_eq!(rt.block_on(rows.len()).unwrap(), 2, "portions 1-2 already in family");
+        assert_eq!(
+            stored_keys(&held),
+            (0..6).collect(),
+            "crash between portions deletes nothing"
+        );
+
+        rt.block_on(persist.retry.ask(PersistRetry)).unwrap().unwrap();
+        rt.advance_by(Duration::from_secs(2), 2_000_000);
+        assert!(persist.ready.get().unwrap().unwrap().is_restored());
+        rt.block_on(persist.flush.ask(PersistFlush)).unwrap().unwrap().unwrap();
+        assert_eq!(rt.block_on(rows.len()).unwrap(), 6);
+        assert_eq!(stored_keys(&held), (0..6).collect());
+    }
+}
+
+/// The owner is replaced at each step of the restore. The next one gets all portions, beginning with the first, and none that was meant for
+/// the one before it.
+#[test]
+fn an_owner_that_comes_between_two_portions_gets_all_from_the_first() {
+    struct ExternalOwner {
+        received: Arc<Mutex<Vec<Vec<u64>>>>,
+    }
+    impl Plugin for ExternalOwner {
+        type Face = ();
+        fn build(self, _: Key, s: &mut Setup) -> Result<(), SetupError> {
+            let rows = s.family_slot::<Row>(());
+            let cmd = s.message::<Restore>(());
+            let received = self.received;
+            s.actor(
+                move |m: In<Restore>, rows: FamilySlot<Row>| -> Result<Reply<Result<(), String>>, CallError> {
+                    let batch = m.into_inner().0;
+                    received.lock().unwrap().push(batch.iter().map(|(k, _)| *k).collect());
+                    for (k, r) in batch {
+                        rows.put(k, r)?;
+                    }
+                    Ok(Reply(Ok(())))
+                },
+                (cmd, rows),
+            );
+            Ok(())
+        }
+    }
+
+    struct ExternalSaver(StoreApi);
+    impl Plugin for ExternalSaver {
+        type Face = (FamilyRead<Row>, PersistFace);
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let rows = s.import_family::<Row>();
+            let cmd = s.import_message::<Restore>(());
+            let persist = PersistFamilyPlugin::new(rows, "rows/", self.0, cmd, |p| Restore(p.members))
+                .with_retry_after(Duration::from_millis(20));
+            let face = s.add(persist, "persist")?;
+            Ok((rows, face))
+        }
+    }
+
+    let mut ended = false;
+    for moment in 0..500 {
+        let held = six_portions();
+        let rt = Runtime::stepped(moment % 7);
+        let (_, store) = rt.add(StorePlugin::with_sync_backing(held.clone()), "main").unwrap();
+
+        let (h1, ()) = rt
+            .add(
+                ExternalOwner {
+                    received: Arc::default(),
+                },
+                "owner",
+            )
+            .unwrap();
+        let (_, (rows, persist)) = rt.add(ExternalSaver(store.api), "saver").unwrap();
+
+        let settled = rt.run_until_settled(moment).steps() < moment;
+        rt.remove(h1);
+        let rec2 = Arc::new(Mutex::new(Vec::new()));
+        let (_h2, ()) = rt.add(ExternalOwner { received: rec2.clone() }, "owner").unwrap();
+
+        rt.advance_by(Duration::from_secs(3), 5_000_000);
+        assert!(persist.ready.get().unwrap().unwrap().is_restored(), "moment={moment}");
+        rt.block_on(persist.flush.ask(PersistFlush)).unwrap().unwrap().unwrap();
+        assert_eq!(rt.block_on(rows.len()).unwrap(), 6, "moment={moment}");
+        assert_eq!(stored_keys(&held), (0..6).collect(), "moment={moment}");
+        let got: Vec<Vec<u64>> = (0..6).map(|k| vec![k]).collect();
+        assert_eq!(*rec2.lock().unwrap(), got, "moment={moment}");
+        ended = settled;
+        if ended {
+            break;
+        }
+    }
+    assert!(ended, "every step was reached");
+}
+
+/// Between two portions the owner removes what it was given, adds a member, and writes one that is still to come. The first two are changes
+/// like any other; what is still to come replaces what was written before it.
+#[test]
+fn what_the_owner_changes_between_two_portions_is_saved() {
+    struct ChangingOwner(StoreApi);
+    impl Plugin for ChangingOwner {
+        type Face = (FamilyRead<Row>, PersistFace);
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let rows = s.family_slot::<Row>(());
+            let cmd = s.message::<Restore>(());
+            let calls = Arc::new(AtomicUsize::new(0));
+            s.actor(
+                move |m: In<Restore>, rows: FamilySlot<Row>| -> Result<Reply<Result<(), String>>, CallError> {
+                    for (k, r) in m.into_inner().0 {
+                        rows.put(k, r)?;
+                    }
+                    if calls.fetch_add(1, SeqCst) == 1 {
+                        rows.remove(0)?;
+                        rows.put(99, Row("new".into()))?;
+                        rows.put(4, Row("early".into()))?;
+                    }
+                    Ok(Reply(Ok(())))
+                },
+                (cmd, rows),
+            );
+            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.0, cmd, |p| Restore(p.members));
+            let face = s.add(persist, "persist")?;
+            Ok((rows.read_only(), face))
+        }
+    }
+
+    let held = six_portions();
+    let rt = Runtime::stepped(304);
+    let (_, store) = rt.add(StorePlugin::with_sync_backing(held.clone()), "main").unwrap();
+    let (_, (rows, persist)) = rt.add(ChangingOwner(store.api), ()).unwrap();
+    rt.advance_by(Duration::from_secs(2), 2_000_000);
+    assert!(persist.ready.get().unwrap().unwrap().is_restored());
+    rt.block_on(persist.flush.ask(PersistFlush)).unwrap().unwrap().unwrap();
+
+    assert_eq!(stored_keys(&held), [1, 2, 3, 4, 5, 99].into_iter().collect());
+    let v4 = rt.block_on(rows.get(4)).unwrap().unwrap();
+    assert!(v4.0.starts_with("v4:"), "{}", v4.0);
+}
+
+/// What an owner does with a portion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    /// It adds it to what it has.
+    Adds,
+    /// It clears the family before each one.
+    Replaces,
+    /// It clears the family before the first one.
+    ClearsAtTheFirst,
+    /// It takes only what comes with the last one, as if all else had expired.
+    OnlyTheLast,
+}
+
+/// An owner that puts each portion in place of the others would have all but the last deleted. It is told so, and nothing is deleted. One
+/// that clears what it had before the first portion, or lets most of what is stored expire, does nothing wrong.
+#[test]
+fn an_owner_that_replaces_each_portion_by_the_next_is_refused_and_nothing_is_deleted() {
+    #[derive(Debug, Clone, Message)]
+    #[message(name = "test/Give@1", key = (), reply = (), queue = Queue { places: 4, bytes: 4 * 2_000 })]
+    struct Give(Portion<u64, Row>);
+    struct App(StoreApi, Takes);
+    impl Plugin for App {
+        type Face = (FamilyRead<Row>, PersistFace);
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let takes = self.1;
+            let rows = s.family_slot::<Row>(());
+            // Of its own, before anything is restored.
+            rows.put(50, Row("own".into()))
+                .map_err(|e| SetupError::new("row", e.to_string(), ""))?;
+            let give = s.message::<Give>(());
+            let on_give = move |m: In<Give>, rows: FamilySlot<Row>| async move {
+                let Portion { members, first, last } = m.into_inner().0;
+                if takes == Takes::Replaces || (takes == Takes::ClearsAtTheFirst && first) {
+                    for k in rows.try_keys_limited(.., 1_000).await? {
+                        rows.remove(k)?;
+                    }
+                }
+                if takes != Takes::OnlyTheLast || last {
+                    for (k, row) in members {
+                        rows.put(k, row)?;
+                    }
+                }
+                Ok::<_, CallError>(Reply(()))
+            };
+            s.actor(on_give, (give, rows));
+            let persist = PersistFamilyPlugin::new(rows.read_only(), "rows/", self.0, give, Give);
+            Ok((rows.read_only(), s.add(persist, "persist")?))
+        }
+    }
+    for (takes, left) in [
+        (Takes::Adds, Some(vec![0, 1, 2, 3, 4, 5, 50])),
+        (Takes::ClearsAtTheFirst, Some(vec![0, 1, 2, 3, 4, 5])),
+        (Takes::OnlyTheLast, Some(vec![5, 50])),
+        (Takes::Replaces, None),
+    ] {
+        let held = six_portions();
+        let rt = Runtime::stepped(305);
+        let (_, store) = rt.add(StorePlugin::with_sync_backing(held.clone()), "main").unwrap();
+        let (_, (rows, persist)) = rt.add(App(store.api, takes), ()).unwrap();
+        rt.advance_by(Duration::from_secs(2), 2_000_000);
+        let ready = persist.ready.get().unwrap().unwrap();
+        let flushed = rt.block_on(persist.flush.ask(PersistFlush)).unwrap().unwrap();
+        match left {
+            Some(left) => {
+                assert!(
+                    ready.is_restored() && flushed.is_ok(),
+                    "{takes:?}: {ready:?}, {flushed:?}"
+                );
+                assert_eq!(rt.block_on(rows.len()).unwrap(), left.len(), "{takes:?}");
+                assert_eq!(stored_keys(&held), left.into_iter().collect(), "{takes:?}");
+            }
+            None => {
+                let why = ready.error().map(ToString::to_string).unwrap_or_default();
+                assert!(
+                    why.contains("Portion::first") && flushed.is_err(),
+                    "{ready:?}, {flushed:?}"
+                );
+                assert_eq!(stored_keys(&held), (0..6).collect());
+            }
+        }
+    }
+}
+
+/// The envelope is stored too, so a member is as large as a value less what the documentation says.
+#[test]
+fn the_largest_member_is_a_value_less_its_envelope() {
+    // Four more are the length of the text.
+    let largest = MAX_VALUE_BYTES - 22 - "test/Row".len() - 4;
+    for (size, taken) in [(largest, true), (largest + 1, false)] {
+        let (rt, slow) = (Runtime::stepped(1), Slow::default());
+        let app = synced(&rt, &slow, 512);
+        rt.run_until_settled(1_000);
+        many(&rt, &app, Many::Grow { key: 2, bytes: size });
+        assert_eq!(flush(&rt, &app).is_ok(), taken, "{size}");
+    }
 }

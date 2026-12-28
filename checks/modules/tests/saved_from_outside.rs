@@ -27,7 +27,7 @@ impl Plugin for Saver {
         let rows = s.import_family_from::<Row>(OWNER);
         let edit = s.import_message_from::<Edit>(OWNER, ());
         let saved_doc = PersistPlugin::new(doc, "doc", self.0.get, self.0.put, edit, Edit::Doc);
-        let saved_rows = PersistFamilyPlugin::new(rows, "rows/", self.0, edit, Edit::Rows);
+        let saved_rows = PersistFamilyPlugin::new(rows, "rows/", self.0, edit, |p| Edit::Rows(p.members));
         let saved = [s.add(saved_doc, "saved-doc")?, s.add(saved_rows, "saved-rows")?];
         Ok(SaverFace { doc, rows, edit, saved })
     }

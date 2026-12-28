@@ -1,7 +1,7 @@
 //! What a store is asked, and its faces.
 
 use crate::envelope::{self, StoreError};
-use funga_stroma::{CallError, Codec, Face, Message, State, StateKind, To};
+use funga_stroma::{CallError, Codec, Face, Message, Queue, State, StateKind, To};
 use std::ops::Bound;
 
 /// The longest key a store takes.
@@ -13,7 +13,31 @@ pub const MAX_BATCH_ENTRIES: usize = 1024;
 /// The most bytes, keys and values together, of one [`PutBatch`].
 pub const MAX_BATCH_BYTES: usize = 8 << 20;
 
-/// Stores `val` under `key`, in place of what was there.
+/// Room for the largest batch with the lengths of its keys and values, and for one a little larger: the store answers that with what it
+/// takes.
+const BATCH_QUEUE: Queue = Queue {
+    places: Queue::DEFAULT.places,
+    bytes: Queue::DEFAULT.places * (MAX_BATCH_BYTES + (1 << 20)),
+};
+
+/// Whether a store takes this entry, of whatever backing, so that a module which works with one works with another.
+pub(crate) fn check_entry(key: &str, val: &[u8]) -> Result<(), String> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(format!(
+            "a key of {} bytes is longer than a store takes ({MAX_KEY_BYTES}); use a shorter one",
+            key.len()
+        ));
+    }
+    if val.len() > MAX_VALUE_BYTES {
+        return Err(format!(
+            "a value of {} bytes is more than a store takes ({MAX_VALUE_BYTES}); split it",
+            val.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Stores `val` under `key`, in place of what was there: at most [`MAX_VALUE_BYTES`] under a key of at most [`MAX_KEY_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "store/Put@1", reply = PutOutcome)]
 pub struct Put {
@@ -41,9 +65,10 @@ impl PutOutcome {
     }
 }
 
-/// Stores all entries, or none of them, also across a crash. Of two entries with one key the later counts.
+/// Stores all entries, or none of them, also across a crash. Of two entries with one key the later counts. There are at most
+/// [`MAX_BATCH_ENTRIES`], with [`MAX_BATCH_BYTES`] together.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
-#[message(name = "store/PutBatch@1", reply = PutOutcome)]
+#[message(name = "store/PutBatch@1", reply = PutOutcome, queue = BATCH_QUEUE)]
 pub struct PutBatch {
     pub entries: Vec<(String, Vec<u8>)>,
 }
@@ -85,6 +110,9 @@ pub struct List {
 pub type Rows = Vec<(String, Vec<u8>)>;
 
 /// The entries that `query` selects, ascending by key, at most `limit`.
+///
+/// The answer is as large as these are, up to [`MAX_VALUE_BYTES`] each, and is made in memory. So ask for few at a time where values are
+/// large, and go on with [`KeyQuery::after`]. A module without memory for the answer gets an error in its place.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "store/Scan@1", reply = Result<Rows, String>)]
 pub struct Scan {

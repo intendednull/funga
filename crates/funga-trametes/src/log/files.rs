@@ -6,7 +6,7 @@
 //! Opening a log reads its two directories and its last segment, and nothing else of the home.
 
 use super::stamps::Stamps;
-use super::{LogEntry, LogHead, LogKind, LogOptions, MAX_BATCH_BYTES, Order, Retention, StampRecord};
+use super::{LogEntry, LogHead, LogKind, LogOptions, MAX_BATCH_BYTES, Order, Retention, StampRecord, Taken};
 use crate::disk::frame::{self, FRAME_OVERHEAD, HeaderError, INDEX_STRIDE, Index, MAX_HEADER};
 use crate::disk::{Disk, DiskError, Home, Truncation, create_dirs, file_name};
 use crate::messages::MAX_KEY_BYTES;
@@ -385,12 +385,24 @@ impl Log {
         result
     }
 
-    /// The stamps of generation `g` set after stamp `seq`, by seq, at most `limit`.
-    pub fn stamps_after(&self, g: u32, seq: u64, limit: usize) -> Result<Vec<StampRecord>, DiskError> {
+    /// The stamps of generation `g` set after stamp `seq`, by seq, at most `limit` and together at most `bytes`, as [`Log::range`]
+    /// counts them.
+    pub fn stamps_after(&self, g: u32, seq: u64, limit: usize, bytes: u64) -> Result<Vec<StampRecord>, DiskError> {
+        Ok(self.stamps_page(g, seq, limit, bytes)?.0)
+    }
+
+    /// The same, and whether there are more.
+    pub(super) fn stamps_page(
+        &self,
+        g: u32,
+        seq: u64,
+        limit: usize,
+        bytes: u64,
+    ) -> Result<(Vec<StampRecord>, bool), DiskError> {
         if g == self.generation {
-            return Ok(self.stamps.after(seq, limit));
+            return Ok(self.stamps.after(seq, limit, bytes));
         }
-        Ok(Stamps::load(self.disk(), &stamps_path(&self.gen_dir(g)), 0, false)?.after(seq, limit))
+        Ok(Stamps::load(self.disk(), &stamps_path(&self.gen_dir(g)), 0, false)?.after(seq, limit, bytes))
     }
 
     /// Appends `entries` as one batch and returns their positions once they are durable: one sync of the segment. A batch that starts a
@@ -688,10 +700,34 @@ impl Log {
         self.disk().sync_dir(&self.dir).map_err(io(&self.dir, "sync"))
     }
 
-    /// The entries of generation `g` with positions in `from..=to`, at most `limit`, from `from`
-    /// up (`Forward`) or from `to` down (`Backward`). Reads only the segments holding them. Asking
-    /// for a position retention removed is `Trimmed`, never a silent skip.
-    pub fn range(&self, g: u32, from: u64, to: u64, limit: usize, order: Order) -> Result<Vec<LogEntry>, DiskError> {
+    /// The entries of generation `g` with positions in `from..=to`, from `from` up (`Forward`) or from `to` down (`Backward`): at most
+    /// `limit`, and together at most `bytes`, where each counts [`super::ENTRY_OVERHEAD`] more than itself and its stamp. One comes in any
+    /// case, however large it is. Whoever wants all goes on behind the last one until nothing comes.
+    ///
+    /// Reads only the segments that hold them, and of these not much more than `bytes`. Asking for a position that retention removed is
+    /// `Trimmed`, never a silent skip.
+    pub fn range(
+        &self,
+        g: u32,
+        from: u64,
+        to: u64,
+        limit: usize,
+        bytes: u64,
+        order: Order,
+    ) -> Result<Vec<LogEntry>, DiskError> {
+        Ok(self.page(g, from, to, limit, bytes, order)?.0)
+    }
+
+    /// The same, and whether there are more of them in `from..=to`.
+    pub(super) fn page(
+        &self,
+        g: u32,
+        from: u64,
+        to: u64,
+        limit: usize,
+        bytes: u64,
+        order: Order,
+    ) -> Result<(Vec<LogEntry>, bool), DiskError> {
         let (segments, head) = if g == self.generation {
             let mut segs = self.sealed.clone();
             segs.extend(self.active.as_ref().map(|a| a.seg.clone()));
@@ -722,22 +758,15 @@ impl Log {
         let from = from.max(1);
         let to = to.min(head.last);
         if from > to || limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), from <= to));
         }
-        let span = (to - from).saturating_add(1).min(limit as u64);
+        let asked = (to - from).saturating_add(1);
+        let span = asked.min(limit as u64);
         let (lo, hi) = match order {
             Order::Forward => (from, from + span - 1),
             Order::Backward => (to + 1 - span, to),
         };
-        let mut out = Vec::new();
-        for (i, seg) in segments.iter().enumerate() {
-            let end = segments.get(i + 1).map_or(head.last, |n| n.base - 1);
-            if seg.base > hi || end < lo {
-                continue;
-            }
-            self.read_segment(seg, lo.max(seg.base), hi.min(end), &mut out)?;
-        }
-        // Fold the stamps on (the current generation's from memory, an old one's from its file).
+        // The current generation's stamps are in memory, an old one's in its file.
         let old;
         let stamps = if g == self.generation {
             &self.stamps
@@ -745,56 +774,86 @@ impl Log {
             old = Stamps::load(self.disk(), &stamps_path(&self.gen_dir(g)), head.first_kept, false)?;
             &old
         };
-        for e in &mut out {
-            e.stamp = stamps.get(e.position).cloned();
+        let mut parts = Vec::new();
+        for (i, seg) in segments.iter().enumerate() {
+            let end = segments.get(i + 1).map_or(head.last, |n| n.base - 1);
+            if seg.base <= hi && end >= lo {
+                parts.push((seg, lo.max(seg.base), hi.min(end)));
+            }
         }
         if order == Order::Backward {
-            out.reverse();
+            parts.reverse();
         }
-        Ok(out)
+        let mut page = Taken::new(bytes);
+        for (seg, lo, hi) in parts {
+            if !self.read_segment(seg, lo, hi, order, stamps, &mut page)? {
+                return Ok((page.items, true));
+            }
+        }
+        Ok((page.items, span < asked))
     }
 
-    /// Appends the entries `lo..=hi` of `seg` to `out`, upgraded to the current version.
-    fn read_segment(&self, seg: &Segment, lo: u64, hi: u64, out: &mut Vec<LogEntry>) -> Result<(), DiskError> {
-        let disk = self.disk();
-        let header = self.header(
-            seg,
-            &disk.read_at(&seg.path, 0, MAX_HEADER).map_err(io(&seg.path, "read"))?,
-        )?;
+    /// Puts the entries `lo..=hi` of `seg` on `page`, in `order`, upgraded to the current version and with their stamps. `false` if not all
+    /// of them fit.
+    fn read_segment(
+        &self,
+        seg: &Segment,
+        mut lo: u64,
+        mut hi: u64,
+        order: Order,
+        stamps: &Stamps,
+        page: &mut Taken<LogEntry>,
+    ) -> Result<bool, DiskError> {
+        if page.is_full() {
+            return Ok(false);
+        }
+        let head = self.disk().read_at(&seg.path, 0, MAX_HEADER);
+        let header = self.header(seg, &head.map_err(io(&seg.path, "read"))?)?;
         let index = match &self.active {
             Some(a) if a.seg.base == seg.base && a.seg.path == seg.path => a.index(),
             _ => self.index_of(seg)?,
         };
-        let stride = index.stride;
-        let first_slot = ((lo - seg.base) / stride) as usize;
-        let start = index.offsets.get(first_slot).copied().unwrap_or(index.data_end);
-        let end = index
-            .offsets
-            .get(((hi - seg.base) / stride + 1) as usize)
-            .copied()
-            .unwrap_or(index.data_end);
-        let bytes = disk
-            .read_at(&seg.path, start, end - start)
-            .map_err(io(&seg.path, "read"))?;
-        let scan = frame::scan(&bytes, 0, start);
-        // `end` is the boundary of a frame, so all up to it has to read; only a batch may be open.
-        if scan.end != end {
-            let reason = scan
-                .stopped
-                .unwrap_or_else(|| format!("its frames end at {}, its index says {end}", scan.end));
-            return Err(DiskError::Corrupt {
-                path: seg.path.clone(),
-                reason,
-            });
-        }
-        let mut position = seg.base + first_slot as u64 * stride;
-        for (_, range) in scan.frames {
-            if position > hi {
-                break;
+        // The index knows where every so many entries begin. What lies between two such places is read as a whole.
+        let slot = |position: u64| (position - seg.base) / index.stride;
+        let first_of = |slot: u64| seg.base + slot * index.stride;
+        let offset = |slot: u64| index.offsets.get(slot as usize).copied().unwrap_or(index.data_end);
+        while lo <= hi {
+            if page.is_full() {
+                return Ok(false);
             }
-            if position >= lo {
-                let raw = bytes.get(range).unwrap_or_default();
-                let entry = if header.kind_version == self.kind.version {
+            // As much at once as there is room for, and at least from one place to the next.
+            let (mut first, mut last) = match order {
+                Order::Forward => (slot(lo), slot(lo)),
+                Order::Backward => (slot(hi), slot(hi)),
+            };
+            let fits = |first, last| offset(last + 1).saturating_sub(offset(first)) <= page.left;
+            match order {
+                Order::Forward => {
+                    while last < slot(hi) && fits(first, last + 1) {
+                        last += 1;
+                    }
+                }
+                Order::Backward => {
+                    while first > slot(lo) && fits(first - 1, last) {
+                        first -= 1;
+                    }
+                }
+            }
+            let bytes = self.read_frames(seg, offset(first), offset(last + 1))?;
+            let mut found: Vec<(u64, std::ops::Range<usize>)> = (first_of(first)..).zip(bytes.1).collect();
+            let end = hi.min(first_of(last + 1) - 1);
+            if found.last().is_none_or(|(position, _)| *position < end) {
+                let at = found.last().map_or(first_of(first) - 1, |(position, _)| *position);
+                let reason = format!("it ends at {at} where its neighbours say {end}");
+                return Err(DiskError::corrupt(&seg.path, reason));
+            }
+            found.retain(|(position, _)| (lo..=hi).contains(position));
+            if order == Order::Backward {
+                found.reverse();
+            }
+            for (position, range) in found {
+                let raw = bytes.0.get(range).unwrap_or_default();
+                let bytes = if header.kind_version == self.kind.version {
                     raw.to_vec()
                 } else {
                     (self.kind.upgrade)(header.kind_version, raw).map_err(|reason| DiskError::Upgrade {
@@ -804,21 +863,44 @@ impl Log {
                         reason,
                     })?
                 };
-                out.push(LogEntry {
+                let entry = LogEntry {
                     position,
-                    bytes: entry,
-                    stamp: None,
-                });
+                    bytes,
+                    stamp: stamps.get(position).cloned(),
+                };
+                let size = entry.size();
+                if !page.fits(size) {
+                    return Ok(false);
+                }
+                page.push(entry, size);
             }
-            position += 1;
+            match order {
+                Order::Forward => lo = first_of(last + 1),
+                Order::Backward => hi = first_of(first) - 1,
+            }
         }
-        if position <= hi {
-            return Err(DiskError::Corrupt {
-                path: seg.path.clone(),
-                reason: format!("it ends at {} where its neighbours say {hi}", position - 1),
-            });
+        Ok(true)
+    }
+
+    /// The bytes from `start` to `end`, both the boundaries of frames, and where the payloads are in them.
+    fn read_frames(
+        &self,
+        seg: &Segment,
+        start: u64,
+        end: u64,
+    ) -> Result<(Vec<u8>, Vec<std::ops::Range<usize>>), DiskError> {
+        let bytes = self.disk().read_at(&seg.path, start, end.saturating_sub(start));
+        let bytes = bytes.map_err(io(&seg.path, "read"))?;
+        let scan = frame::scan(&bytes, 0, start);
+        // So all of it has to read; only a batch may be open.
+        if scan.end != end {
+            let reason = scan
+                .stopped
+                .unwrap_or_else(|| format!("its frames end at {}, its index says {end}", scan.end));
+            return Err(DiskError::corrupt(&seg.path, reason));
         }
-        Ok(())
+        let payloads = scan.frames.into_iter().map(|(_, payload)| payload).collect();
+        Ok((bytes, payloads))
     }
 
     /// A sealed segment's index, rebuilt (and rewritten) from the segment when missing, damaged or

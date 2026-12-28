@@ -36,3 +36,9 @@ An imported slot can change limits when the receiver first declares it only if i
 A field marked `#[moved]` needs only `MovedData`. Such messages stay in typed native slots and cannot be replayed by decline. They are charged for their inline size plus ordinary fields' encoded sizes. Bound any allocations behind moved fields separately.
 
 `LogSlot::append` returns 1 for the first entry.
+
+## Storage (`funga-trametes`)
+
+- Pages of a log have a largest size. `ReadRange`, `Log::range` and `Log::stamps_after` take `bytes` beside the limit; `u64::MAX` is as before. At least one entry always comes. `Page` says with `more` and `more_stamps` whether there are others, since a page can now end before its limit.
+- `LogWatcher` has `page_bytes`, 4 MiB in `LogWatcher::new`, and never offers more than the consumer's queue takes. An entry that is too large by itself is told as `Delivery::Failed`. `WatchState` has `stamp_failure`, the same for a stamp.
+- A saved family is restored in as many messages as it needs, so it can be larger than one. The closure given to `PersistFamilyPlugin::new` gets a `Portion` instead of a vector: `members`, and whether it is the `first` and the `last`. The owner adds each portion to those before, and clears members of its own only at the first. If it replaces them, the restore fails and nothing is deleted.

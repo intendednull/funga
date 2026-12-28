@@ -3,25 +3,97 @@
 use super::family_save::{self, Cursor, FamilySaver, Member, Start, Written, on_change, on_flush, on_save};
 use super::{
     Known, Options, PersistFace, PersistReady, ReadStored, Restore, RestoreAnswer, Saver, Slots, check_owned, give,
-    on_restore_now,
+    largest, on_restore_now,
 };
 use crate::envelope::{StoreError, encode_versioned};
 use crate::messages::{KeyQuery, Scan, StoreApi, StoreSync};
-use funga_stroma::{Codec, Config, FamilyRead, In, Key, Plugin, RequestKind, Setup, SetupError, StateKind, To};
+use funga_stroma::{
+    Codec, Config, FamilyRead, In, Key, OwnerId, Plugin, RequestKind, Setup, SetupError, StateKind, To,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Some of the members that were stored, for the owner of the family, who adds them to those that it has.
+///
+/// All members come once, in as many portions as they need to fit into messages. A restore that is tried again, or for the next owner,
+/// begins anew with the first.
+#[derive(Debug, Clone, PartialEq, Eq, Codec)]
+pub struct Portion<K, V> {
+    pub members: Vec<(K, V)>,
+    /// Nothing came before this. An owner with members of its own can remove them now, and only now: later that would remove what came
+    /// with the portions before.
+    pub first: bool,
+    /// Nothing comes after this. What is no member when it was taken is deleted from the store.
+    pub last: bool,
+}
+
 /// Brings the members of a family back at the start, and saves each one that changes and forgets each one that is removed.
 ///
-/// The family has one writer, its owner. So what was stored goes to the owner as one message, which `message` makes and `apply`
-/// takes, and the owner answers with a [`RestoreAnswer`] when all of them are members. Until [`PersistFace::ready`] says that it is
-/// restored, the family may be empty although something is stored.
+/// The family has one writer, its owner. So what was stored goes to the owner in messages, one after the other: each has a [`Portion`] of
+/// the members, `message` makes it and `apply` takes it, and the owner answers with a [`RestoreAnswer`] when all that were in it are
+/// members. A small family is a single portion. Until [`PersistFace::ready`] says that it is restored, not all are there.
 ///
-/// Whatever is no member after that answer was removed by the owner, and is deleted. So an owner that can't take one of them has to
-/// refuse, and must not answer while it still puts them in.
+/// ```
+/// use funga_stroma::{CallError, FamilySlot, In, Key, Message, Plugin, Reply, Setup, SetupError, State};
+/// use funga_trametes::{PersistFace, PersistFamilyPlugin, Portion, StoreApi};
+///
+/// #[derive(Debug, Clone, PartialEq, State)]
+/// #[state(name = "notes/Note@1", key = u64)]
+/// struct Note(String);
+///
+/// #[derive(Debug, Clone, Message)]
+/// #[message(name = "notes/Edit@1", key = (), reply = ())]
+/// enum Edit {
+///     Write(u64, String),
+///     Restore(Portion<u64, Note>),
+/// }
+///
+/// fn on_edit(m: In<Edit>, notes: FamilySlot<Note>) -> Result<Reply<()>, CallError> {
+///     match m.into_inner() {
+///         Edit::Write(key, text) => notes.put(key, Note(text))?,
+///         Edit::Restore(portion) => {
+///             // What was there before goes only with the first one. The others are added to it.
+///             if portion.first {
+///                 notes.remove(0)?;
+///             }
+///             for (key, note) in portion.members {
+///                 notes.put(key, note)?;
+///             }
+///         }
+///     }
+///     Ok(Reply(()))
+/// }
+///
+/// struct Notes(StoreApi);
+///
+/// impl Plugin for Notes {
+///     type Face = PersistFace;
+///
+///     fn build(self, _key: Key, s: &mut Setup) -> Result<PersistFace, SetupError> {
+///         let notes = s.family_slot::<Note>(());
+///         // For somebody who has none yet.
+///         notes.put(0, Note("Welcome".into())).map_err(|e| SetupError::new("Note", e.to_string(), ""))?;
+///         let edit = s.message::<Edit>(());
+///         s.actor(on_edit, (edit, notes));
+///         let saved = PersistFamilyPlugin::new(notes.read_only(), "notes/", self.0, edit, Edit::Restore);
+///         s.add(saved, "saved")
+///     }
+/// }
+/// ```
+///
+/// A module that saves a family needs memory for all of it several times over while it is restored: about 50 MiB for 12 MiB. If it has
+/// less, it fails.
+///
+/// Whatever is no member after the last answer was removed by the owner, and is deleted. So an owner that can't take one of them has to
+/// refuse, and must not answer while it still puts them in. It keeps what it took until all is restored, and tidies up after that: if all
+/// that is left of the earlier portions goes when the last one is taken, this is taken for the mistake of an owner that puts each portion
+/// in place of the others. Then the restore fails and nothing is deleted.
 ///
 /// If one member can't be read or the owner refuses them, nothing is written over them: `ready` says why, and a WebAssembly module
 /// stops as failed (see [`Self::without_halt`]).
+///
+/// A store takes values of at most [`MAX_VALUE_BYTES`](crate::MAX_VALUE_BYTES), with an envelope of 22 bytes and the name of the kind. A
+/// member that is larger holds up the saving of all later changes until it is smaller or removed, and [`PersistFace::health`] says so.
 ///
 /// The members go with their owner, which is no change: they stay stored, and the next owner of that name is given them. What this
 /// one changed at the very end may not have been saved; ask [`PersistFace::flush`] before you remove it. Ask it too if an answer has
@@ -36,8 +108,9 @@ pub struct PersistFamilyPlugin<S: StateKind, M: RequestKind, F> {
     options: Options<S>,
 }
 
-impl<S: StateKind + Codec, M: RequestKind, F: Fn(Vec<(S::Key, S)>) -> M> PersistFamilyPlugin<S, M, F> {
-    /// The members are stored under `prefix` and their key. All that the store has under `prefix` belongs to this family.
+impl<S: StateKind + Codec, M: RequestKind, F: Fn(Portion<S::Key, S>) -> M> PersistFamilyPlugin<S, M, F> {
+    /// `message` makes a message out of a portion of the members. They are stored under `prefix` and their key. All that the store has
+    /// under `prefix` belongs to this family.
     pub fn new(family: FamilyRead<S>, prefix: impl Into<String>, store: StoreApi, apply: To<M>, message: F) -> Self {
         Self {
             family,
@@ -98,11 +171,11 @@ struct RestoreConfig<S, F> {
     restore: Arc<Restore<S, Start>>,
 }
 
-/// Every stored member, with a fingerprint of the envelope that its value has now.
+/// Every stored member with about its size in a message, and a fingerprint of the envelope that its value has now.
 async fn read_all<S: Member, F>(
     scan: To<Scan>,
     cfg: &RestoreConfig<S, F>,
-) -> Result<(Vec<(S::Key, S)>, Written), StoreError> {
+) -> Result<(Vec<(usize, (S::Key, S))>, Written), StoreError> {
     let (mut members, mut known) = (Vec::new(), Written::new());
     let mut query = KeyQuery::prefix(&cfg.prefix);
     loop {
@@ -116,14 +189,84 @@ async fn read_all<S: Member, F>(
         for (key, bytes) in page {
             let member = family_save::member_key::<S>(&cfg.prefix, &key)?;
             let value = cfg.restore.options.decode(&key, &bytes)?;
-            known.insert(key, Some(family_save::fingerprint(&encode_versioned(&value))));
-            members.push((member, value));
+            let envelope = encode_versioned(&value);
+            // More than it needs: the envelope holds the value, and the key there is written in hexadecimal.
+            members.push((key.len() + envelope.len() + 16, (member, value)));
+            known.insert(key, Some(family_save::fingerprint(&envelope)));
         }
         match last {
             Some(next) if full => query = next,
             _ => return Ok((members, known)),
         }
     }
+}
+
+/// `members` in as few portions as go into messages of `largest` bytes. A member that is too large by itself gets one of its own, whose
+/// refusal then tells it.
+fn portions<T>(members: Vec<(usize, T)>, largest: usize) -> Vec<Vec<T>> {
+    // Some room for what the owner's message has beside the members.
+    let room = largest - largest / 8;
+    let (mut portions, mut used) = (Vec::new(), room);
+    for (size, member) in members {
+        used += size;
+        match portions.last_mut() {
+            Some(last) if used <= room => Vec::push(last, member),
+            _ => {
+                portions.push(vec![member]);
+                used = size;
+            }
+        }
+    }
+    portions
+}
+
+/// Whether one of `keys` is a member. One that can't be read is.
+async fn any_left<S: Member>(family: FamilyRead<S>, keys: &[S::Key]) -> bool {
+    // Usually the first look finds one.
+    for key in keys.iter().rev() {
+        if !matches!(family.try_get(key.clone()).await, Ok(None)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Gives `owner` all `members`, and fails if another one has come, or if it does with them what only a mistake does.
+async fn give_all<S, M>(
+    family: FamilyRead<S>,
+    owner: OwnerId,
+    apply: To<M>,
+    message: impl Fn(Portion<S::Key, S>) -> M,
+    members: Vec<(usize, (S::Key, S))>,
+) -> Result<(), StoreError>
+where
+    S: Member,
+    M: RequestKind + Codec,
+    M::Reply: RestoreAnswer,
+{
+    let portions = portions(members, largest(apply));
+    let count = portions.len();
+    let mut earlier: Vec<S::Key> = Vec::new();
+    for (n, members) in portions.into_iter().enumerate() {
+        let (first, last) = (n == 0, n + 1 == count);
+        let had_some = last && any_left(family, &earlier).await;
+        if family.owner() != Some(owner) {
+            // The next one begins with the first portion.
+            return Err(StoreError::Backend("the owner of the family has gone".into()));
+        }
+        if !last {
+            earlier.extend(members.iter().map(|(key, _)| key.clone()));
+        }
+        give(apply, message(Portion { members, first, last })).await?;
+        if had_some && !any_left(family, &earlier).await {
+            return Err(StoreError::Backend(
+                "with the last portion of what was stored the owner removed all that was left of the earlier ones: it has to add each \
+                 portion to them, and to clear what it had before only if `Portion::first` is set"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn on_read_stored<S, M, F>(
@@ -137,15 +280,15 @@ async fn on_read_stored<S, M, F>(
     S: Member,
     M: RequestKind + Codec,
     M::Reply: RestoreAnswer,
-    F: Fn(Vec<(S::Key, S)>) -> M + Send + Sync + 'static,
+    F: Fn(Portion<S::Key, S>) -> M + Send + Sync + 'static,
 {
-    let restore = |still_there: bool| {
+    let restore = |owner: OwnerId, still_there: bool| {
         let cfg = &cfg;
         async move {
             let (members, stored) = read_all(scan, cfg).await?;
             let anything = !members.is_empty();
-            if anything && !still_there {
-                give(apply, (cfg.message)(members)).await?;
+            if !still_there {
+                give_all(family, owner, apply, &cfg.message, members).await?;
             }
             let after = family.try_change_seq().await?;
             Ok((
@@ -165,7 +308,7 @@ where
     S: StateKind<Key: Ord> + Codec,
     M: RequestKind + Codec,
     M::Reply: RestoreAnswer,
-    F: Fn(Vec<(S::Key, S)>) -> M + Send + Sync + 'static,
+    F: Fn(Portion<S::Key, S>) -> M + Send + Sync + 'static,
 {
     type Face = PersistFace;
 

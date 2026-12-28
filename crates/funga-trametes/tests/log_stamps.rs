@@ -29,7 +29,7 @@ const KIND: LogKind = LogKind {
 
 fn stamped(log: &funga_trametes::log::Log) -> BTreeMap<u64, String> {
     let h = log.head();
-    log.range(h.generation, h.first_kept, h.last, usize::MAX, Order::Forward)
+    log.range(h.generation, h.first_kept, h.last, usize::MAX, u64::MAX, Order::Forward)
         .unwrap()
         .into_iter()
         .filter_map(|e| Some((e.position, String::from_utf8(e.stamp?).unwrap())))
@@ -48,7 +48,7 @@ fn a_stamp_folds_onto_its_entry_latest_wins_and_only_on_kept_entries() {
     assert_eq!(log.stamp(1, 3, b"x").unwrap(), 3);
     assert_eq!(log.head().stamps, 3);
     assert_eq!(stamped(&log), BTreeMap::from([(2, "second".into()), (3, "x".into())]));
-    let e = log.range(1, 1, 3, 3, Order::Forward).unwrap();
+    let e = log.range(1, 1, 3, 3, u64::MAX, Order::Forward).unwrap();
     assert_eq!(e[0].stamp, None, "an entry with no stamp");
     assert_eq!(
         log.stamp(1, 4, b"y"),
@@ -61,7 +61,7 @@ fn a_stamp_folds_onto_its_entry_latest_wins_and_only_on_kept_entries() {
         Err(DiskError::StampTooLarge { .. })
     ));
     assert_eq!(
-        log.stamps_after(1, 1, 10)
+        log.stamps_after(1, 1, 10, u64::MAX)
             .unwrap()
             .iter()
             .map(|s| (s.seq, s.position))
@@ -80,7 +80,7 @@ fn a_stamp_folds_onto_its_entry_latest_wins_and_only_on_kept_entries() {
     let mut log = log;
     log.new_generation().unwrap();
     assert_eq!(log.head().stamps, 0);
-    let old = log.range(1, 1, 3, 3, Order::Forward).unwrap();
+    let old = log.range(1, 1, 3, 3, u64::MAX, Order::Forward).unwrap();
     assert_eq!(old[1].stamp.as_deref(), Some(b"second".as_slice()));
     assert_eq!(
         log.stamp(1, 1, b"z"),
@@ -279,7 +279,7 @@ fn retention_drops_stamps_with_their_entries_and_compacts_the_file() {
         got.len()
     );
     assert!(
-        log.stamps_after(1, 0, 1000)
+        log.stamps_after(1, 0, 1000, u64::MAX)
             .unwrap()
             .iter()
             .all(|s| s.position >= h.first_kept)
@@ -393,6 +393,7 @@ fn watchers_see_stamps_on_taken_entries_and_folded_on_new_ones() {
             sink,
             start: LogCursor::default(),
             page: 16,
+            page_bytes: 4 << 20,
             retry: Duration::from_millis(20),
         },
         "watch",
@@ -455,6 +456,7 @@ fn watchers_see_stamps_on_taken_entries_and_folded_on_new_ones() {
         from: 1,
         to: 3,
         limit: 3,
+        bytes: u64::MAX,
         order: funga_trametes::log::Order::Forward,
         stamps_after: Some(0),
     };
@@ -552,8 +554,10 @@ impl Plugin for Persisted {
         let restore = s.message::<RestoreRec>(key);
         s.group(st).on_with(set, on_set, fam).on_with(restore, on_restore, fam);
         let persist = s.add(
-            PersistFamilyPlugin::new(fam.read_only(), "recs/", store.store.api, restore, RestoreRec)
-                .with_sync(store.store.sync),
+            PersistFamilyPlugin::new(fam.read_only(), "recs/", store.store.api, restore, |p| {
+                RestoreRec(p.members)
+            })
+            .with_sync(store.store.sync),
             "persist",
         )?;
         Ok(PersistedFace {
@@ -635,7 +639,7 @@ fn a_compaction_keeps_the_high_water_stamp_seq() {
     let seq = log.stamp(1, 25, b"late").unwrap();
     assert_eq!(seq, 21);
     assert_eq!(
-        log.stamps_after(1, 20, 100)
+        log.stamps_after(1, 20, 100, u64::MAX)
             .unwrap()
             .iter()
             .map(|s| (s.seq, s.position))
@@ -704,6 +708,7 @@ fn a_restart_after_a_compaction_still_shows_a_new_stamp_to_a_watcher() {
             sink,
             start,
             page: 64,
+            page_bytes: 4 << 20,
             retry: Duration::from_millis(20),
         },
         "watch",
@@ -841,6 +846,7 @@ fn a_stamp_racing_a_roll_is_refused_not_put_on_the_new_generation() {
         from: 3,
         to: 3,
         limit: 1,
+        bytes: u64::MAX,
         order: funga_trametes::log::Order::Forward,
         stamps_after: None,
     };
@@ -864,7 +870,7 @@ fn the_high_water_record_is_never_served_from_an_old_generation() {
     log.append_batch(&batch).unwrap();
     log.stamp(1, 30, b"kept").unwrap();
     log.new_generation().unwrap();
-    let old = log.stamps_after(1, 0, 100).unwrap();
+    let old = log.stamps_after(1, 0, 100, u64::MAX).unwrap();
     assert_eq!(
         old.iter().map(|s| (s.seq, s.position)).collect::<Vec<_>>(),
         [(21, 30)],
@@ -901,7 +907,7 @@ fn a_torn_last_batch_is_cut_and_a_bad_earlier_batch_is_refused() {
     let log = home.log("k", KIND, LogOptions::default()).unwrap();
     assert!(log.recovered().is_some(), "the torn last batch is reported");
     let kept: Vec<Vec<u8>> = log
-        .range(1, 1, 99, 99, Order::Forward)
+        .range(1, 1, 99, 99, u64::MAX, Order::Forward)
         .unwrap()
         .into_iter()
         .map(|e| e.bytes)

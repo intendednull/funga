@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Counting, Crash, SimDisk, hex, temp_dir, unhex};
-use funga_trametes::log::{Log, LogEntry, LogKind, LogOptions, MAX_BATCH_BYTES, Order, Retention};
+use funga_trametes::log::{ENTRY_OVERHEAD, Log, LogEntry, LogKind, LogOptions, MAX_BATCH_BYTES, Order, Retention};
 use funga_trametes::{Disk, DiskError, Home};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,7 +53,7 @@ fn texts(entries: &[LogEntry]) -> Vec<String> {
 
 fn all(log: &Log) -> Vec<LogEntry> {
     let h = log.head();
-    log.range(h.generation, h.first_kept, h.last, usize::MAX, Order::Forward)
+    log.range(h.generation, h.first_kept, h.last, usize::MAX, u64::MAX, Order::Forward)
         .unwrap()
 }
 
@@ -94,15 +94,15 @@ fn appends_are_numbered_from_one_and_read_back_forward_and_backward() {
     let h = log.head();
     assert_eq!((h.generation, h.first_kept, h.last), (1, 1, 20));
     assert_eq!(
-        texts(&log.range(1, 2, 4, 10, Order::Forward).unwrap()),
+        texts(&log.range(1, 2, 4, 10, u64::MAX, Order::Forward).unwrap()),
         ["two", "three", "n4"]
     );
     assert_eq!(
-        texts(&log.range(1, 1, 20, 3, Order::Backward).unwrap()),
+        texts(&log.range(1, 1, 20, 3, u64::MAX, Order::Backward).unwrap()),
         ["n20", "n19", "n18"]
     );
     assert_eq!(
-        texts(&log.range(1, 18, 99, 10, Order::Forward).unwrap()),
+        texts(&log.range(1, 18, 99, 10, u64::MAX, Order::Forward).unwrap()),
         ["n18", "n19", "n20"],
         "past the head is not there"
     );
@@ -126,7 +126,7 @@ fn appends_are_numbered_from_one_and_read_back_forward_and_backward() {
         std::fs::write(&idx, b"junk").unwrap();
     }
     assert_eq!(
-        texts(&log.range(1, 1, 3, 10, Order::Forward).unwrap()),
+        texts(&log.range(1, 1, 3, 10, u64::MAX, Order::Forward).unwrap()),
         ["one", "two", "three"]
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -342,7 +342,7 @@ fn check_after(disk: SimDisk, acked: &Acked, retention: Retention, what: &str) {
         assert_eq!(log.head().generation, h.generation, "{what}");
         verify(&log, acked, retention, *r.start() - 1, &what);
         let last = log
-            .range(h.generation, *r.start(), *r.start(), 1, Order::Forward)
+            .range(h.generation, *r.start(), *r.start(), 1, u64::MAX, Order::Forward)
             .unwrap();
         assert_eq!(texts(&last), ["later"], "{what}");
     }
@@ -374,11 +374,12 @@ fn verify(log: &Log, acked: &Acked, retention: Retention, upto: u64, what: &str)
             continue;
         }
         let to = if g == h.generation { upto } else { u64::MAX };
-        let entries = match log.range(g, 1, to, usize::MAX, Order::Forward) {
+        let entries = match log.range(g, 1, to, usize::MAX, u64::MAX, Order::Forward) {
             Ok(e) => e,
             Err(DiskError::Trimmed { first_kept }) => {
                 assert!(retention != Retention::default(), "{what}: trimmed without retention");
-                log.range(g, first_kept, to, usize::MAX, Order::Forward).unwrap()
+                log.range(g, first_kept, to, usize::MAX, u64::MAX, Order::Forward)
+                    .unwrap()
             }
             Err(e) => panic!("{what}: range of generation {g}: {e}"),
         };
@@ -479,7 +480,7 @@ fn a_range_over_three_segments_reads_only_those() {
     // From the middle of the third segment to the middle of the fifth.
     let (from, to) = (base(&segs[2]) + 1, base(&segs[5]) - 2);
     counting.take();
-    let got = log.range(1, from, to, usize::MAX, Order::Forward).unwrap();
+    let got = log.range(1, from, to, usize::MAX, u64::MAX, Order::Forward).unwrap();
     assert_eq!(got.first().unwrap().position, from);
     assert_eq!(got.last().unwrap().position, to);
     let read: std::collections::BTreeSet<PathBuf> = counting
@@ -524,7 +525,7 @@ fn opening_a_home_of_ten_thousand_logs_touches_one() {
     let home = Home::open_on(Arc::new(counting.clone()), &dir, "test").unwrap();
     let mut log = home.log("log-04242", NOTE_V1, small(100)).unwrap();
     assert_eq!(
-        texts(&log.range(1, 1, 3, 3, Order::Forward).unwrap()),
+        texts(&log.range(1, 1, 3, 3, u64::MAX, Order::Forward).unwrap()),
         ["m0", "m1", "m2"]
     );
     log.append_batch(&batch(&["new"])).unwrap();
@@ -573,18 +574,18 @@ fn retention_tells_the_reader_what_it_removed() {
     assert!(h.last - h.first_kept + 1 >= 10, "at least the bound is kept: {h:?}");
     // A reader at position 5 is told, not skipped forward.
     assert_eq!(
-        log.range(1, 5, 40, 10, Order::Forward),
+        log.range(1, 5, 40, 10, u64::MAX, Order::Forward),
         Err(DiskError::Trimmed {
             first_kept: h.first_kept
         })
     );
     assert_eq!(
-        log.range(1, 1, 3, 10, Order::Backward),
+        log.range(1, 1, 3, 10, u64::MAX, Order::Backward),
         Err(DiskError::Trimmed {
             first_kept: h.first_kept
         })
     );
-    let e = log.range(1, h.first_kept, 40, 100, Order::Forward).unwrap();
+    let e = log.range(1, h.first_kept, 40, 100, u64::MAX, Order::Forward).unwrap();
     assert_eq!(e.first().unwrap().position, h.first_kept);
     assert_eq!(e.len() as u64, 41 - h.first_kept);
     // By bytes too.
@@ -611,7 +612,7 @@ fn retention_tells_the_reader_what_it_removed() {
         .sum();
     assert!(held <= 300 + 100, "{held} bytes held");
     assert!(matches!(
-        by_bytes.range(1, 1, 2, 2, Order::Forward),
+        by_bytes.range(1, 1, 2, 2, u64::MAX, Order::Forward),
         Err(DiskError::Trimmed { .. })
     ));
     // Reopened, the same first position.
@@ -632,7 +633,7 @@ fn generations_restart_positions_and_keep_the_old_until_dropped() {
     assert_eq!(log.head().last, 0);
     assert_eq!(log.append_batch(&batch(&["b1"])).unwrap(), 1..=1);
     assert_eq!(
-        texts(&log.range(1, 1, 9, 9, Order::Forward).unwrap()),
+        texts(&log.range(1, 1, 9, 9, u64::MAX, Order::Forward).unwrap()),
         ["a1", "a2", "a3", "a4"],
         "the old generation reads"
     );
@@ -644,12 +645,15 @@ fn generations_restart_positions_and_keep_the_old_until_dropped() {
         "the newest generation is current after a reopen"
     );
     assert_eq!(log.generations().unwrap(), [1, 2]);
-    assert_eq!(texts(&log.range(1, 2, 3, 9, Order::Backward).unwrap()), ["a3", "a2"]);
+    assert_eq!(
+        texts(&log.range(1, 2, 3, 9, u64::MAX, Order::Backward).unwrap()),
+        ["a3", "a2"]
+    );
     assert_eq!(log.drop_generation(2), Err(DiskError::CurrentGeneration(2)));
     log.drop_generation(1).unwrap();
     assert_eq!(log.generations().unwrap(), [2]);
     assert_eq!(
-        log.range(1, 1, 9, 9, Order::Forward),
+        log.range(1, 1, 9, 9, u64::MAX, Order::Forward),
         Err(DiskError::NoSuchGeneration(1))
     );
     assert_eq!(texts(&all(&log)), ["b1"]);
@@ -723,7 +727,7 @@ fn a_real_v1_segment_restores_after_v2_is_planted() {
         upgrade: refuse,
     };
     let log = home.log("notes", no_hook, LogOptions::default()).unwrap();
-    let Err(e) = log.range(1, 1, 4, 4, Order::Forward) else {
+    let Err(e) = log.range(1, 1, 4, 4, u64::MAX, Order::Forward) else {
         panic!("v1 entries read without an upgrade")
     };
     assert!(
@@ -1063,4 +1067,70 @@ fn an_index_that_the_disk_does_not_give_is_not_taken_for_a_missing_one() {
             "failure at {n}: acknowledged entries were cut"
         );
     }
+}
+
+/// Entries of 1 to 900 bytes over several segments, from both ends: each page has as many as go into it, one at least, and all pages
+/// together have every entry once.
+#[test]
+fn a_range_is_no_larger_than_asked_and_goes_on_behind_its_last_entry() {
+    let disk = SimDisk::new();
+    let home = Home::open_on(Arc::new(disk), "/h", "test").unwrap();
+    let mut log = home.log("k", NOTE_V1, small(9_000)).unwrap();
+    let size = |position: u64| 1 + position * 37 % 900;
+    for first in (1..=200).step_by(5) {
+        let batch: Vec<_> = (first..first + 5).map(|p| vec![b'x'; size(p) as usize]).collect();
+        log.append_batch(&batch).unwrap();
+    }
+    for p in (3..=200).step_by(20) {
+        log.stamp(1, p, &[b's'; 300]).unwrap();
+    }
+    let counted = |p: u64| size(p) + ENTRY_OVERHEAD + if p % 20 == 3 { 300 } else { 0 };
+    for generation in [1, 2] {
+        for (from, to) in [(1, 200), (7, 180), (64, 64)] {
+            for bytes in [0, 100, 1_000, 5_000, 20_000, u64::MAX] {
+                for limit in [1, 7, 1_000] {
+                    for order in [Order::Forward, Order::Backward] {
+                        let what = format!("generation {generation}, {from}..={to}, {limit}, {bytes}, {order:?}");
+                        let mut wanted: Vec<u64> = (from..=to).collect();
+                        if order == Order::Backward {
+                            wanted.reverse();
+                        }
+                        let mut rest = &wanted[..];
+                        while let Some(next) = rest.first() {
+                            let (from, to) = match order {
+                                Order::Forward => (*next, to),
+                                Order::Backward => (from, *next),
+                            };
+                            let page = log.range(1, from, to, limit, bytes, order).unwrap();
+                            let mut fit = 1;
+                            let mut used = counted(*next);
+                            while let Some(p) = rest.get(fit).filter(|_| fit < limit) {
+                                used = used.saturating_add(counted(*p));
+                                if used > bytes {
+                                    break;
+                                }
+                                fit += 1;
+                            }
+                            let got: Vec<u64> = page.iter().map(|e| e.position).collect();
+                            assert_eq!(got, rest[..fit], "{what}");
+                            assert!(page.iter().all(|e| e.bytes.len() as u64 == size(e.position)), "{what}");
+                            assert!(
+                                page.iter().all(|e| e.stamp.is_some() == (e.position % 20 == 3)),
+                                "{what}"
+                            );
+                            rest = &rest[fit..];
+                        }
+                    }
+                }
+            }
+        }
+        // And once more as an old generation, whose stamps are in a file.
+        if generation == 1 {
+            log.new_generation().unwrap();
+        }
+    }
+    let stamps = log.stamps_after(1, 0, 99, 1_000).unwrap();
+    assert_eq!(stamps.iter().map(|s| s.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    let stamps = log.stamps_after(1, 3, 99, 1).unwrap();
+    assert_eq!(stamps.iter().map(|s| s.seq).collect::<Vec<_>>(), [4], "one in any case");
 }

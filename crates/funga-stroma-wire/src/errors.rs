@@ -187,7 +187,10 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::Refused(r) => write!(f, "{r}"),
-            CallError::TooLarge { size, limit } => write!(f, "message too large: {size} bytes, limit {limit}"),
+            CallError::TooLarge { size, limit } => write!(
+                f,
+                "message too large: {size} bytes, limit {limit}; split it, or let its receiver declare a larger `Queue`"
+            ),
             CallError::Full => write!(f, "mailbox full: retry later or raise mailbox capacity"),
             CallError::DroppedOldest => write!(f, "message dropped (drop-oldest overload policy)"),
             CallError::Superseded => write!(f, "message superseded by a newer message with the same key"),

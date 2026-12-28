@@ -20,6 +20,10 @@ use std::time::Duration;
 ///
 /// If what is stored can't be read or the owner refuses it, nothing is written over it: [`PersistFace::ready`] says why, and a
 /// WebAssembly module stops as failed (see [`Self::without_halt`]).
+///
+/// A store takes values of at most [`MAX_VALUE_BYTES`](crate::MAX_VALUE_BYTES), with an envelope of 22
+/// bytes and the name of the kind. A state that is larger is not saved until it is smaller,
+/// and [`PersistFace::health`] says so.
 pub struct PersistPlugin<S: StateKind, M: RequestKind, F> {
     state: Read<S>,
     key: String,
@@ -100,7 +104,7 @@ async fn on_read_stored<S, M, F>(
     M::Reply: RestoreAnswer,
     F: Fn(S) -> M + Send + Sync + 'static,
 {
-    let restore = |still_there: bool| {
+    let restore = |_: OwnerId, still_there: bool| {
         let cfg = &cfg;
         async move {
             let Some(bytes) = get.ask(Get { key: cfg.key.clone() }).await? else {

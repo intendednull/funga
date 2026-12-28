@@ -154,7 +154,7 @@ pub fn wire_test_store(s: &mut Setup) -> Result<TestStoreFace, SetupError> {
     s.group(doc).on_with(edit, on_edit, rows);
     let saved_doc = PersistPlugin::new(doc.read_only(), "doc", store.get, store.put, edit, Edit::Doc);
     let saved_doc = s.add(saved_doc, "saved-doc")?;
-    let saved_rows = PersistFamilyPlugin::new(rows.read_only(), "rows/", store, edit, Edit::Rows);
+    let saved_rows = PersistFamilyPlugin::new(rows.read_only(), "rows/", store, edit, |p| Edit::Rows(p.members));
     let saved_rows = s.add(saved_rows, "saved-rows")?;
     let restores = s.state::<Restores>(());
     s.actor_to(both, (saved_doc.ready, saved_rows.ready), restores);

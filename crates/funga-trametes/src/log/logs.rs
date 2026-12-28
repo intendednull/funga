@@ -1,7 +1,7 @@
 //! The logs that a [`super::LogPlugin`] has open, and their last entries in memory.
 
 use super::plugin::{Appended, LogFailure, LogStats, Page, ReadRange};
-use super::{Log, LogEntry, LogHead, LogKind, LogOptions, Order};
+use super::{Log, LogEntry, LogHead, LogKind, LogOptions, Order, Taken};
 use crate::disk::{DiskError, Home};
 use crate::later::Later;
 use crate::messages::MAX_KEY_BYTES;
@@ -227,22 +227,27 @@ impl Logs {
             true => from_tail(&open.tail, head, r),
             false => None,
         };
-        let entries = match cached {
-            Some(entries) => entries?,
+        let (entries, more) = match cached {
+            Some(page) => page?,
             None => open
                 .log
-                .range(generation, r.from, r.to, limit, r.order)
+                .page(generation, r.from, r.to, limit, r.bytes, r.order)
                 .map_err(failure)?,
         };
-        let stamps = match r.stamps_after {
-            Some(after) => open.log.stamps_after(generation, after, limit).map_err(refused)?,
-            None => Vec::new(),
+        let (stamps, more_stamps) = match r.stamps_after {
+            Some(after) => open
+                .log
+                .stamps_page(generation, after, limit, r.bytes)
+                .map_err(refused)?,
+            None => (Vec::new(), false),
         };
         Ok(Page {
             generation,
             entries,
+            more,
             head,
             stamps,
+            more_stamps,
         })
     }
 
@@ -351,8 +356,12 @@ impl Logs {
     }
 }
 
-/// The entries asked for, if all of them are in memory.
-fn from_tail(tail: &VecDeque<LogEntry>, head: LogHead, r: &ReadRange) -> Option<Result<Vec<LogEntry>, LogFailure>> {
+/// The entries asked for, and whether there are more, if all of them are in memory.
+fn from_tail(
+    tail: &VecDeque<LogEntry>,
+    head: LogHead,
+    r: &ReadRange,
+) -> Option<Result<(Vec<LogEntry>, bool), LogFailure>> {
     if r.from < head.first_kept && head.first_kept > 1 {
         return Some(Err(LogFailure::Trimmed {
             generation: head.generation,
@@ -361,9 +370,10 @@ fn from_tail(tail: &VecDeque<LogEntry>, head: LogHead, r: &ReadRange) -> Option<
     }
     let (from, to) = (r.from.max(1), r.to.min(head.last));
     if from > to || r.limit == 0 {
-        return Some(Ok(Vec::new()));
+        return Some(Ok((Vec::new(), from <= to)));
     }
-    let span = (to - from).saturating_add(1).min(u64::from(r.limit));
+    let asked = (to - from).saturating_add(1);
+    let span = asked.min(u64::from(r.limit));
     let (lo, hi) = match r.order {
         Order::Forward => (from, from + span - 1),
         Order::Backward => (to + 1 - span, to),
@@ -372,14 +382,16 @@ fn from_tail(tail: &VecDeque<LogEntry>, head: LogHead, r: &ReadRange) -> Option<
     if lo < first || hi > tail.back()?.position {
         return None;
     }
-    let mut out: Vec<LogEntry> = tail
-        .iter()
-        .skip((lo - first) as usize)
-        .take(span as usize)
-        .cloned()
-        .collect();
+    let mut wanted: Vec<&LogEntry> = tail.iter().skip((lo - first) as usize).take(span as usize).collect();
     if r.order == Order::Backward {
-        out.reverse();
+        wanted.reverse();
     }
-    Some(Ok(out))
+    let mut page = Taken::new(r.bytes);
+    for e in wanted {
+        if !page.fits(e.size()) {
+            return Some(Ok((page.items, true)));
+        }
+        page.push(e.clone(), e.size());
+    }
+    Some(Ok((page.items, span < asked)))
 }

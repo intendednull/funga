@@ -97,7 +97,7 @@ impl Plugin for Saver {
         );
         let saved_doc = PersistPlugin::new(doc, "doc", self.store.get, self.store.put, edit, Edit::Doc);
         let saved_doc = saved_doc.with_retry_after(self.retry_after);
-        let saved_rows = PersistFamilyPlugin::new(rows, "rows/", self.store, edit, Edit::Rows);
+        let saved_rows = PersistFamilyPlugin::new(rows, "rows/", self.store, edit, |p| Edit::Rows(p.members));
         let saved_rows = saved_rows.with_retry_after(self.retry_after);
         Ok(SaverFace {
             doc,

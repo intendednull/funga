@@ -148,9 +148,19 @@ fn what_is_larger_than_a_store_takes_is_refused_with_the_reason() {
     assert_eq!(put_batch(&rt, &face, &many[1..]), PutOutcome::Stored);
     let half = &val[..MAX_BATCH_BYTES / 2 - 1];
     assert_eq!(put_batch(&rt, &face, &[("a", half), ("b", half)]), PutOutcome::Stored);
+    let longest: Vec<String> = (0..MAX_BATCH_ENTRIES)
+        .map(|n| format!("{n:0>MAX_KEY_BYTES$}"))
+        .collect();
+    let largest = vec![0; MAX_BATCH_BYTES / MAX_BATCH_ENTRIES - MAX_KEY_BYTES];
+    let largest: Vec<(&str, &[u8])> = longest.iter().map(|k| (k.as_str(), &largest[..])).collect();
+    assert_eq!(
+        put_batch(&rt, &face, &largest),
+        PutOutcome::Stored,
+        "both limits at once"
+    );
     assert_eq!(
         noted.calls.lock().unwrap()[1..],
-        ["batch of 1024", "batch of 2"],
+        ["batch of 1024", "batch of 2", "batch of 1024"],
         "a batch comes in one call"
     );
 }
@@ -340,4 +350,34 @@ fn a_sync_is_counted_and_so_is_its_failure() {
     rt.run_until_settled(1_000);
     let s = face.stats.get().unwrap().unwrap();
     assert_eq!((s.ops, s.syncs, s.errors, s.inflight), (1, 1, 1, 0));
+}
+
+/// What a store takes at most gets through, there and back, and what is larger is told what to do, also if it does not reach the store.
+#[test]
+fn the_largest_value_comes_and_goes_and_a_larger_one_is_refused_with_what_to_do() {
+    let (rt, face) = start(MemBacking::new());
+    let largest = vec![7; MAX_VALUE_BYTES];
+    let key = |n: usize| format!("{n:0>MAX_KEY_BYTES$}");
+    for n in 0..5 {
+        assert_eq!(put(&rt, &face, &key(n), &largest), PutOutcome::Stored);
+    }
+    let PutOutcome::Error(why) = put(&rt, &face, "k", &vec![0; MAX_VALUE_BYTES + 1]) else {
+        panic!("taken")
+    };
+    assert!(why.contains("split it"), "{why}");
+    let much = Put {
+        key: "k".into(),
+        val: vec![0; 3 * MAX_VALUE_BYTES],
+    };
+    let refused = rt.block_on(face.api.put.ask(much)).unwrap().unwrap_err();
+    assert!(refused.to_string().contains("split it"), "{refused}");
+    let get = Get { key: key(3) };
+    assert_eq!(rt.block_on(face.api.get.ask(get)).unwrap().unwrap(), Some(largest));
+    // An answer is as large as what was asked for.
+    let scan = Scan {
+        query: KeyQuery::all(),
+        limit: 99,
+    };
+    let rows = rt.block_on(face.api.scan.ask(scan)).unwrap().unwrap().unwrap();
+    assert_eq!(rows.iter().map(|(_, v)| v.len()).sum::<usize>(), 5 * MAX_VALUE_BYTES);
 }

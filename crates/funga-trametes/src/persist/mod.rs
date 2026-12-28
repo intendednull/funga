@@ -12,12 +12,12 @@ mod family;
 mod family_save;
 mod state;
 
-pub use family::PersistFamilyPlugin;
+pub use family::{PersistFamilyPlugin, Portion};
 pub use family_save::{family_key, member_key};
 pub use state::PersistPlugin;
 
 use crate::envelope::{self, StoreError};
-use crate::messages::{Put, PutOutcome, StoreSync};
+use crate::messages::{Put, PutOutcome, StoreSync, check_entry};
 use funga_stroma::{
     CallError, Codec, Config, Dep, In, Message, OwnerId, Read, Reply, RequestKind, Setup, SetupError, State, StateKind,
     StateSlot, To,
@@ -179,6 +179,18 @@ where
 /// Whether the plugin is part of a WebAssembly module, and not of the program that loads modules.
 const IN_A_MODULE: bool = cfg!(all(target_arch = "wasm32", not(feature = "host")));
 
+/// The largest message that `to` takes, in bytes. A module can't ask, and can't declare more than others.
+fn largest<M: RequestKind>(to: To<M>) -> usize {
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+    let queue = to.queue_limits().map_or(M::QUEUE, |limits| limits.queue);
+    #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+    let queue = {
+        let _ = to;
+        funga_stroma::Queue::DEFAULT
+    };
+    queue.per_message()
+}
+
 /// Which owner was given what is stored, and what the restore leaves for the first attempt to save. It is not part of a commit, and it
 /// is still here when the group that saves has crashed.
 struct Known<T>(Arc<Mutex<Given<T>>>);
@@ -229,12 +241,12 @@ struct Restore<S, T> {
 }
 
 impl<S: StateKind + Codec, T: Default> Restore<S, T> {
-    /// Runs a restore, which is told whether the owner has the state already, and says whether anything was stored. If there is no
+    /// Runs a restore, which is told who the owner is and whether it has the state already, and says whether anything was stored. If there is no
     /// owner, whoever saves is asked to look for the next one.
     async fn run<F: Future<Output = Result<(bool, T), StoreError>>>(
         &self,
         ready: &mut PersistReady,
-        restore: impl FnOnce(bool) -> F,
+        restore: impl FnOnce(OwnerId, bool) -> F,
     ) {
         let Some(owner) = (self.owner)() else {
             *ready = PersistReady::Pending;
@@ -249,7 +261,7 @@ impl<S: StateKind + Codec, T: Default> Restore<S, T> {
         self.known.lock().tried = Some(owner);
         // A module that restarts in place still has its state, which may be newer than what is stored.
         let still_there = ready.is_restored();
-        let restored = restore(still_there).await;
+        let restored = restore(owner, still_there).await;
         let mut known = self.known.lock();
         if (self.owner)() != Some(owner) {
             // It went meanwhile, whatever was the answer. The next one gets it.
@@ -369,6 +381,8 @@ fn on_retry(
 
 /// Stores one value; anything but "stored" is an error.
 async fn put(to: To<Put>, key: &str, val: Vec<u8>) -> Result<(), String> {
+    // Said here, since what is much too large does not even reach the store.
+    check_entry(key, &val).map_err(|e| format!("could not write `{key}`: {e}"))?;
     let key = key.to_owned();
     match to.ask(Put { key: key.clone(), val }).await {
         Ok(PutOutcome::Stored) => Ok(()),

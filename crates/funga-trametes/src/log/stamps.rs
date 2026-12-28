@@ -5,7 +5,7 @@
 //! through all that was written later. Those of the current generation are held in memory as well. When the generation ends, the file
 //! is finished with a mark that is synced.
 
-use super::StampRecord;
+use super::{ENTRY_OVERHEAD, StampRecord, Taken};
 use crate::disk::frame::{self, FRAME_OVERHEAD};
 use crate::disk::{Disk, DiskError};
 use std::collections::BTreeMap;
@@ -133,21 +133,21 @@ impl Stamps {
         self.live.get(&position).map(|(_, b)| b)
     }
 
-    /// The live stamps after `seq`, by seq, at most `limit`.
-    pub fn after(&self, seq: u64, limit: usize) -> Vec<StampRecord> {
-        let mut out: Vec<StampRecord> = self
-            .live
-            .iter()
-            .filter(|(_, (s, _))| *s > seq)
-            .map(|(p, (s, b))| StampRecord {
-                seq: *s,
-                position: *p,
-                bytes: b.clone(),
-            })
-            .collect();
-        out.sort_by_key(|s| s.seq);
-        out.truncate(limit);
-        out
+    /// The live stamps after `seq`, by seq, at most `limit` and `bytes`, and whether there are more.
+    pub fn after(&self, seq: u64, limit: usize, bytes: u64) -> (Vec<StampRecord>, bool) {
+        let mut later: Vec<(u64, u64, &Vec<u8>)> = self.live.iter().map(|(p, (s, b))| (*s, *p, b)).collect();
+        later.retain(|(s, ..)| *s > seq);
+        later.sort_unstable_by_key(|(s, ..)| *s);
+        let mut page = Taken::new(bytes);
+        for (seq, position, bytes) in later {
+            let size = ENTRY_OVERHEAD + bytes.len() as u64;
+            if page.items.len() >= limit || !page.fits(size) {
+                return (page.items, true);
+            }
+            let bytes = bytes.clone();
+            page.push(StampRecord { seq, position, bytes }, size);
+        }
+        (page.items, false)
     }
 
     /// Stamps `position` with `bytes`; returns the stamp's seq once it is durable.

@@ -29,9 +29,13 @@ pub struct Appended {
 pub struct Page {
     pub generation: u32,
     pub entries: Vec<LogEntry>,
+    /// There are more entries in `from..=to`. Ask again from behind the last one or, backward, up to before it.
+    pub more: bool,
     pub head: LogHead,
-    /// The stamps that were set after `stamps_after`, if that was given, in their order, at most `limit`.
+    /// The stamps that were set after `stamps_after`, if that was given, in their order.
     pub stamps: Vec<StampRecord>,
+    /// There are more stamps. Ask again with the number of the last one as `stamps_after`.
+    pub more_stamps: bool,
 }
 
 /// Why a log did not do what was asked.
@@ -49,7 +53,8 @@ pub enum LogFailure {
     Refused { reason: String },
 }
 
-/// Appends `entries` as one batch, all of them or none, and is answered when they are durable.
+/// Appends `entries` as one batch, all of them or none, and is answered when they are durable. A batch has at most
+/// [`super::MAX_BATCH_BYTES`]; a larger one is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "$module/LogAppend@1", reply = Result<Appended, LogFailure>)]
 pub struct Append {
@@ -60,7 +65,8 @@ pub struct Append {
     pub entries: Vec<Vec<u8>>,
 }
 
-/// The entries `from..=to`, at most `limit`, beginning at `from` or, backward, at `to`.
+/// The entries `from..=to`, beginning at `from` or, backward, at `to`: at most `limit`, and at most `bytes`. [`Page::more`] says
+/// whether that was all.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "$module/LogRange@1", reply = Result<Page, LogFailure>)]
 pub struct ReadRange {
@@ -70,13 +76,16 @@ pub struct ReadRange {
     pub from: u64,
     pub to: u64,
     pub limit: u32,
+    /// How large the entries may be together, with their stamps and [`super::ENTRY_OVERHEAD`] for each. One comes in any case, however
+    /// large it is. If they are to be sent on, this has to leave them smaller than the largest message that the receiver takes.
+    pub bytes: u64,
     pub order: Order,
-    /// Asks for the stamps too that have a higher number than this.
+    /// Asks for the stamps too that have a higher number than this, by themselves at most `limit` and `bytes`.
     pub stamps_after: Option<u64>,
 }
 
 /// Sets `bytes` on an entry of the current generation, in place of an earlier stamp. The entry stays as it was written. Answered with
-/// the stamp's number when it is durable.
+/// the stamp's number when it is durable. It has at most [`super::MAX_STAMP_BYTES`]; a larger one is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "$module/LogStamp@1", reply = Result<u64, LogFailure>)]
 pub struct Stamp {

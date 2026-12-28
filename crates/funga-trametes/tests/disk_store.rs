@@ -78,7 +78,9 @@ impl Plugin for Rows {
             .on_with(put, on_put, rows)
             .on_with(restore, on_restore, rows);
         let saved = s.add(
-            PersistFamilyPlugin::new(rows.read_only(), "rows/", store.store.api, restore, Restore),
+            PersistFamilyPlugin::new(rows.read_only(), "rows/", store.store.api, restore, |p| {
+                Restore(p.members)
+            }),
             "persist",
         )?;
         Ok(RowsFace {

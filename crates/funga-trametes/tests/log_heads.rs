@@ -220,6 +220,7 @@ fn a_page_from_the_cache_equals_the_page_from_disk() {
                                 from,
                                 to,
                                 limit,
+                                bytes: u64::MAX,
                                 order,
                                 stamps_after: None,
                             };
@@ -231,7 +232,7 @@ fn a_page_from_the_cache_equals_the_page_from_disk() {
                             } else {
                                 Order::Backward
                             };
-                            let disk_side = disk_log.range(g, from, to, limit as usize, dir);
+                            let disk_side = disk_log.range(g, from, to, limit as usize, u64::MAX, dir);
                             let same = match (&cached, &disk_side) {
                                 (Ok(p), Ok(rows)) => p
                                     .entries
@@ -357,6 +358,7 @@ fn the_sweep_marks_twenty_thousand_keys_in_one_ordinary_tick() {
             from: 1,
             to: 1,
             limit: 1,
+            bytes: u64::MAX,
             order: Order::Forward,
             stamps_after: None,
         };
@@ -446,13 +448,13 @@ fn a_reader_is_told_of_what_retention_removed_before_it_failed() {
         }
         failed_there += 1;
         let head = log.head();
-        let kept = log.range(1, head.first_kept, head.last, 99, Order::Forward);
+        let kept = log.range(1, head.first_kept, head.last, 99, u64::MAX, Order::Forward);
         assert_eq!(
             kept.map(|e| e.len() as u64),
             Ok(head.last + 1 - head.first_kept),
             "failure at {n}"
         );
-        let removed = log.range(1, 1, 9, 99, Order::Forward);
+        let removed = log.range(1, 1, 9, 99, u64::MAX, Order::Forward);
         assert!(
             head.first_kept == 1 || matches!(removed, Err(DiskError::Trimmed { .. })),
             "failure at {n}: {removed:?}"

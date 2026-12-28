@@ -175,6 +175,7 @@ pub fn watch(rt: &Runtime, log: LogFace, take: Take, retry: Duration) -> Arc<Mut
             sink,
             start: LogCursor::default(),
             page: 16,
+            page_bytes: 4 << 20,
             retry,
         },
         "watch",
@@ -202,6 +203,8 @@ pub struct Probe {
     pub gen_from: Arc<AtomicU64>,
     pub gen_count: Arc<AtomicU64>,
     pub segment_reads: Arc<AtomicU64>,
+    /// How many bytes were read of parts of files.
+    pub bytes_read: Arc<AtomicU64>,
 }
 
 impl Probe {
@@ -216,6 +219,7 @@ impl Probe {
             gen_from: z(),
             gen_count: z(),
             segment_reads: z(),
+            bytes_read: z(),
         }
     }
     /// The next `count` file syncs fail.
@@ -239,7 +243,9 @@ impl Disk for Probe {
         self.inner.read(p)
     }
     fn read_at(&self, p: &Path, o: u64, l: u64) -> io::Result<Vec<u8>> {
-        self.inner.read_at(p, o, l)
+        let bytes = self.inner.read_at(p, o, l)?;
+        self.bytes_read.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(bytes)
     }
     fn len(&self, p: &Path) -> io::Result<u64> {
         self.inner.len(p)

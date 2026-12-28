@@ -69,7 +69,7 @@ fn open(disk: &SimDisk) -> Result<funga_trametes::log::Log, DiskError> {
 
 fn kept(log: &funga_trametes::log::Log) -> Vec<String> {
     let h = log.head();
-    log.range(1, 1, h.last, 99, Order::Forward)
+    log.range(1, 1, h.last, 99, u64::MAX, Order::Forward)
         .unwrap()
         .into_iter()
         .map(|e| String::from_utf8(e.bytes).unwrap())
@@ -278,7 +278,7 @@ fn a_damaged_sealed_segment_is_refused_on_read() {
     bytes[at] ^= 0xff;
     disk.plant(seg, &bytes);
     let log = home.log("k", KIND, opts).unwrap();
-    assert!(log.range(1, 1, 10, 99, Order::Forward).is_err());
+    assert!(log.range(1, 1, 10, 99, u64::MAX, Order::Forward).is_err());
 }
 
 /// Two generations. The first has the entries `first` and `tiny` and a stamp, and is finished.
@@ -298,7 +298,7 @@ fn a_damaged_small_last_entry_of_a_finished_segment_is_refused_without_its_index
     for crash in [Crash::Process, Crash::Machine] {
         let disk = finished_generation().after(crash);
         disk.remove(&index).unwrap();
-        let read = |disk: &SimDisk| open(disk).unwrap().range(1, 1, 9, 9, Order::Forward);
+        let read = |disk: &SimDisk| open(disk).unwrap().range(1, 1, 9, 9, u64::MAX, Order::Forward);
         assert_eq!(read(&disk).unwrap().len(), 2, "{crash:?}: whole");
         disk.remove(&index).unwrap();
         let whole = disk.file(Path::new(SEG)).unwrap();
@@ -332,7 +332,7 @@ fn a_damaged_last_stamp_of_an_old_generation_is_refused() {
     let path = Path::new("/h/logs/k6b/g0000000001/stamps");
     for crash in [Crash::Process, Crash::Machine] {
         let disk = finished_generation().after(crash);
-        let read = |disk: &SimDisk| open(disk).unwrap().stamps_after(1, 0, 9);
+        let read = |disk: &SimDisk| open(disk).unwrap().stamps_after(1, 0, 9, u64::MAX);
         assert_eq!(read(&disk).unwrap().len(), 1, "{crash:?}: whole");
         let whole = disk.file(path).unwrap();
         for len in 1..whole.len() {
@@ -390,7 +390,7 @@ fn a_crash_while_a_segment_is_finished_leaves_a_log_that_can_be_read() {
                             let _ = disk.remove(&Path::new(SEG).with_extension("idx"));
                         }
                         let log = open(&disk).unwrap_or_else(|e| panic!("{what}: {e}"));
-                        let read = log.range(1, 1, 1, 9, Order::Forward);
+                        let read = log.range(1, 1, 1, 9, u64::MAX, Order::Forward);
                         let read = read.unwrap_or_else(|e| panic!("{what}: {e}"));
                         assert_eq!(read[0].bytes, b"an entry of thirty bytes, just", "{what}");
                     }

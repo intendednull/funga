@@ -8,8 +8,8 @@ pub use memory::MemBacking;
 
 use crate::later::Later;
 use crate::messages::{
-    Delete, Get, KeyQuery, List, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_KEY_BYTES, MAX_VALUE_BYTES, Put, PutBatch,
-    PutOutcome, Rows, Scan, StoreApi, StoreStats, StoreSync,
+    Delete, Get, KeyQuery, List, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, Put, PutBatch, PutOutcome, Rows, Scan, StoreApi,
+    StoreStats, StoreSync, check_entry,
 };
 use backing::AtOnce;
 use funga_stroma::{Ctx, In, Key, Local, Message, Out, Plugin, Read, Reply, Setup, SetupError, To, local_with, now_ns};
@@ -228,18 +228,7 @@ fn check(entries: &[(String, Vec<u8>)]) -> Result<(), String> {
     }
     let mut total = 0;
     for (key, val) in entries {
-        if key.len() > MAX_KEY_BYTES {
-            return Err(format!(
-                "a key of {} bytes is longer than a store takes ({MAX_KEY_BYTES}); use a shorter one",
-                key.len()
-            ));
-        }
-        if val.len() > MAX_VALUE_BYTES {
-            return Err(format!(
-                "a value of {} bytes is more than a store takes ({MAX_VALUE_BYTES}); split it",
-                val.len()
-            ));
-        }
+        check_entry(key, val)?;
         total += key.len() + val.len();
     }
     if total > MAX_BATCH_BYTES {

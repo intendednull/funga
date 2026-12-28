@@ -664,3 +664,35 @@ fn whoever_waits_for_a_slow_store_is_seen_to_wait_for_it() {
     });
     until("nobody waits", &|| waits().is_none_or(|on| !on.contains("store/")));
 }
+
+/// A family that is larger than one message comes back into a module as into a plugin.
+#[test]
+fn a_family_larger_than_a_message_comes_back() {
+    for way in BOTH {
+        let store = Store::default();
+        for n in 0..12 {
+            let row = encode_versioned(&Row("x".repeat(1 << 20)));
+            assert!(store.held.put(&row_key(way, n), row).is_stored());
+        }
+        let (rig, _) = rig(&store);
+        let face = start(&rig, way);
+        // So much takes many steps, and the clock goes on only so far at a time.
+        for _ in 0..50 {
+            if rig.look(&face.restores).rows != PersistReady::Pending {
+                break;
+            }
+            rig.pass(Duration::from_millis(100));
+        }
+        assert_eq!(
+            rig.look(&face.restores).rows,
+            PersistReady::Restored { anything: true },
+            "{way:?}"
+        );
+        assert_eq!(ask(&rig, &face, StoreCmd::CountRows), Answer::Count(12), "{way:?}");
+        assert_eq!(
+            store.puts.load(SeqCst),
+            1,
+            "{way:?}: only the first value of the single state"
+        );
+    }
+}
