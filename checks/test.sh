@@ -3,5 +3,5 @@
 # Takes further arguments for cargo, such as --exclude <crate>.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo test --workspace --exclude module-tests --exclude engine-tests --all-features --locked "$@" --lib --bins --tests
+cargo test --workspace --exclude module-tests --exclude engine-tests --all-features --locked --no-fail-fast "$@" --lib --bins --tests
 cargo test --workspace --exclude module-tests --exclude engine-tests --all-features --locked "$@" --doc

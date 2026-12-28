@@ -270,6 +270,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-contract"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-deadline-only"
 version = "0.0.0"
 dependencies = [
@@ -278,6 +285,13 @@ dependencies = [
 
 [[package]]
 name = "test-decline"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-diamond"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
@@ -334,7 +348,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-group-caller"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-group-types",
+]
+
+[[package]]
+name = "test-group-service"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+ "test-group-types",
+]
+
+[[package]]
+name = "test-group-types"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-hand-on"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-peer"
 version = "0.0.0"
 dependencies = [
  "funga-stroma",
@@ -361,6 +405,13 @@ version = "0.0.0"
 dependencies = [
  "funga-stroma",
  "test-runtime-types",
+]
+
+[[package]]
+name = "test-scoped-timers"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
 ]
 
 [[package]]

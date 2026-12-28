@@ -682,6 +682,7 @@ fn start_section_is_rejected_and_instantiation_is_fuel_bounded() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn count_epoch_threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .expect("read /proc/self/task")
@@ -692,6 +693,7 @@ fn count_epoch_threads() -> usize {
 }
 
 #[test]
+#[cfg(target_os = "linux")] // counts them in /proc
 fn shared_engine_spawns_at_most_one_epoch_thread() {
     // It counts the threads of the whole process, and the other tests here start engines of their own at the
     // same time: so it runs in a process of its own.

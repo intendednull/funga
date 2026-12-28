@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/grant_module_key_wrong_type.rs:13:64
+   |
+13 |     let _ = g.grant_module_key::<RoomSend>("caller", "crypto", &wrong_key, Dir::Call, None, "test");
+   |               ----------------------------                     ^^^^^^^^^^ expected `&String`, found `&u64`
+   |               |
+   |               arguments to this method are incorrect
+   |
+   = note: expected reference `&String`
+              found reference `&u64`
+note: method defined here
+  --> $WORKSPACE/crates/funga-stroma-host/src/perm.rs
+   |
+   |     pub fn grant_module_key<K: funga_stroma_core::Kind>(
+   |            ^^^^^^^^^^^^^^^^

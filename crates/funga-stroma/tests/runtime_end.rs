@@ -158,6 +158,7 @@ fn a_dropped_stepped_runtime_drops_it_at_once_and_here() {
 }
 
 #[test]
+#[cfg(target_os = "linux")] // counts them in /proc
 fn runtimes_one_after_the_other_leave_no_threads() {
     let _one = alone();
     let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();

@@ -1,0 +1,108 @@
+error[E0433]: cannot find `engine` in `funga_stroma_host`
+ --> tests/ui/no_engine_reachin.rs:9:41
+  |
+9 |     let _eng: Option<funga_stroma_host::engine::EngineState<'static>> = None;
+  |                                         ^^^^^^ could not find `engine` in `funga_stroma_host`
+  |
+note: found an item that was configured out
+ --> $WORKSPACE/crates/funga-stroma-host/src/lib.rs
+  |
+  | #[cfg(feature = "custom-engine")]
+  |       ------------------------- the item is gated behind the `custom-engine` feature
+  | pub mod engine {
+  |         ^^^^^^
+
+error[E0433]: cannot find `engine` in `funga_stroma_host`
+  --> tests/ui/no_engine_reachin.rs:10:33
+   |
+10 |     let _f = funga_stroma_host::engine::load_with_factory;
+   |                                 ^^^^^^ could not find `engine` in `funga_stroma_host`
+   |
+note: found an item that was configured out
+  --> $WORKSPACE/crates/funga-stroma-host/src/lib.rs
+   |
+   | #[cfg(feature = "custom-engine")]
+   |       ------------------------- the item is gated behind the `custom-engine` feature
+   | pub mod engine {
+   |         ^^^^^^
+
+error[E0433]: cannot find `engine` in `funga_stroma_host`
+  --> tests/ui/no_engine_reachin.rs:11:33
+   |
+11 |     let _s = funga_stroma_host::engine::swap_with_factory_async;
+   |                                 ^^^^^^ could not find `engine` in `funga_stroma_host`
+   |
+note: found an item that was configured out
+  --> $WORKSPACE/crates/funga-stroma-host/src/lib.rs
+   |
+   | #[cfg(feature = "custom-engine")]
+   |       ------------------------- the item is gated behind the `custom-engine` feature
+   | pub mod engine {
+   |         ^^^^^^
+
+error[E0603]: module `guest` is private
+  --> tests/ui/no_engine_reachin.rs:17:49
+   |
+17 |     let _host_state_system = funga_stroma_host::guest::HostState::system;
+   |                                                 ^^^^^  --------- struct `HostState` is not publicly re-exported
+   |                                                 |
+   |                                                 private module
+   |
+note: the module `guest` is defined here
+  --> $WORKSPACE/crates/funga-stroma-host/src/lib.rs
+   |
+   | pub(crate) mod guest;
+   | ^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `from_seam` found for struct `Runtime` in the current scope
+  --> tests/ui/no_engine_reachin.rs:12:22
+   |
+12 |     let _ = Runtime::from_seam(());
+   |                      ^^^^^^^^^ associated function or constant not found in `Runtime`
+   |
+note: if you're trying to build a new `Runtime` consider using one of the following associated functions:
+      Runtime::stepped
+      Runtime::new
+  --> $WORKSPACE/crates/funga-stroma/src/native_rt.rs
+   |
+   |     pub fn stepped(seed: u64) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn new(seed: u64) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `load_with_factory` found for reference `&Host` in the current scope
+  --> tests/ui/no_engine_reachin.rs:13:18
+   |
+13 |     let _ = host.load_with_factory();
+   |                  ^^^^^^^^^^^^^^^^^ method not found in `&Host`
+
+error[E0599]: no method named `swap_with_factory_async` found for reference `&Host` in the current scope
+  --> tests/ui/no_engine_reachin.rs:14:18
+   |
+14 |     let _ = host.swap_with_factory_async();
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: there is a method `swap_staged_async` with a similar name, but with different arguments
+  --> $WORKSPACE/crates/funga-stroma-host/src/manager.rs
+   |
+   |     pub async fn swap_staged_async(&self, m: &Arc<ModShared>, mut staged: StagedModule) -> Result<SwapReport, String> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `load_with_factory` found for reference `&ModuleLoaderFace` in the current scope
+  --> tests/ui/no_engine_reachin.rs:15:20
+   |
+15 |     let _ = loader.load_with_factory();
+   |                    ^^^^^^^^^^^^^^^^^ method not found in `&ModuleLoaderFace`
+
+error[E0599]: no method named `set_imports` found for reference `&ModuleLoaderFace` in the current scope
+  --> tests/ui/no_engine_reachin.rs:16:20
+   |
+16 |     let _ = loader.set_imports();
+   |                    ^^^^^^^^^^^ method not found in `&ModuleLoaderFace`
+
+error[E0599]: no associated function or constant named `system` found for struct `funga_stroma_host::guest::HostState` in the current scope
+  --> tests/ui/no_engine_reachin.rs:17:67
+   |
+17 |     let _host_state_system = funga_stroma_host::guest::HostState::system;
+   |                                                                   ^^^^^^ associated function or constant not found in `funga_stroma_host::guest::HostState`

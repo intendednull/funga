@@ -4,6 +4,7 @@
 pub mod real;
 pub mod steps;
 pub mod synthetic;
+pub mod test_net;
 
 use funga_stroma::{Codec, Key, Plugin, Read, RequestKind, Runtime, Setup, SetupError, StateData, StateKind, To};
 use funga_stroma_host::core_plugins::CorePlugins;
@@ -148,15 +149,15 @@ pub fn wasm_dir() -> PathBuf {
     )
 }
 
-/// The file that `checks/modules.sh` built for `name` (either `test-*` or an example module).
+/// The file that `checks/modules.sh` built for a module of `modules/`: `test-<what>`, or the name of an example.
 pub fn wasm(name: &str) -> Vec<u8> {
-    let dir = wasm_dir();
     let stem = name.replace('-', "_");
-    let file = if name.starts_with("test-") {
-        dir.join(format!("{stem}.wasm"))
+    let file = if stem.starts_with("test_") {
+        format!("{stem}.wasm")
     } else {
-        dir.join(format!("example_{stem}.wasm"))
+        format!("example_{stem}.wasm")
     };
+    let file = wasm_dir().join(file);
     std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}. checks/modules.sh builds it", file.display()))
 }
 

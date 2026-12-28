@@ -1,0 +1,408 @@
+error[E0433]: cannot find `funga_stroma_core` in `funga_stroma`
+  --> tests/ui/no_internal_reachin.rs:50:45
+   |
+50 |         let _reexport: Option<funga_stroma::funga_stroma_core::System> = None;
+   |                                             ^^^^^^^^^^^^^^^^^ could not find `funga_stroma_core` in `funga_stroma`
+
+error[E0603]: module `native_rt` is private
+  --> tests/ui/no_internal_reachin.rs:51:45
+   |
+51 |         let _priv_mod: Option<funga_stroma::native_rt::Runtime> = None;
+   |                                             ^^^^^^^^^  ------- struct `Runtime` is not publicly re-exported
+   |                                             |
+   |                                             private module
+   |
+note: the module `native_rt` is defined here
+  --> $WORKSPACE/crates/funga-stroma/src/lib.rs
+   |
+   | pub(crate) mod native_rt;
+   | ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: module `guest` is private
+   --> tests/ui/no_internal_reachin.rs:101:32
+    |
+101 |     let _ = funga_stroma_host::guest::HostState::new(m.clone(), 0);
+    |                                ^^^^^  --------- struct `HostState` is not publicly re-exported
+    |                                |
+    |                                private module
+    |
+note: the module `guest` is defined here
+   --> $WORKSPACE/crates/funga-stroma-host/src/lib.rs
+    |
+    | pub(crate) mod guest;
+    | ^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: module `guest` is private
+   --> tests/ui/no_internal_reachin.rs:102:39
+    |
+102 |     let _g: Option<funga_stroma_host::guest::GActor> = None;
+    |                                       ^^^^^  ------ struct `GActor` is not publicly re-exported
+    |                                       |
+    |                                       private module
+    |
+note: the module `guest` is defined here
+   --> $WORKSPACE/crates/funga-stroma-host/src/lib.rs
+    |
+    | pub(crate) mod guest;
+    | ^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: module `proxy` is private
+   --> tests/ui/no_internal_reachin.rs:103:39
+    |
+103 |     let _c: Option<funga_stroma_host::proxy::Conn> = None;
+    |                                       ^^^^^  ---- struct `Conn` is not publicly re-exported
+    |                                       |
+    |                                       private module
+    |
+note: the module `proxy` is defined here
+   --> $WORKSPACE/crates/funga-stroma-host/src/lib.rs
+    |
+    | pub(crate) mod proxy;
+    | ^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: struct `Driver` is private
+   --> tests/ui/no_internal_reachin.rs:104:47
+    |
+104 |     let _d: Option<funga_stroma_host::module::Driver> = None;
+    |                                               ^^^^^^ private struct
+    |
+note: the struct `Driver` is defined here
+   --> $WORKSPACE/crates/funga-stroma-host/src/module.rs
+    |
+    | pub(crate) struct Driver {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: struct `WtFactory` is private
+   --> tests/ui/no_internal_reachin.rs:105:43
+    |
+105 |     let _f: Option<funga_stroma_host::wt::WtFactory> = None;
+    |                                           ^^^^^^^^^ private struct
+    |
+note: the struct `WtFactory` is defined here
+   --> $WORKSPACE/crates/funga-stroma-host/src/wt.rs
+    |
+    | pub(crate) struct WtFactory {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `native_system` found for mutable reference `&mut Setup` in the current scope
+  --> tests/ui/no_internal_reachin.rs:48:22
+   |
+48 |         let _sys = s.native_system();
+   |                      ^^^^^^^^^^^^^ method not found in `&mut Setup`
+
+error[E0599]: no method named `native_scope` found for mutable reference `&mut Setup` in the current scope
+  --> tests/ui/no_internal_reachin.rs:49:24
+   |
+49 |         let _scope = s.native_scope();
+   |                        ^^^^^^^^^^^^ method not found in `&mut Setup`
+
+error[E0609]: no field `core` on type `StateSlot<Counter>`
+  --> tests/ui/no_internal_reachin.rs:59:20
+   |
+59 |         let _ = st.core;
+   |                    ^^^^ unknown field
+
+error[E0609]: no field `cell` on type `StateSlot<Counter>`
+  --> tests/ui/no_internal_reachin.rs:60:20
+   |
+60 |         let _ = st.cell;
+   |                    ^^^^ unknown field
+
+error[E0609]: no field `core` on type `funga_stroma::Read<Counter>`
+  --> tests/ui/no_internal_reachin.rs:61:20
+   |
+61 |         let _ = rd.core;
+   |                    ^^^^ unknown field
+
+error[E0616]: field `id` of struct `funga_stroma::Read` is private
+  --> tests/ui/no_internal_reachin.rs:62:20
+   |
+62 |         let _ = rd.id;
+   |                    ^^ private field
+
+error[E0609]: no field `core` on type `funga_stroma::To<Ping>`
+  --> tests/ui/no_internal_reachin.rs:63:21
+   |
+63 |         let _ = msg.core;
+   |                     ^^^^ unknown field
+
+error[E0616]: field `id` of struct `funga_stroma::To` is private
+  --> tests/ui/no_internal_reachin.rs:64:21
+   |
+64 |         let _ = msg.id;
+   |                     ^^ private field
+
+error[E0599]: no method named `subscribe` found for struct `EventRead<E>` in the current scope
+  --> tests/ui/no_internal_reachin.rs:65:20
+   |
+65 |         let _ = ev.subscribe(8, funga_stroma::EventOverload::DropOldest);
+   |                    ^^^^^^^^^ method not found in `EventRead<Tick>`
+
+error[E0616]: field `id` of struct `FamilyRead` is private
+  --> tests/ui/no_internal_reachin.rs:66:21
+   |
+66 |         let _ = fam.id;
+   |                     ^^ private field
+
+error[E0616]: field `sys` of struct `Runtime` is private
+  --> tests/ui/no_internal_reachin.rs:72:17
+   |
+72 |     let _ = &rt.sys;
+   |                 ^^^ private field
+
+error[E0616]: field `rt` of struct `Runtime` is private
+  --> tests/ui/no_internal_reachin.rs:73:17
+   |
+73 |     let _ = &rt.rt;
+   |                 ^^ private field
+
+error[E0599]: no method named `sys` found for reference `&Runtime` in the current scope
+  --> tests/ui/no_internal_reachin.rs:74:16
+   |
+74 |     let _ = rt.sys();
+   |                ^^^ private field, not a method
+
+error[E0599]: no method named `rt` found for reference `&Runtime` in the current scope
+  --> tests/ui/no_internal_reachin.rs:75:16
+   |
+75 |     let _ = rt.rt();
+   |                ^^ private field, not a method
+
+error[E0599]: no method named `sched` found for reference `&Runtime` in the current scope
+  --> tests/ui/no_internal_reachin.rs:76:16
+   |
+76 |     let _ = rt.sched();
+   |                ^^^^^
+   |
+help: there is a method `host_sched` with a similar name
+   |
+76 |     let _ = rt.host_sched();
+   |                +++++
+
+error[E0599]: no associated function or constant named `from_real` found for struct `Runtime` in the current scope
+  --> tests/ui/no_internal_reachin.rs:77:22
+   |
+77 |     let _ = Runtime::from_real((), ());
+   |                      ^^^^^^^^^ associated function or constant not found in `Runtime`
+   |
+note: if you're trying to build a new `Runtime` consider using one of the following associated functions:
+      Runtime::stepped
+      Runtime::new
+  --> $WORKSPACE/crates/funga-stroma/src/native_rt.rs
+   |
+   |     pub fn stepped(seed: u64) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn new(seed: u64) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0616]: field `sched_cfg` of struct `RuntimeBuilder` is private
+  --> tests/ui/no_internal_reachin.rs:79:16
+   |
+79 |     let _ = &b.sched_cfg;
+   |                ^^^^^^^^^ private field
+
+error[E0599]: no method named `policy` found for struct `RuntimeBuilder` in the current scope
+  --> tests/ui/no_internal_reachin.rs:80:15
+   |
+80 |     let _ = b.policy(());
+   |               ^^^^^^ method not found in `RuntimeBuilder`
+
+error[E0616]: field `sys` of struct `Host` is private
+  --> tests/ui/no_internal_reachin.rs:81:19
+   |
+81 |     let _ = &host.sys;
+   |                   ^^^ private field
+
+error[E0616]: field `broker` of struct `Host` is private
+  --> tests/ui/no_internal_reachin.rs:82:19
+   |
+82 |     let _ = &host.broker;
+   |                   ^^^^^^ private field
+
+error[E0616]: field `grants` of struct `Host` is private
+  --> tests/ui/no_internal_reachin.rs:83:19
+   |
+83 |     let _ = &host.grants;
+   |                   ^^^^^^ private field
+   |
+help: a method `grants` also exists, call it with parentheses
+   |
+83 |     let _ = &host.grants();
+   |                         ++
+
+error[E0616]: field `budget` of struct `Host` is private
+  --> tests/ui/no_internal_reachin.rs:84:19
+   |
+84 |     let _ = &host.budget;
+   |                   ^^^^^^ private field
+   |
+help: a method `budget` also exists, call it with parentheses
+   |
+84 |     let _ = &host.budget();
+   |                         ++
+
+error[E0616]: field `registry` of struct `Host` is private
+  --> tests/ui/no_internal_reachin.rs:85:19
+   |
+85 |     let _ = &host.registry;
+   |                   ^^^^^^^^ private field
+   |
+help: a method `registry` also exists, call it with parentheses
+   |
+85 |     let _ = &host.registry();
+   |                           ++
+
+error[E0616]: field `notify` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:86:28
+   |
+86 |     let _ = &host.grants().notify;
+   |                            ^^^^^^ private field
+
+error[E0616]: field `policy` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:87:28
+   |
+87 |     let _ = &host.grants().policy;
+   |                            ^^^^^^ private field
+
+error[E0616]: field `user` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:88:28
+   |
+88 |     let _ = &host.grants().user;
+   |                            ^^^^ private field
+
+error[E0616]: field `prompts` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:89:28
+   |
+89 |     let _ = &host.grants().prompts;
+   |                            ^^^^^^^ private field
+   |
+help: a method `prompts` also exists, call it with parentheses
+   |
+89 |     let _ = &host.grants().prompts();
+   |                                   ++
+
+error[E0616]: field `version` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:90:28
+   |
+90 |     let _ = &host.grants().version;
+   |                            ^^^^^^^ private field
+   |
+help: a method `version` also exists, call it with parentheses
+   |
+90 |     let _ = &host.grants().version();
+   |                                   ++
+
+error[E0616]: field `checks` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:91:28
+   |
+91 |     let _ = &host.grants().checks;
+   |                            ^^^^^^ private field
+   |
+help: a method `checks` also exists, call it with parentheses
+   |
+91 |     let _ = &host.grants().checks();
+   |                                  ++
+
+error[E0616]: field `denials` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:92:28
+   |
+92 |     let _ = &host.grants().denials;
+   |                            ^^^^^^^ private field
+   |
+help: a method `denials` also exists, call it with parentheses
+   |
+92 |     let _ = &host.grants().denials();
+   |                                   ++
+
+error[E0616]: field `enforce` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:93:28
+   |
+93 |     let _ = &host.grants().enforce;
+   |                            ^^^^^^^ private field
+
+error[E0616]: field `honour_open` of struct `Grants` is private
+  --> tests/ui/no_internal_reachin.rs:94:28
+   |
+94 |     let _ = &host.grants().honour_open;
+   |                            ^^^^^^^^^^^ private field
+   |
+help: a method `honour_open` also exists, call it with parentheses
+   |
+94 |     let _ = &host.grants().honour_open();
+   |                                       ++
+
+error[E0616]: field `sys` of struct `ModShared` is private
+  --> tests/ui/no_internal_reachin.rs:95:16
+   |
+95 |     let _ = &m.sys;
+   |                ^^^ private field
+
+error[E0616]: field `exports` of struct `ModShared` is private
+  --> tests/ui/no_internal_reachin.rs:96:16
+   |
+96 |     let _ = &m.exports;
+   |                ^^^^^^^ private field
+
+error[E0616]: field `scope` of struct `ModShared` is private
+  --> tests/ui/no_internal_reachin.rs:97:16
+   |
+97 |     let _ = &m.scope;
+   |                ^^^^^ private field
+
+error[E0616]: field `sched_group` of struct `ModShared` is private
+  --> tests/ui/no_internal_reachin.rs:98:16
+   |
+98 |     let _ = &m.sched_group;
+   |                ^^^^^^^^^^^ private field
+
+error[E0616]: field `decl` of struct `ModShared` is private
+  --> tests/ui/no_internal_reachin.rs:99:16
+   |
+99 |     let _ = &m.decl;
+   |                ^^^^ private field
+   |
+help: a method `decl` also exists, call it with parentheses
+   |
+99 |     let _ = &m.decl();
+   |                    ++
+
+error[E0616]: field `account` of struct `ModShared` is private
+   --> tests/ui/no_internal_reachin.rs:100:16
+    |
+100 |     let _ = &m.account;
+    |                ^^^^^^^ private field
+    |
+help: a method `account` also exists, call it with parentheses
+    |
+100 |     let _ = &m.account();
+    |                       ++
+
+error[E0624]: associated function `new` is private
+   --> tests/ui/no_internal_reachin.rs:101:50
+    |
+101 |     let _ = funga_stroma_host::guest::HostState::new(m.clone(), 0);
+    |                                                  ^^^ private associated function
+    |
+   ::: $WORKSPACE/crates/funga-stroma-host/src/guest.rs
+    |
+    |     pub(crate) fn new(m: Arc<ModShared>, scope: ScopeId) -> HostState {
+    |     ----------------------------------------------------------------- private associated function defined here
+
+error[E0616]: field `engine` of struct `WtEngine` is private
+   --> tests/ui/no_internal_reachin.rs:106:18
+    |
+106 |     let _ = &eng.engine;
+    |                  ^^^^^^ private field
+
+error[E0616]: field `linker` of struct `WtEngine` is private
+   --> tests/ui/no_internal_reachin.rs:107:18
+    |
+107 |     let _ = &eng.linker;
+    |                  ^^^^^^ private field
+
+error[E0616]: field `0` of struct `Arrangement` is private
+   --> tests/ui/no_internal_reachin.rs:109:17
+    |
+109 |     let _ = arr.0;
+    |                 ^ private field
