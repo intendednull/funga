@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly
+  group: nightly-${{ github.ref }}-${{ inputs.only_others }}
   cancel-in-progress: true
 
 env:
@@ -45,20 +45,34 @@ jobs:
 
   # The same tests many times over: what races shows itself only sometimes.
   again:
-    name: twenty rounds
+    name: ten rounds (${{ matrix.half }})
     if: ${{ !inputs.only_others }}
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: checks/rounds.sh 20
+      - run: checks/rounds.sh 10
 
   # Crash sweeps of the chat modules across many seeds.
   chat-sweeps:
-    name: chat crash sweeps
+    name: chat crash sweeps (${{ matrix.part }})
     if: ${{ !inputs.only_others }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: crypto
+            only: test_crypto_module
+          - part: room
+            only: test_room_module
+          - part: rest # with every sweep that has no part of its own
+            only: --skip test_crypto_module --skip test_room_module
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -70,9 +84,12 @@ jobs:
       - name: Run crash sweeps with many seeds
         env:
           CHAT_SWEEP_SEEDS: 8
-        run: |
-          cargo test --locked -p chat-harness --test encrypted_crash_sweeps
-          cargo test --locked -p chat-harness --test attachments_and_presence -- --exact test_two_restart_await_sweep_all_awaiting_handlers
+        run: cargo test --locked -p chat-harness --test encrypted_crash_sweeps -- ${{ matrix.only }}
+      - name: Run the sweep over two restarts
+        if: ${{ matrix.part == 'crypto' }}
+        env:
+          CHAT_SWEEP_SEEDS: 8
+        run: cargo test --locked -p chat-harness --test attachments_and_presence -- --exact test_two_restart_await_sweep_all_awaiting_handlers
 
   faults:
     name: stepped faults
