@@ -409,6 +409,7 @@ impl Plugin for Kinds {
             "message" => drop(s.actor(on_try, (msg, full))),
             "message, sync" => drop(s.actor(on_try_now, (msg, full))),
             "message, group" => drop(s.group(group).on_with(msg, on_try_in_group, full)),
+            "message, declines" => drop(s.group(group).on_with(msg, on_try_in_group, full).declines_on(&full)),
             "message, batch" => drop(s.group(group).on_with(msg, on_batch, full)),
             "event" => drop(s.actor(on_event, (heard, full))),
             "event, sync" => drop(s.actor(on_event_now, (heard, full))),
@@ -450,7 +451,14 @@ fn try_one(kind: &'static str, what: Meets, asked: bool) -> (u64, Option<Result<
 
 #[test]
 fn every_input_and_message_lost_to_a_full_queue_is_counted_once_and_nothing_else_is() {
-    let is_async = ["message", "message, group", "event", "event, group", "state"];
+    let is_async = [
+        "message",
+        "message, group",
+        "message, declines",
+        "event",
+        "event, group",
+        "state",
+    ];
     let others = [
         "message, sync",
         "message, batch",
@@ -469,6 +477,9 @@ fn every_input_and_message_lost_to_a_full_queue_is_counted_once_and_nothing_else
         ] {
             if others.contains(&kind) && matches!(what, Meets::Ask | Meets::AskWithin | Meets::AskIgnored) {
                 continue;
+            }
+            if kind == "message, declines" && what == Meets::Decline {
+                continue; // It waits for room, so nothing is lost.
             }
             assert_eq!(
                 try_one(kind, what, false).0,

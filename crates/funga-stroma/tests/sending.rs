@@ -351,6 +351,119 @@ fn chat_delta_pair() {
     });
 }
 
+/// Fills `out` at the very moment that it is woken, and says how many messages it took.
+struct FillsWhenWoken(Out, AtomicUsize);
+impl std::task::Wake for FillsWhenWoken {
+    fn wake(self: Arc<Self>) {
+        let taken = (0..64).take_while(|n| self.0.try_send(frame(*n)).is_ok()).count();
+        self.1.fetch_max(taken, SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Ends {
+    Fails,
+    Panics,
+    IsStopped,
+}
+async fn end(how: Ends) -> Result<Reply<()>, HandlerErr> {
+    match how {
+        Ends::Fails => Err(CallError::Full.into()),
+        Ends::Panics => panic!("as the test wants it"),
+        Ends::IsStopped => std::future::pending().await,
+    }
+}
+fn end_now(how: Ends) -> Result<Reply<()>, HandlerErr> {
+    match how {
+        Ends::Fails => Err(CallError::Full.into()),
+        _ => panic!("as the test wants it"),
+    }
+}
+#[derive(Debug, Clone, Copy)]
+enum As {
+    Group,
+    AsyncGroup,
+    Actor,
+    AsyncActor,
+}
+struct Ending(Out, As, Ends);
+impl Plugin for Ending {
+    type Face = To<Work>;
+    fn build(self, _: Key, s: &mut Setup) -> Result<To<Work>, SetupError> {
+        let input = s.message::<Work>(());
+        let with = (self.0, self.2);
+        match self.1 {
+            As::Group => {
+                let state = s.state_with(1, Progress::default());
+                s.group(state).on_with(
+                    input,
+                    |_: In<Work>, _: &mut Progress, to: Out, how: Config<Ends>| {
+                        to.try_send(frame(0))?;
+                        end_now(*how)
+                    },
+                    with,
+                );
+            }
+            As::AsyncGroup => {
+                async fn run(
+                    _: In<Work>,
+                    _: &mut Progress,
+                    to: Out,
+                    how: Config<Ends>,
+                ) -> Result<Reply<()>, HandlerErr> {
+                    to.try_send(frame(0))?;
+                    end(*how).await
+                }
+                let state = s.state_with(1, Progress::default());
+                s.group(state).on_with(input, run, with);
+            }
+            As::Actor => {
+                fn run(_: In<Work>, to: Out, how: Config<Ends>) -> Result<Reply<()>, HandlerErr> {
+                    to.try_send(frame(0))?;
+                    end_now(*how)
+                }
+                s.actor(run, (input, with.0, with.1));
+            }
+            As::AsyncActor => {
+                async fn run(_: In<Work>, to: Out, how: Config<Ends>) -> Result<Reply<()>, HandlerErr> {
+                    to.try_send(frame(0))?;
+                    end(*how).await
+                }
+                s.actor(run, (input, with.0, with.1));
+            }
+        }
+        Ok(input)
+    }
+}
+
+/// Who hears that a handler failed finds the places free that the handler had reserved.
+#[test]
+fn a_failed_handler_gives_its_places_back_before_it_is_answered() {
+    for form in [As::Group, As::AsyncGroup, As::Actor, As::AsyncActor] {
+        for how in [Ends::Fails, Ends::Panics, Ends::IsStopped] {
+            if matches!((form, how), (As::Group | As::Actor, Ends::IsStopped)) {
+                continue; // What does not wait can't be stopped in the middle.
+            }
+            let rt = Runtime::stepped(1);
+            let out = rt.add(Slot(1, true, Frame::QUEUE), "slot").unwrap().1;
+            let (handle, input) = rt.add(Ending(out, form, how), "ending").unwrap();
+            let woken = Arc::new(FillsWhenWoken(out, AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(woken.clone());
+            let mut answer = Box::pin(input.ask(Work(0)));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(answer.as_mut().poll(&mut cx).is_pending());
+            rt.run_until_settled(1000);
+            handle.remove();
+            rt.run_until_settled(1000);
+            let Poll::Ready(answer) = answer.as_mut().poll(&mut cx) else {
+                panic!("{form:?} {how:?}: no answer")
+            };
+            assert!(answer.is_err(), "{form:?} {how:?}");
+            assert_eq!(woken.1.load(SeqCst), 64, "{form:?} {how:?}: {answer:?}");
+        }
+    }
+}
+
 #[test]
 fn reader_task() {
     exercise(|rt| {

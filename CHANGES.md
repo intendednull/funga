@@ -35,6 +35,8 @@ The receiver's limits hold, in whatever order receiver and senders come. A slot 
 
 A field marked `#[moved]` needs only `MovedData`. Such messages stay in typed native slots and cannot be replayed by decline. They are charged for their inline size plus ordinary fields' encoded sizes. Bound any allocations behind moved fields separately.
 
+When a handler fails, crashes or is stopped, what it had staged is dropped before its sender hears of it. The places that it had reserved are free by then.
+
 `LogSlot::append` returns 1 for the first entry.
 
 ## Loading a module

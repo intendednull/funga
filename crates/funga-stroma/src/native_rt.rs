@@ -1103,7 +1103,10 @@ async fn run_once<S: Send + Sync + 'static>(
                 let fut = WithRtCatch::new_actor(sys.clone(), cx.rec.name.clone(), actor_id, txn.clone(), fut);
                 let fut = TurnBound { turn: cx.turn, fut };
                 match (Select2 { a: &mut *stopw, b: fut }).await {
-                    Either::Left(()) => return RunAnswer::Stopped,
+                    Either::Left(()) => {
+                        roll_back(txn, actor_id);
+                        return RunAnswer::Stopped;
+                    }
                     Either::Right(Ok((new_state, res))) => Ok((Some(new_state), res)),
                     Either::Right(Err(msg)) => Err(msg),
                 }
@@ -1128,6 +1131,7 @@ async fn run_once<S: Send + Sync + 'static>(
         && let Err(e) = before_commit(sys, &m.slot.kind, stopw).await
     {
         if e == CallError::Stopped {
+            roll_back(txn, actor_id);
             return RunAnswer::Stopped;
         }
         cx.rec.health.errors.fetch_add(1, Ordering::Relaxed);
@@ -1136,19 +1140,13 @@ async fn run_once<S: Send + Sync + 'static>(
     match ended {
         Ok((new_state, Ok((should_pub, _, reply_any)))) => {
             let Some(reply) = claim() else {
-                drop(std::mem::replace(
-                    &mut *txn.lock(),
-                    funga_stroma_core::WriteTxn::new(actor_id),
-                ));
+                roll_back(txn, actor_id);
                 return RunAnswer::Lost;
             };
             let reply = match hand_over(&*reply_any, reply, m.slot, &input.ctx) {
                 Ok(reply) => reply,
                 Err((why, reply)) => {
-                    drop(std::mem::replace(
-                        &mut *txn.lock(),
-                        funga_stroma_core::WriteTxn::new(actor_id),
-                    ));
+                    roll_back(txn, actor_id);
                     cx.rec.health.errors.fetch_add(1, Ordering::Relaxed);
                     if let Some(r) = reply {
                         r.answer(Err(why.clone()));
@@ -1207,16 +1205,24 @@ fn answer_of(e: HandlerErr, kind: &str, sys: &System) -> CallError {
     e.into_call_error()
 }
 
-/// The input a handler ran on is settled with `ended`. If that is `Full` and nobody waits to hear it, the input is lost and recorded.
-fn tell_if_lost(
+/// Drops what a handler staged. Before its sender hears that it failed: whoever does finds the places free that it had reserved.
+/// Returns the targets that answered it `Full`.
+fn roll_back(txn: &Mutex<funga_stroma_core::WriteTxn>, actor_id: u64) -> Vec<Arc<SlotCore>> {
+    let mut staged = std::mem::replace(&mut *txn.lock(), funga_stroma_core::WriteTxn::new(actor_id));
+    staged.take_answered_full()
+}
+
+/// The input a handler ran on is about to be settled with `ended`, so what the handler staged is dropped. If `ended` is `Full` and
+/// nobody waits to hear it, the input is lost and recorded.
+fn roll_back_and_tell(
     sys: &System,
     actor_id: u64,
     txn: &Mutex<funga_stroma_core::WriteTxn>,
     ended: &CallError,
     somebody_waits: bool,
 ) {
+    let targets = roll_back(txn, actor_id);
     if !somebody_waits && matches!(ended, CallError::Full) {
-        let targets = txn.lock().take_answered_full();
         sys.record_input_lost_to_full(actor_id, &targets);
     }
 }
@@ -2942,7 +2948,7 @@ impl NativePassEngine {
                 Ok(RetOutcome::Err(e)) => {
                     runner.rec.health.errors.fetch_add(1, Ordering::Relaxed);
                     let ce = e.into_call_error();
-                    tell_if_lost(&self.sys, runner.actor_id, &node_txn, &ce, false);
+                    roll_back_and_tell(&self.sys, runner.actor_id, &node_txn, &ce, false);
                     *runner.rec.health.last_error.lock() = Some(ce.to_string());
                 }
                 Err(e) => {
@@ -4644,7 +4650,7 @@ impl NativeSetupInner {
                             Ok(RetOutcome::Err(e)) => {
                                 rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                 let ce = e.into_call_error();
-                                tell_if_lost(&sys, actor_id, &txn, &ce, false);
+                                roll_back_and_tell(&sys, actor_id, &txn, &ce, false);
                                 *rec2.health.last_error.lock() = Some(ce.to_string());
                             }
                             Err(e) => {
@@ -4917,7 +4923,7 @@ impl NativeSetupInner {
                                     Ok(RetOutcome::Err(e)) => {
                                         rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                         let ce = answer_of(e, "actor", &sys);
-                                        tell_if_lost(&sys, actor_id, &txn, &ce, oneways.is_empty());
+                                        roll_back_and_tell(&sys, actor_id, &txn, &ce, oneways.is_empty());
                                         for r in replies {
                                             r.answer(Err(ce.clone()));
                                         }
@@ -4932,6 +4938,7 @@ impl NativeSetupInner {
                                         *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
                                         F::reset(&mut st);
                                         let ce = CallError::Crashed(msg);
+                                        roll_back(&txn, actor_id);
                                         for r in replies {
                                             r.answer(Err(ce.clone()));
                                         }
@@ -5031,7 +5038,7 @@ impl NativeSetupInner {
                                 Ok(RetOutcome::Err(e)) => {
                                     rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                     let ce = answer_of(e, "actor", &sys);
-                                    tell_if_lost(&sys, actor_id, &txn, &ce, reply.is_some());
+                                    roll_back_and_tell(&sys, actor_id, &txn, &ce, reply.is_some());
                                     if let Some(r) = reply {
                                         r.answer(Err(ce.clone()));
                                     }
@@ -5046,6 +5053,7 @@ impl NativeSetupInner {
                                     *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
                                     F::reset(&mut st);
                                     let ce = CallError::Crashed(msg);
+                                    roll_back(&txn, actor_id);
                                     if let Some(r) = reply {
                                         r.answer(Err(ce.clone()));
                                     }
@@ -5164,7 +5172,7 @@ impl NativeSetupInner {
                                     Ok(RetOutcome::Err(e)) => {
                                         rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                         let ce = e.into_call_error();
-                                        tell_if_lost(&sys, actor_id, &txn, &ce, false);
+                                        roll_back_and_tell(&sys, actor_id, &txn, &ce, false);
                                         *rec2.health.last_error.lock() = Some(ce.to_string());
                                     }
                                     Err(e) => {
@@ -5226,7 +5234,7 @@ impl NativeSetupInner {
                                         Ok(RetOutcome::Err(e)) => {
                                             rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                             let ce = e.into_call_error();
-                                            tell_if_lost(&sys, actor_id, &txn, &ce, false);
+                                            roll_back_and_tell(&sys, actor_id, &txn, &ce, false);
                                             *rec2.health.last_error.lock() = Some(ce.to_string());
                                         }
                                         Err(e) => {
@@ -5513,7 +5521,7 @@ impl NativeSetupInner {
                                     Either::Right(Ok(RetOutcome::Err(e))) => {
                                         rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                         let ce = e.into_call_error();
-                                        tell_if_lost(&sys, actor_id, &txn, &ce, false);
+                                        roll_back_and_tell(&sys, actor_id, &txn, &ce, false);
                                         *rec2.health.last_error.lock() = Some(ce.to_string());
                                     }
                                     Either::Right(Err(msg)) => {
@@ -5666,6 +5674,7 @@ impl NativeSetupInner {
                                     *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
                                     F::reset(&mut st);
                                     let ce = CallError::Crashed(msg);
+                                    roll_back(&txn, actor_id);
                                     for r in replies {
                                         r.answer(Err(ce.clone()));
                                     }
@@ -5684,6 +5693,7 @@ impl NativeSetupInner {
                                     let fut = TurnBound { turn: &turn, fut };
                                     match (Select2 { a: &mut stopw, b: fut }).await {
                                         Either::Left(()) => {
+                                            roll_back(&txn, actor_id);
                                             for r in replies {
                                                 r.answer(Err(CallError::Stopped));
                                             }
@@ -5708,7 +5718,7 @@ impl NativeSetupInner {
                                         Either::Right(Ok(RetOutcome::Err(e))) => {
                                             rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                             let ce = answer_of(e, "actor", &sys);
-                                            tell_if_lost(&sys, actor_id, &txn, &ce, oneways.is_empty());
+                                            roll_back_and_tell(&sys, actor_id, &txn, &ce, oneways.is_empty());
                                             for r in replies {
                                                 r.answer(Err(ce.clone()));
                                             }
@@ -5721,6 +5731,7 @@ impl NativeSetupInner {
                                             *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
                                             F::reset(&mut st);
                                             let ce = CallError::Crashed(msg);
+                                            roll_back(&txn, actor_id);
                                             for r in replies {
                                                 r.answer(Err(ce.clone()));
                                             }
@@ -5758,6 +5769,8 @@ impl NativeSetupInner {
                             },
                         };
                         rec2.health.runs.fetch_add(1, Ordering::Relaxed);
+                        // Before `txn`, so that it is dropped after it: also a sender that hears nothing but the end finds the places free.
+                        let mut reply = env.reply;
                         let txn = Arc::new(Mutex::new(funga_stroma_core::WriteTxn::new(actor_id)));
                         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let _g = funga_stroma_core::seam::enter_rt_ref(&sys.rt);
@@ -5774,7 +5787,8 @@ impl NativeSetupInner {
                                 *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
                                 F::reset(&mut st);
                                 let ce = CallError::Crashed(msg);
-                                if let Some(r) = env.reply {
+                                roll_back(&txn, actor_id);
+                                if let Some(r) = reply {
                                     r.answer(Err(ce.clone()));
                                 }
                                 if let Some(ow) = env.oneway {
@@ -5785,7 +5799,6 @@ impl NativeSetupInner {
                                 let fut =
                                     WithRtCatch::new_actor(sys.clone(), rec2.name.clone(), actor_id, txn.clone(), fut);
                                 let fut = TurnBound { turn: &turn, fut };
-                                let mut reply = env.reply;
                                 let mut ended = (Select2 { a: &mut stopw, b: fut }).await;
                                 #[cfg(feature = "faults")]
                                 if matches!(&ended, Either::Right(Ok(RetOutcome::Ok { .. })))
@@ -5807,6 +5820,7 @@ impl NativeSetupInner {
                                 match ended {
                                     Either::Left(()) => {
                                         // Stop-before-reclaim: fut is dropped immediately and caller receives Stopped.
+                                        roll_back(&txn, actor_id);
                                         if let Some(r) = reply {
                                             r.answer(Err(stopped_answer(&input.ctx)));
                                         }
@@ -5836,7 +5850,7 @@ impl NativeSetupInner {
                                     Either::Right(Ok(RetOutcome::Err(e))) => {
                                         rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                         let ce = answer_of(e, "actor", &sys);
-                                        tell_if_lost(&sys, actor_id, &txn, &ce, reply.is_some());
+                                        roll_back_and_tell(&sys, actor_id, &txn, &ce, reply.is_some());
                                         if let Some(r) = reply {
                                             r.answer(Err(ce.clone()));
                                         }
@@ -5849,6 +5863,7 @@ impl NativeSetupInner {
                                         *rec2.health.last_error.lock() = Some(format!("crash: {msg}"));
                                         F::reset(&mut st);
                                         let ce = CallError::Crashed(msg);
+                                        roll_back(&txn, actor_id);
                                         if let Some(r) = reply {
                                             r.answer(Err(ce.clone()));
                                         }
@@ -6018,7 +6033,7 @@ impl NativeSetupInner {
                                     Either::Right(Ok(RetOutcome::Err(e))) => {
                                         rec2.health.errors.fetch_add(1, Ordering::Relaxed);
                                         let ce = e.into_call_error();
-                                        tell_if_lost(&sys, actor_id, &txn, &ce, false);
+                                        roll_back_and_tell(&sys, actor_id, &txn, &ce, false);
                                         *rec2.health.last_error.lock() = Some(ce.to_string());
                                     }
                                     Either::Right(Err(msg)) => {
@@ -6709,11 +6724,10 @@ impl NativeSetupInner {
                             .await
                         };
                         // Rolled back now: what the handler staged (its places in targets
-                        // included) is released before its room is judged.
-                        drop(std::mem::replace(
-                            &mut *txn.lock(),
-                            funga_stroma_core::WriteTxn::new(actor_id),
-                        ));
+                        // included) is released before its room is judged. Which targets were full is told below.
+                        for target in roll_back(&txn, actor_id) {
+                            txn.lock().note_answered_full(&target);
+                        }
                         let stop = matches!(done, RunAnswer::Stopped);
                         let mut reply = None;
                         let answer: Result<Box<dyn Any + Send>, CallError> = match done {
@@ -6781,7 +6795,7 @@ impl NativeSetupInner {
                                     }
                                 }
                                 Err(ce) => {
-                                    tell_if_lost(&sys, actor_id, &txn, &ce, env.reply.is_some());
+                                    roll_back_and_tell(&sys, actor_id, &txn, &ce, env.reply.is_some());
                                     if let Some(r) = env.reply {
                                         r.answer(Err(ce.clone()));
                                     }
@@ -6893,7 +6907,7 @@ impl NativeSetupInner {
                                 break;
                             }
                             RunAnswer::Err(ce) => {
-                                tell_if_lost(&sys, actor_id, &txn, &ce, !m.is_event && oneways.is_empty());
+                                roll_back_and_tell(&sys, actor_id, &txn, &ce, !m.is_event && oneways.is_empty());
                                 for r in replies {
                                     r.answer(Err(ce.clone()));
                                 }
@@ -6937,9 +6951,10 @@ impl NativeSetupInner {
                             },
                         };
                         rec2.health.runs.fetch_add(1, Ordering::Relaxed);
+                        // Before `txn`, so that it is dropped after it.
+                        let mut kept = env.reply;
                         let txn = Arc::new(Mutex::new(funga_stroma_core::WriteTxn::new_group(actor_id)));
                         set_declined_targets(&txn, &parked, env.seq);
-                        let mut kept = env.reply;
                         match run_once(
                             MemberRun {
                                 kind: m.kind,
@@ -6978,7 +6993,7 @@ impl NativeSetupInner {
                                 break;
                             }
                             RunAnswer::Err(ce) => {
-                                tell_if_lost(&sys, actor_id, &txn, &ce, kept.is_some());
+                                roll_back_and_tell(&sys, actor_id, &txn, &ce, kept.is_some());
                                 if let Some(r) = kept {
                                     r.answer(Err(ce.clone()));
                                 }

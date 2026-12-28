@@ -5328,6 +5328,8 @@ impl Driver {
             self.m.ctl.stopping.store(false, Ordering::SeqCst);
             if let Some(mut st) = self.st_opt() {
                 st.set_in_stop(false);
+                // What the module's handlers had staged goes before anybody hears that they ended.
+                st.abort_all_txns();
                 let comps = st.take_completions();
                 for (tok, s, d) in comps {
                     if let Some(p) = st.pending.remove(&tok) {
