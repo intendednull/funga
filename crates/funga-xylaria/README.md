@@ -10,6 +10,6 @@ for Unix systems (compiles as an empty crate on non-Unix targets).
 - `Trees` and `session`: lower-level process-tree ownership and verified session/tree termination (`end_session`,
   `end_tree`).
 
-Early development: any release may break.
+Early development: much will still change. Changes that break your code come with a new minor version (0.2, 0.3).
 
 Licensed under either of Apache-2.0 or MIT, at your option.

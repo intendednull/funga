@@ -7,7 +7,11 @@ slots (states, messages, events) and wires small functions to them; the runtime 
 What a handler writes and sends is held back until it returns, and dropped if it fails. The same code can run natively or
 as a WebAssembly module, and a runtime can be stepped by a test, with its own clock and a seed.
 
-**This is early.** Anything may change in any release, and nobody should depend on it yet.
+**This is early.** Much will still change. Changes that break your code come with a new minor version (0.2, 0.3), and
+[CHANGES.md](CHANGES.md) says what to do about them.
+
+To begin, `cargo add funga-stroma` and read [the guide](https://docs.rs/funga-stroma/latest/funga_stroma/guide/). It goes
+from a first plugin to tests, WebAssembly modules and shutdown.
 
 | Crate | What it is |
 |---|---|
@@ -19,6 +23,8 @@ as a WebAssembly module, and a runtime can be stepped by a test, with its own cl
 | [`funga-trametes`](crates/funga-trametes) | storage: values by key, states that come back after a restart, logs |
 | [`funga-armillaria`](crates/funga-armillaria) | WebSocket server and outbound client plugins for Stroma |
 | [`funga-xylaria`](crates/funga-xylaria) | supervised child processes and pseudo-terminals as Stroma plugins (Unix) |
+
+The tests run on Linux and macOS, and on Windows for all crates but `funga-stroma-host` and `funga-xylaria`.
 
 **Load only modules you trust for now.** Permissions and limits are there and are being hardened; until this note is
 gone, don't rely on them against a module written to break them.

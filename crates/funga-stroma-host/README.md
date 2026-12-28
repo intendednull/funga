@@ -17,6 +17,8 @@ newer one with its state kept. The crate also has the plugins that serve modules
 **Load only modules you trust for now.** Permissions and limits are there and are being hardened; until this note is
 gone, don't rely on them against a module written to break them.
 
-Early development: any release may break.
+Tested on Linux and macOS, not yet on Windows.
+
+Early development: much will still change. Changes that break your code come with a new minor version (0.2, 0.3).
 
 Licensed under either of Apache-2.0 or MIT, at your option.

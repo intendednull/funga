@@ -1,6 +1,8 @@
 [package]
 name = "funga-stroma-host"
 description = "Loads WebAssembly modules into a funga-stroma runtime: permissions, limits, swap and supervision."
+keywords = ["actor", "wasm", "wasmtime", "plugin"]
+categories = ["wasm", "asynchronous"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

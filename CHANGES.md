@@ -1,4 +1,7 @@
-# Unreleased
+# 0.1.0
+
+The first release that is meant to be tried out. The parts below say what changed since 0.1.0-alpha.1. New on crates.io are
+`funga-trametes` (storage), `funga-armillaria` (WebSocket) and `funga-xylaria` (child processes and pseudo-terminals).
 
 ## Sending messages
 

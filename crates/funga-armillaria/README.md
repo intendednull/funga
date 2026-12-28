@@ -20,6 +20,6 @@ What it does **not** have:
   upgrades, return small replies, or take over the raw stream; it is not a general HTTP server (no keep-alive, chunked
   decoding, or routing).
 
-Early development: any release may break.
+Early development: much will still change. Changes that break your code come with a new minor version (0.2, 0.3).
 
 Licensed under either of Apache-2.0 or MIT, at your option.

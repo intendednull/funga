@@ -86,6 +86,6 @@ A directory belongs to one process at a time. In it are `lock`, `journal`, `reco
 with a directory for each log. `lock` says who has the directory; on Windows, where nobody can read a locked file, `lock.holder`
 does. Every other file begins with four letters and the number of its format.
 
-Early development: any release may break, and nobody should depend on it yet.
+Early development: much will still change. Changes that break your code come with a new minor version (0.2, 0.3).
 
 Licensed under either of Apache-2.0 or MIT, at your option.
