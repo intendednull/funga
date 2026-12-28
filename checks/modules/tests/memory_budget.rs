@@ -735,7 +735,7 @@ fn hostile_lookups_empty_puts_big_names_emits_and_placeholders_stay_bounded() {
     assert_eq!(m_fp.m.account().host(), 0);
     rt.remove(h_c2);
 
-    // 3. Spawn actor name bytes are charged against the module budget.
+    // 3. Actor names.
     let m_sp = host
         .load(
             &hostile_wasm,
@@ -765,11 +765,9 @@ fn hostile_lookups_empty_puts_big_names_emits_and_placeholders_stay_bounded() {
         .unwrap();
     let sp_ok = parse_kv_u32(&sp_rep, "ok");
     let sp_oom = parse_kv_u32(&sp_rep, "oom");
-    assert!(
-        sp_oom > 0 && sp_ok < 10,
-        "500 KiB actor names should hit OOM under 8 MiB cap: {sp_rep}"
-    );
-    assert!(m_sp.m.account().total() <= CAP as i64);
+    // A name is cut before the host keeps it, so 16 MB of them fit into very little.
+    assert_eq!((sp_ok, sp_oom), (32, 0), "{sp_rep}");
+    assert!(m_sp.m.account().host() < 256 << 10, "{} bytes", m_sp.m.account().host());
     let _ = host.unload(&m_sp.m, Duration::from_secs(5));
     assert_eq!(m_sp.m.account().host(), 0);
     rt.remove(h_c3);

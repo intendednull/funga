@@ -1321,12 +1321,9 @@ pub mod modules {
     //! ```ignore
     //! # // guide:host:start
     //! use example_counter::{Bonus, Step};
-    //! use funga_stroma::{Key, Plugin, Runtime, Setup, SetupError, To};
-    //! use funga_stroma_host::core_plugins::CorePlugins;
-    //! use funga_stroma_host::manager::Arrangement;
-    //! use funga_stroma_host::module::{LoadOpts, ModStatus};
-    //! use funga_stroma_host::perm::Dir;
-    //! use funga_stroma_host::wt::{WtConfig, engine};
+    //! use funga_stroma::{Key, Plugin, Runtime, Setup, SetupError};
+    //! use funga_stroma_host::Host;
+    //! use std::path::Path;
     //! use std::time::Duration;
     //!
     //! struct BonusSource;
@@ -1338,43 +1335,20 @@ pub mod modules {
     //!     }
     //! }
     //!
-    //! struct Caller;
-    //! impl Plugin for Caller {
-    //!     type Face = To<Step>;
-    //!     fn build(self, _: Key, s: &mut Setup) -> Result<To<Step>, SetupError> {
-    //!         // `$module/Step@1` resolves to `"counter/Step@1"`.
-    //!         Ok(s.import_message_from::<Step>("counter", ()))
-    //!     }
-    //! }
-    //!
-    //! fn run_counter(wasm: &[u8]) -> Result<u64, Box<dyn std::error::Error>> {
+    //! fn run_counter(wasm_path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
     //!     let rt = Runtime::builder().native_workers(2).module_workers(1).build();
-    //!     let (_h_core, core) = rt.add(CorePlugins::default(), ())?;
-    //!     let host = core.loader.ok_or("loader missing")?.host;
-    //!
     //!     let (_h_bonus, ()) = rt.add(BonusSource, ())?;
-    //!     host.grants().grant_kind::<Bonus>("counter", Dir::Read, None, "host")?;
-    //!     host.grants()
-    //!         .grant_kind::<Bonus>("counter", Dir::Subscribe, None, "host")?;
     //!
-    //!     let eng = engine(WtConfig::for_runtime(&rt))?;
-    //!     let loaded = host.load(
-    //!         wasm,
-    //!         &eng,
-    //!         &Arrangement::for_runtime(&rt),
-    //!         LoadOpts {
-    //!             name: Some("counter".into()),
-    //!             ..Default::default()
-    //!         },
-    //!     )?;
-    //!     host.wait_status(&loaded.m, |s| matches!(s, ModStatus::Running), Duration::from_secs(10))
-    //!         .map_err(|s| format!("module did not start: {s:?}"))?;
-    //!
-    //!     let (_h_call, step) = rt.add(Caller, ())?;
-    //!     let total = rt.block_on(step.ask(Step(5)))??;
+    //!     let host = Host::attach(&rt)?;
+    //!     host.grants().allow_state::<Bonus>("counter", "host")?;
+    //!     let counter = host
+    //!         .load_file(wasm_path)
+    //!         .name("counter")
+    //!         .start(Duration::from_secs(10))?;
+    //!     let total = rt.block_on(counter.ask(Step(5)))??;
     //!     println!("{total}");
     //!
-    //!     host.unload(&loaded.m, Duration::from_secs(5))?;
+    //!     counter.unload(Duration::from_secs(5))?;
     //!     let end = rt.end_watch();
     //!     drop(rt);
     //!     end.wait(Duration::from_secs(5));
@@ -1383,19 +1357,28 @@ pub mod modules {
     //! # // guide:host:end
     //!
     //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-    //!     let wasm = std::fs::read("target/wasm32-unknown-unknown/release/example_counter.wasm")?;
-    //!     run_counter(&wasm)?;
+    //!     run_counter(Path::new("target/wasm32-unknown-unknown/release/example_counter.wasm"))?;
     //!     Ok(())
     //! }
     //! ```
     //!
-    //! When the module is loaded with `name: Some("counter".into())`, the loader replaces `$module/`
-    //! in `"$module/Step@1"` and `"$module/Counter@1"` with `"counter/"`. From outside, a host
-    //! plugin calls `s.import_message_from::<Step>("counter", ())` (or `import_state_from`) so the
-    //! shared `$module/` type resolves to `"counter/Step@1"`. Use `grant_kind::<K>` to grant a
-    //! fixed-prefix host kind like `"bonus/Bonus@1"`, and `grant_module::<K>(module, exporter, ..)`
-    //! when a module reads or calls another module's `$module/` kind (wired with `opt_read("inst", K)`
-    //! and `s.import_optional_state_from::<K>("inst", ())`).
+    //! When the module is loaded with `.name("counter")`, the loader replaces `$module/` in
+    //! `"$module/Step@1"` and `"$module/Counter@1"` with `"counter/"`. The loaded handle resolves
+    //! `$module/` for you in `counter.ask(Step(5))`, `counter.try_send(...)`, and
+    //! `counter.read::<Counter>()` (or `.at(&key)` for keyed slots); a native host plugin wiring
+    //! the same module inside `build` calls `s.import_message_from::<Step>("counter", ())` or
+    //! `s.import_state_from::<Counter>("counter", ())`. Use `allow_state::<S>` and
+    //! `allow_call::<M>` for fixed-prefix host kinds, and `host.grants().to(m)` / `.revoke_from(m)`
+    //! with `.from_module(exporter)`, `.key(&k)`, `.rate(r)`, `.clock()`, or `.random()` for
+    //! everything else.
+    //!
+    //! `Host::attach` starts with strict defaults: untrusted engine and resource limits
+    //! (per-turn fuel and wall-time caps, strict 16 MiB linear-memory ceiling, bounded logging) and
+    //! nothing granted by default — not even clock, random, or `export_open`. To customize the
+    //! engine, execution arrangement, permission policy, limits (`LoadOpts::untrusted(...)`), load
+    //! from bytes, or start asynchronously inside a runtime, use `Host::builder(&rt)` or drop down
+    //! to the lower-level `module::Host`, `wt::WtConfig`, and `manager::Arrangement` APIs in
+    //! [`funga-stroma-host`](https://docs.rs/funga-stroma-host).
     //!
     //! ### Declaring exports and needs
     //!

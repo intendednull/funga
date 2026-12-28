@@ -1,17 +1,33 @@
-//! `funga-stroma-host` — Engine-neutral WASM module host, lifecycle manager, and `CorePlugins`.
+//! Loads WebAssembly modules into a [`funga_stroma`] runtime while it runs, with Wasmtime as the engine.
 //!
-//! Layout:
-//! - No UI, window, renderer, input, storage, or network dependencies.
-//! - The engine-neutral core (`decl`, `perm`, `guest`, `proxy`, `module`, `native`, `opt`,
-//!   `core_plugins`) compiles on both native targets and `wasm32-unknown-unknown`.
-//! - The Wasmtime engine (`wt`) and OS-thread scheduling (`manager`, `modthread`) compile on
-//!   native targets (`#[cfg(not(target_arch = "wasm32"))]`).
-//! - External engines (such as a browser Worker/SAB host) plug in through the sealed `engine`
-//!   surface (feature `custom-engine` + `funga_stroma::EngineCap`), which does not expose
-//!   `System` or `ModShared` and does not widen what ordinary plugins can reach.
+//! ```ignore
+//! let host = Host::attach(&rt)?;
+//! host.grants().allow_state::<Bonus>("counter", "host")?;
+//! let counter = host.load_file("example_counter.wasm").name("counter").start(Duration::from_secs(10))?;
+//! let total = rt.block_on(counter.ask(Step(5)))??;
+//! ```
+//!
+//! A module begins with limits on memory, work, time and logging, and with no permission; see [`Host::attach`]. How to write one, and
+//! the whole of this example, is in the guide of `funga-stroma`, in the chapter on modules.
+//!
+//! **Load only modules you trust for now.** Permissions and limits are there and are being hardened; until this note is gone, don't
+//! rely on them against a module written to break them.
+//!
+//! Where things are:
+//! - [`attach`]: the short way in, as above.
+//! - [`module`], [`manager`], [`perm`], [`wt`]: the same in full: hosts, options and limits, loading and swapping, permissions and
+//!   policies, the engine and its settings.
+//! - [`decl`]: what a module says of itself, read without running it.
+//! - [`core_plugins`]: the plugins that serve modules: clock, random, log, health, facts, supervision.
+//!
+//! On `wasm32`, for a host in a browser, there is no Wasmtime, and `attach`, `manager` and `wt` are missing. With the feature
+//! `custom-engine` an engine of your own takes its place, through the module `engine`.
 pub mod decl;
 #[cfg(any(not(target_arch = "wasm32"), feature = "custom-engine"))]
+pub(crate) mod gate;
+#[cfg(any(not(target_arch = "wasm32"), feature = "custom-engine"))]
 pub(crate) mod guest;
+pub(crate) mod locks;
 #[cfg(any(not(target_arch = "wasm32"), feature = "custom-engine"))]
 pub mod module;
 pub mod native;
@@ -21,6 +37,8 @@ pub mod perm;
 #[cfg(any(not(target_arch = "wasm32"), feature = "custom-engine"))]
 pub(crate) mod proxy;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod attach;
 #[cfg(any(not(target_arch = "wasm32"), feature = "custom-engine"))]
 pub mod core_plugins;
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,6 +48,8 @@ pub(crate) mod modthread;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wt;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use attach::{Grant, Grants, Host, HostBuilder, HostError, Loaded, LoadedAt, ModuleLoad, ModuleSource};
 pub use decl::{
     DEFAULT_UNTRUSTED_MEMORY_SOFT, DeclDiff, MAX_UNTRUSTED_DECL_BYTES, MAX_UNTRUSTED_DECL_RECORDS, ModuleBinaryInfo,
     WasmGateLimits, cap_wasm_memory_max_bytes, sha256_hex,

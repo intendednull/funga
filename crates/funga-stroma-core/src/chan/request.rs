@@ -534,7 +534,10 @@ pub struct QueueLimits {
 struct MailQueue<Q, R> {
     limits: Queue,
     per_message: usize,
+    /// A receiver has said what it takes: the limits are its own, and not what an import assumed.
     declared: bool,
+    /// Some of the places that are held may be from before the limits were declared: what comes into them is measured again.
+    held_before: bool,
     q: VecDeque<Envelope<Q, R>>,
     /// The first message, by its number, while a handler that may decline runs on a copy of it: it has been
     /// started, so it stays though its limit ends.
@@ -850,6 +853,7 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
                 limits,
                 per_message: limits.per_message(),
                 declared: false,
+                held_before: false,
                 q: VecDeque::new(),
                 started: None,
                 reserved_total: 0,
@@ -1003,6 +1007,7 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
             let mut mq = self.q.lock();
             mq.reserved_total = mq.reserved_total.saturating_sub(count);
             mq.reserved_by_sender.release_n(sender_id, count);
+            mq.held_before &= mq.reserved_total > 0;
         }
         self.notify_space();
     }
@@ -1129,18 +1134,28 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
         if e.reply.is_none() {
             mb.ledger.submitted.fetch_add(1, Ordering::Relaxed);
         }
-        let cap = mb.cap.load(Ordering::Relaxed);
         let strat = mb.strategy();
         let mut mq = mb.q.lock();
+        let cap = mb.cap.load(Ordering::Relaxed);
+        let held = mq.reserved_total > 0;
+        // Measured when it was staged, but the receiver may have come since, and take less.
+        let too_large = if mq.held_before {
+            mb.measure(&e.msg).and_then(|n| check_size(n, mq.per_message)).err()
+        } else {
+            None
+        };
         mq.reserved_total = mq.reserved_total.saturating_sub(1);
         mq.reserved_by_sender.release(sender_id);
+        mq.held_before &= mq.reserved_total > 0;
         // Handed on, it is queued even here: whoever did that settles the slot next (`SlotCore::settle_handed_on`),
         // and there it is answered.
-        if let Some(why) = mb.refusal()
-            && e.passed.is_none()
-        {
+        if let Some(why) = mb.refusal().filter(|_| e.passed.is_none()).or(too_large) {
             drop(mq);
             mb.notify_space();
+            if let Some(tx) = e.reply.take() {
+                tx.send(Err(why));
+                return Ok(());
+            }
             let now = now_fn();
             mb.ledger.dropped.fetch_add(1, Ordering::Relaxed);
             *mb.oneway_dropped.lock().entry(e.from).or_default() += 1;
@@ -1176,6 +1191,8 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
                         pushed_out = Some((old, CallError::DroppedOldest));
                     }
                 }
+                // It has its place, also if the receiver declared fewer places since.
+                Overload::TellSender | Overload::Wait | Overload::NewestPerKey if held => {}
                 Overload::TellSender | Overload::Wait | Overload::NewestPerKey => {
                     drop(mq);
                     mb.notify_space();
@@ -1676,7 +1693,12 @@ fn check_size(size: usize, limit: usize) -> Result<(), CallError> {
 /// What the runtime does to a request slot's mailbox without knowing its types.
 pub(crate) trait MailCtl: Send + Sync {
     fn limits(&self) -> QueueLimits;
-    fn declare(&self, limits: Queue, placeholder: bool) -> Result<(), String>;
+    /// The receiver has come, with its limits. They hold from now on, whatever an import assumed: what waits stays, except what is
+    /// too large, which is answered so; a place that is held stays valid. An error if there is another receiver with other limits;
+    /// `placeholder`: nobody serves the slot.
+    fn declare(&self, limits: Queue, placeholder: bool, now: Instant) -> Result<(), String>;
+    /// The slot waits for a receiver again, which may have other limits.
+    fn receiver_left(&self);
     fn set_failed(&self, why: Option<String>);
     /// Take out every waiting request that was handed on; the others stay. What is returned answers them, and is to be
     /// called with no lock held: it wakes askers and runs what turns their replies into another type.
@@ -1691,21 +1713,41 @@ impl<Q: Send + 'static, R: Send + 'static> MailCtl for Mailbox<Q, R> {
             total: self.max_total_reserve(queue.places),
         }
     }
-    fn declare(&self, limits: Queue, placeholder: bool) -> Result<(), String> {
+    fn declare(&self, limits: Queue, placeholder: bool, now: Instant) -> Result<(), String> {
         let mut mq = self.q.lock();
-        if mq.limits != limits {
-            if !placeholder || mq.declared || !mq.q.is_empty() || mq.reserved_total != 0 {
+        let too_large = if mq.limits == limits {
+            Vec::new()
+        } else {
+            if !placeholder || mq.declared {
                 return Err(format!(
-                    "conflicting queue limits: existing {:?}, requested {limits:?}; only an empty, unreserved import can change limits",
+                    "conflicting queue limits: another receiver declared {:?}, requested {limits:?}",
                     mq.limits
                 ));
             }
             mq.limits = limits;
             mq.per_message = limits.per_message();
+            mq.held_before = mq.reserved_total > 0;
             self.cap.store(limits.places, Ordering::Relaxed);
-        }
+            let waiting = std::mem::take(&mut mq.q);
+            let fits = |e: &Envelope<Q, R>| self.measure(&e.msg).and_then(|n| check_size(n, mq.per_message));
+            let (stays, goes): (Vec<_>, Vec<_>) =
+                waiting.into_iter().map(|e| (fits(&e), e)).partition(|(f, _)| f.is_ok());
+            mq.q = stays.into_iter().map(|(_, e)| e).collect();
+            goes
+        };
         mq.declared = true;
+        drop(mq);
+        for (why, e) in too_large {
+            if let Err(why) = why {
+                self.undelivered(e, why, now);
+            }
+        }
+        // Whoever waits for room looks at the new limits.
+        self.space.notify();
         Ok(())
+    }
+    fn receiver_left(&self) {
+        self.q.lock().declared = false;
     }
     fn set_failed(&self, why: Option<String>) {
         Mailbox::set_failed(self, why)

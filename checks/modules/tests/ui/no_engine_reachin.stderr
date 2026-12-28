@@ -71,13 +71,13 @@ note: if you're trying to build a new `Runtime` consider using one of the follow
    |     pub fn new(seed: u64) -> Self {
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[E0599]: no method named `load_with_factory` found for reference `&Host` in the current scope
+error[E0599]: no method named `load_with_factory` found for reference `&funga_stroma_host::module::Host` in the current scope
   --> tests/ui/no_engine_reachin.rs:13:18
    |
 13 |     let _ = host.load_with_factory();
-   |                  ^^^^^^^^^^^^^^^^^ method not found in `&Host`
+   |                  ^^^^^^^^^^^^^^^^^ method not found in `&funga_stroma_host::module::Host`
 
-error[E0599]: no method named `swap_with_factory_async` found for reference `&Host` in the current scope
+error[E0599]: no method named `swap_with_factory_async` found for reference `&funga_stroma_host::module::Host` in the current scope
   --> tests/ui/no_engine_reachin.rs:14:18
    |
 14 |     let _ = host.swap_with_factory_async();
@@ -86,8 +86,8 @@ error[E0599]: no method named `swap_with_factory_async` found for reference `&Ho
 help: there is a method `swap_staged_async` with a similar name, but with different arguments
   --> $WORKSPACE/crates/funga-stroma-host/src/manager.rs
    |
-   |     pub async fn swap_staged_async(&self, m: &Arc<ModShared>, mut staged: StagedModule) -> Result<SwapReport, String> {
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |     pub async fn swap_staged_async(&self, m: &Arc<ModShared>, staged: StagedModule) -> Result<SwapReport, String> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error[E0599]: no method named `load_with_factory` found for reference `&ModuleLoaderFace` in the current scope
   --> tests/ui/no_engine_reachin.rs:15:20

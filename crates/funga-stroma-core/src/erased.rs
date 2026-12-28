@@ -329,6 +329,12 @@ pub trait ErasedReq: Send + Sync {
         cause: Option<Cause>,
         bytes: i64,
     ) -> Result<Box<dyn StagedSend>, CallError>;
+    /// Whether a one-way message of `size` encoded bytes may be sent here, however full it is: refused with
+    /// [`CallError::TooLarge`], and counted as a refused send.
+    fn check_size(&self, size: usize) -> Result<(), CallError> {
+        let _ = size;
+        Ok(())
+    }
     /// Record an actual one-way send refusal (`CallError::Full`) on mailbox stats and runtime ledger.
     fn note_refused_full(&self);
     /// Record an actual one-way send refusal (`CallError::Gone` / `Refused`) on runtime ledger.
@@ -1108,6 +1114,9 @@ where
             bytes,
         }))
     }
+    fn check_size(&self, size: usize) -> Result<(), CallError> {
+        self.mb.check_bytes(size).inspect_err(|_| self.mb.note_refused_other())
+    }
     fn note_refused_full(&self) {
         self.mb.note_refused_full();
     }
@@ -1396,6 +1405,9 @@ impl ErasedReq for DynReq {
             cause,
             bytes: bytes + n,
         }))
+    }
+    fn check_size(&self, size: usize) -> Result<(), CallError> {
+        self.mb.check_bytes(size).inspect_err(|_| self.mb.note_refused_other())
     }
     fn note_refused_full(&self) {
         self.mb.note_refused_full();

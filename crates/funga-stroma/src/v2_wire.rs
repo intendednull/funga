@@ -57,6 +57,27 @@ pub const REPLY_STATUS_OK: u8 = 0;
 pub const REPLY_STATUS_ONEWAY_OK: u8 = 1;
 pub const REPLY_STATUS_CALL_ERR: u8 = 2;
 pub const REPLY_STATUS_TEXT_ERR: u8 = 3;
+/// A message was too large for its target. The payload is `(size, limit)` in the codec's form;
+/// the other side decodes those two numbers back into [`CallError::TooLarge`].
+pub const REPLY_STATUS_TOO_LARGE: u8 = 4;
+
+/// Encode the payload of [`REPLY_STATUS_TOO_LARGE`]: `(size, limit)` in the codec's form.
+fn encode_too_large(size: usize, limit: usize) -> Vec<u8> {
+    (size, limit).to_bytes()
+}
+
+/// Decode the payload of [`REPLY_STATUS_TOO_LARGE`] into [`CallError::TooLarge`].
+fn decode_too_large(bytes: &[u8]) -> Result<CallError, DecodeError> {
+    let mut r = Reader::new(bytes);
+    let (size, limit) = <(usize, usize)>::decode(&mut r)?;
+    if r.at != r.b.len() {
+        return Err(DecodeError(format!(
+            "trailing {} byte(s) in TooLarge payload",
+            r.b.len().saturating_sub(r.at)
+        )));
+    }
+    Ok(CallError::TooLarge { size, limit })
+}
 
 // ---- OpenSlot / OpenFamily flags & shape tags
 pub const SHAPE_STATE: u8 = 0;
@@ -700,15 +721,13 @@ impl Codec for AsyncReply {
             } => {
                 0u8.encode(out);
                 call_id.encode(out);
-                status.encode(out);
-                // Old guests only know the original error tags. Remove this conversion
-                // when the module interface carries queue limits and structured size errors.
-                // Successful answers may contain stored CallErrors and must pass through intact.
                 if *status == REPLY_STATUS_CALL_ERR
-                    && let Ok(err @ CallError::TooLarge { .. }) = CallError::from_bytes(payload)
+                    && let Ok(CallError::TooLarge { size, limit }) = CallError::from_bytes(payload)
                 {
-                    CallError::Failed(err.to_string()).to_bytes().encode(out);
+                    REPLY_STATUS_TOO_LARGE.encode(out);
+                    encode_too_large(size, limit).encode(out);
                 } else {
+                    status.encode(out);
                     payload.encode(out);
                 }
             }
@@ -721,11 +740,19 @@ impl Codec for AsyncReply {
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match u8::decode(r)? {
-            0 => Ok(AsyncReply::Call {
-                call_id: u64::decode(r)?,
-                status: u8::decode(r)?,
-                payload: Vec::<u8>::decode(r)?,
-            }),
+            0 => {
+                let (call_id, status, payload) = (u64::decode(r)?, u8::decode(r)?, Vec::<u8>::decode(r)?);
+                let (status, payload) = if status == REPLY_STATUS_TOO_LARGE {
+                    (REPLY_STATUS_CALL_ERR, decode_too_large(&payload)?.to_bytes())
+                } else {
+                    (status, payload)
+                };
+                Ok(AsyncReply::Call {
+                    call_id,
+                    status,
+                    payload,
+                })
+            }
             1 => Ok(AsyncReply::FamilyRead {
                 call_id: u64::decode(r)?,
                 body: FamilyReadReplyBody::decode(r)?,
@@ -2983,5 +3010,34 @@ impl RawProbeResp {
             }
             other => Err(DecodeError(format!("unknown RawProbeResp tag {other}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_large_codec_round_trips_and_rejects_short_or_trailing_payloads() {
+        for (size, limit) in [
+            (0, 0),
+            (0, usize::MAX),
+            (usize::MAX, 0),
+            (usize::MAX, usize::MAX),
+            (1234, 567),
+        ] {
+            let encoded = encode_too_large(size, limit);
+            assert_eq!(encoded.len(), 16);
+            assert_eq!(decode_too_large(&encoded), Ok(CallError::TooLarge { size, limit }));
+        }
+        for short_len in [0usize, 1, 7, 8, 15] {
+            let short = vec![0u8; short_len];
+            assert!(
+                decode_too_large(&short).is_err(),
+                "short payload of {short_len} bytes must fail"
+            );
+        }
+        let trailing = vec![0u8; 17];
+        assert!(decode_too_large(&trailing).is_err(), "trailing bytes must fail");
     }
 }

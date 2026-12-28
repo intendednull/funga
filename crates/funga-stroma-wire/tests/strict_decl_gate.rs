@@ -96,8 +96,8 @@ fn rejects_duplicate_export_and_need_records() {
     assert!(parse_strict(dup_need, MAX_UNTRUSTED_DECL_BYTES, MAX_UNTRUSTED_DECL_RECORDS).is_err());
 
     // Exact 64 KiB `stroma-decl` passes (no off-by-one from trailing newline).
-    let prefix = "{\"module\":\"m\",\"format\":2,\"entry\":\"stroma2_enter\",\"description\":\"";
-    let suffix = "\"}";
+    let prefix = "{\"module\":\"m\",\"format\":2,\"entry\":\"stroma2_enter\"}\n# ";
+    let suffix = "";
     let pad_len = MAX_UNTRUSTED_DECL_BYTES - prefix.len() - suffix.len();
     let exact = format!("{prefix}{}{suffix}", "x".repeat(pad_len));
     assert_eq!(exact.len(), MAX_UNTRUSTED_DECL_BYTES);

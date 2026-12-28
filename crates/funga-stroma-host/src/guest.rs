@@ -16,8 +16,11 @@
 //!    intermediate `Vec<u8>` copies (`<= 1` host allocation per retained write).
 //! 6. Family reads with staged overlay: answers `Window<S>` and awaited `OP_FAMILY_READ` directly
 //!    from `FamilyIdx`, overlaying active-turn staged writes on own reads before handler commit.
-use crate::module::{ModShared, check_export_kind_allowed, has_live_provider, resolve_export_key};
-use crate::perm::Dir;
+use crate::gate::{
+    FamilyHandle, Handle, Heard, Later, NewHandle, Open, Place, Rows, Watched, WatchedFamily, cut, shape_dir, write_dir,
+};
+use crate::module::{Charge, ModShared, check_export_kind_allowed, has_live_provider, resolve_export_key};
+use crate::perm::{Dir, Used};
 use funga_stroma::decl::{
     FAMILY_BOUND_EXCLUDED, FAMILY_BOUND_INCLUDED, FAMILY_BOUND_UNBOUNDED, FAMILY_RANGE_DESCENDING,
     FAMILY_RANGE_FROM_END, FAMILY_RANGE_KEYS_ONLY, FamilyRangeQuery, SPAWN_MODE_FAMILY, SPAWN_MODE_GROUP,
@@ -32,8 +35,8 @@ use funga_stroma::v2_wire::{
     SpawnSpecV2, WINDOW_MODE_AROUND, WindowUpdate, WireBudget,
 };
 use funga_stroma_core::account::cost;
-use funga_stroma_core::chan::event::{EventOverload, EventPayloadCharge};
-use funga_stroma_core::erased::{Erased, ErasedReply, ErasedReq, ErasedState, ErasedSub, ReplyBody, ReplyFn, Want};
+use funga_stroma_core::chan::event::EventPayloadCharge;
+use funga_stroma_core::erased::{Erased, ErasedReply, ErasedReq, ReplyBody, ReplyFn, Want};
 use funga_stroma_core::notify::Listener;
 use funga_stroma_core::slot::{ScopeId, SlotCore, Status, Visibility};
 use funga_stroma_core::{
@@ -63,7 +66,12 @@ pub const MAX_RANDOM_LEN: u32 = 4096;
 pub const MAX_WIRE_ID: u32 = 1 << 20;
 
 const MANAGED_FAMILY_NS_TAG: u8 = 0xFD;
-const SCOPED_MSG_NS_TAG: u8 = 0xFC;
+/// Texts of a module that the host keeps are cut to this: its error, its panic, a line of its log.
+pub(crate) const MAX_TEXT_LEN: usize = MAX_LOG_LEN;
+/// The longest name that a module gives to an actor of its own.
+const MAX_ACTOR_NAME_LEN: usize = 512;
+/// How many undeclared names a refused start lists.
+const MAX_LISTED: usize = 64;
 
 static INJECT_APPLY_ALLOC_FOR_TEST: AtomicBool = AtomicBool::new(false);
 
@@ -191,6 +199,11 @@ pub trait GuestFactory: Send + Sync {
     fn preempt_target_for(&self, _mod_id: u32) -> Option<(usize, Arc<dyn Fn() + Send + Sync>)> {
         None
     }
+    /// Whether a guest that runs, and never returns by itself, can be ended from outside. By default an engine can that has a
+    /// [`Self::preempt_hook`]; one whose guests bring their own hook ([`Guest::interrupt_hook`]) says so here.
+    fn can_interrupt(&self) -> bool {
+        self.preempt_hook().is_some()
+    }
 }
 
 #[inline]
@@ -212,39 +225,10 @@ pub(crate) fn slot_alloc_cost(kind_len: usize, ns_len: usize, key_len: usize) ->
 }
 
 #[derive(Clone)]
-pub(crate) struct Handle {
-    pub(crate) core: Arc<SlotCore>,
-    pub(crate) erased: Erased,
-    /// Effective concrete kind in `System` (after `LoadOpts::bind_import` remapping).
-    pub(crate) kind: String,
-    /// Declared kind requested by the guest (the guest does not see rebound target names).
-    pub(crate) declared_kind: String,
-    pub(crate) shape: &'static str,
-    pub(crate) own: bool,
-    pub(crate) conn: Option<Arc<crate::proxy::Conn>>,
-    pub(crate) charge: i64,
-    pub(crate) last_pushed_ver: u64,
-    pub(crate) last_pushed_status_ver: u64,
-    pub(crate) last_pushed_revoked: bool,
-    pub(crate) last_pushed_granted: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct FamilyHandleEntry {
-    pub(crate) fam: Arc<funga_stroma_core::system::FamilyIdx>,
-    pub(crate) declared_kind: String,
-    pub(crate) writable: bool,
-    pub(crate) own: bool,
-    pub(crate) is_msg_family: bool,
-    pub(crate) charge: i64,
-}
-
-#[derive(Clone)]
 pub(crate) struct WindowReg {
     pub(crate) fh: u32,
     pub(crate) kind: String,
     pub(crate) ns: Vec<u8>,
-    pub(crate) own: bool,
     pub(crate) mode: u8,
     pub(crate) limit: u32,
     pub(crate) spec_slot_handle: u32,
@@ -257,6 +241,16 @@ pub(crate) struct WindowReg {
     pub(crate) last_fp: u64,
     pub(crate) range_sub: Option<Arc<funga_stroma_core::FamilyRangeSub>>,
     pub(crate) charge: i64,
+    /// Rows were held back, for this long: they were read too often.
+    pub(crate) again_at: Option<u64>,
+    /// How often they were asked for again. Part of the fingerprint, so that the handler runs then.
+    pub(crate) tries: u64,
+}
+
+enum WindowFamily {
+    Refused,
+    Absent,
+    There(Arc<funga_stroma_core::system::FamilyIdx>, crate::gate::Rows),
 }
 
 #[derive(Clone)]
@@ -269,44 +263,70 @@ pub(crate) struct PatternReg {
     pub(crate) charge: i64,
 }
 
-#[derive(Debug, Clone, Copy)]
 pub(crate) struct TargetSendWindow {
-    pub(crate) q: u32,
-    pub(crate) active_reserved: u32,
-    pub(crate) used_this_entry: u32,
-    pub(crate) saw_send_full: bool,
+    q: u32,
+    places: Option<Places>,
+    /// How many places there were at the beginning of the entry, and how many of them its messages took.
+    granted: u32,
+    used_this_entry: u32,
+    saw_send_full: bool,
+}
+
+/// Places in the queue of one slot that an actor holds for the messages of one entry. It gives back those that are left to that
+/// queue, whatever became of the handle meanwhile.
+pub(crate) struct Places {
+    req: Arc<dyn ErasedReq>,
+    slot: u64,
+    sender: u64,
+    left: u32,
+}
+
+impl Places {
+    /// The next message to `slot` takes one, if there is one.
+    fn take(&mut self, slot: u64) -> bool {
+        let one = self.slot == slot && self.left > 0;
+        self.left -= u32::from(one);
+        one
+    }
+}
+
+impl Drop for Places {
+    fn drop(&mut self) {
+        self.req.release_places(self.sender, self.left as usize);
+    }
 }
 
 impl Default for TargetSendWindow {
     fn default() -> Self {
         Self {
             q: 4,
-            active_reserved: 0,
+            places: None,
+            granted: 0,
             used_this_entry: 0,
             saw_send_full: false,
         }
     }
 }
 
-pub(crate) struct OrderSeqWatcherGuard(Arc<dyn ErasedState>);
+pub(crate) struct OrderSeqWatcherGuard(Watched);
 
 impl OrderSeqWatcherGuard {
-    pub(crate) fn new(s: Arc<dyn ErasedState>) -> Self {
-        s.add_order_seq_watcher();
+    pub(crate) fn new(s: Watched) -> Self {
+        s.count_order(true);
         Self(s)
     }
 }
 
 impl std::ops::Deref for OrderSeqWatcherGuard {
-    type Target = dyn ErasedState;
+    type Target = Watched;
     fn deref(&self) -> &Self::Target {
-        &*self.0
+        &self.0
     }
 }
 
 impl Drop for OrderSeqWatcherGuard {
     fn drop(&mut self) {
-        self.0.remove_order_seq_watcher();
+        self.0.count_order(false);
     }
 }
 
@@ -314,7 +334,7 @@ pub(crate) enum WatchTrig {
     State {
         handle: u32,
         core_id: u64,
-        s: Arc<dyn ErasedState>,
+        s: Watched,
         seen: u64,
         listener: Listener,
         rebirth: Option<Listener>,
@@ -325,7 +345,7 @@ pub(crate) enum WatchTrig {
         kind: String,
         key_bytes: Vec<u8>,
         core_id: u64,
-        s: Option<Arc<dyn ErasedState>>,
+        s: Option<Watched>,
         seen: u64,
         listener: Option<Listener>,
         rebirth: Option<Listener>,
@@ -333,7 +353,7 @@ pub(crate) enum WatchTrig {
     },
     Family {
         fh: u32,
-        fam: Arc<funga_stroma_core::system::FamilyIdx>,
+        fam: WatchedFamily,
         seen_seq: u64,
         listener: Listener,
         dep_idx: u32,
@@ -341,7 +361,7 @@ pub(crate) enum WatchTrig {
     OptFamily {
         kind: String,
         ns: Vec<u8>,
-        fam: Option<Arc<funga_stroma_core::system::FamilyIdx>>,
+        fam: Option<WatchedFamily>,
         seen_seq: u64,
         listener: Option<Listener>,
         dep_idx: u32,
@@ -373,7 +393,7 @@ pub(crate) enum GroupMemberTrig {
     Event {
         handle: u32,
         core_id: u64,
-        sub: Box<dyn ErasedSub>,
+        sub: Heard,
         listener: Listener,
         rebirth: Option<Listener>,
         is_batch: bool,
@@ -423,7 +443,7 @@ pub(crate) enum Trig {
     State {
         handle: u32,
         core_id: u64,
-        s: Arc<dyn ErasedState>,
+        s: Watched,
         seen: u64,
         listener: Listener,
         rebirth: Option<Listener>,
@@ -431,7 +451,7 @@ pub(crate) enum Trig {
     },
     WatchFamily {
         fh: u32,
-        fam: Arc<funga_stroma_core::system::FamilyIdx>,
+        fam: WatchedFamily,
         seen_seq: u64,
         listener: Listener,
         member_idx: u32,
@@ -440,7 +460,7 @@ pub(crate) enum Trig {
     Event {
         handle: u32,
         core_id: u64,
-        sub: Box<dyn ErasedSub>,
+        sub: Heard,
         listener: Listener,
         rebirth: Option<Listener>,
         is_batch: bool,
@@ -457,10 +477,16 @@ pub(crate) enum Trig {
         order_seq: Arc<AtomicU64>,
     },
     Family {
-        kind: String,
-        fam: Option<Arc<funga_stroma_core::system::FamilyIdx>>,
+        /// With the values of its rows, or only their keys.
+        values: bool,
+        fam: WatchedFamily,
         listener: Listener,
+        /// The rows that the guest was given.
         seen_keys: Option<Vec<Vec<u8>>>,
+        /// All rows that were there then, also those that the guest does not hear of.
+        all_keys: Vec<Vec<u8>>,
+        /// Rows were held back until then: they were read too often.
+        again_at: Option<u64>,
         /// The family's change count when `seen_keys` were read.
         seen_at: u64,
         /// Tells requests handed on to the children which of them are still to come.
@@ -468,13 +494,6 @@ pub(crate) enum Trig {
         module: Arc<ModShared>,
         /// `coming` knows that the guest has dealt with `seen_keys`.
         told: bool,
-    },
-    Conn {
-        handle: u32,
-        c: Arc<crate::proxy::Conn>,
-        seen: u64,
-        seen_gen: u64,
-        listener: Listener,
     },
 }
 
@@ -505,8 +524,6 @@ pub(crate) struct GActor {
     pub(crate) parent: Option<u32>,
     pub(crate) children: HashSet<u32>,
     pub(crate) alive: bool,
-    pub(crate) inner_listener: Option<Listener>,
-    pub(crate) inner_gen: u64,
     pub(crate) waker: Option<Waker>,
     pub(crate) charge: i64,
     pub(crate) turn_clock_ok: bool,
@@ -520,6 +537,8 @@ pub(crate) enum OutEntry {
         charge: i64,
         started_ns: u64,
         target_kind: String,
+        /// Where it was sent: the answer comes only to a module that may still ask there.
+        target: Option<Later>,
     },
     Sleep {
         fut: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -554,28 +573,97 @@ pub(crate) enum PendingNamedTimerOp {
     Arm {
         key: String,
         delay_ms: u64,
-        target_core: Arc<SlotCore>,
+        target: Later,
         sender_actor: u64,
         msg: Vec<u8>,
         charge: i64,
     },
     Cancel {
         key: String,
+        charge: i64,
     },
+}
+
+impl PendingNamedTimerOp {
+    fn charge(&self) -> i64 {
+        match self {
+            Self::Arm { charge, .. } | Self::Cancel { charge, .. } => *charge,
+        }
+    }
+}
+
+/// Where a reader of some rows of a family stands, in its own count: by changes of rows that it may see. The family's count
+/// would tell it how often the others change.
+#[derive(Clone, Default)]
+pub(crate) struct Told {
+    changes: u64,
+    /// The same moment in the count of the family.
+    real: u64,
+    /// Numbers that it was told, and what they are in the count of the family. The last ones.
+    marks: BTreeMap<u64, u64>,
+}
+
+impl Told {
+    const MARKS: usize = 64;
+    /// With all its marks, and their places in the tree.
+    const COST: i64 = 2_048;
+
+    fn note(&mut self, changes: u64, real: u64) {
+        let at = self.marks.entry(changes).or_insert(real);
+        *at = real.max(*at);
+        while self.marks.len() > Self::MARKS {
+            self.marks.pop_first();
+        }
+    }
+    fn at(&self, changes: u64) -> Option<u64> {
+        self.marks.get(&changes).copied()
+    }
+}
+
+/// By key.
+type FamilyOps = HashMap<Bytes, FamilyOp>;
+
+pub(crate) struct FamilyOp {
+    /// The value, shared with the transaction, and what the row costs from the commit on. `None`: it is taken away.
+    row: Option<(Bytes, i64)>,
+    /// What the operation takes until then.
+    staged: i64,
+}
+
+/// What a staged removal takes: the key, several times, and its place in the transaction.
+fn staged_remove_cost(key_len: usize) -> i64 {
+    cost::TIMER.saturating_add((key_len as i64).saturating_mul(6))
 }
 
 pub(crate) struct PendingTurn {
     pub(crate) txn: funga_stroma_core::WriteTxn,
     pub(crate) base_charge: i64,
     pub(crate) staged_bytes: i64,
-    pub(crate) state_ops: HashMap<u64, i64>,
+    /// By slot: what the value costs, and what to ask before it is written.
+    pub(crate) state_ops: HashMap<u64, (i64, Later)>,
+    /// The handles to show the committed value of again, if the turn is undone.
     pub(crate) state_handles_touched: Vec<u32>,
-    pub(crate) family_ops: HashMap<u64, HashMap<Bytes, Option<(Bytes, i64)>>>,
+    /// By family likewise.
+    pub(crate) family_ops: HashMap<u64, (Later, FamilyOps)>,
     pub(crate) named_timer_ops: Vec<PendingNamedTimerOp>,
     pub(crate) suspended_count: u64,
 }
 
 impl PendingTurn {
+    /// What the values that it holds cost once it is committed.
+    fn costs(&self) -> impl Iterator<Item = (Written<'static>, i64)> + '_ {
+        let states = self
+            .state_ops
+            .iter()
+            .map(|(id, (cost, _))| ((*id, Default::default()), *cost));
+        let rows = self.family_ops.iter().flat_map(|(fam, (_, ops))| {
+            ops.iter().map(|(key, op)| {
+                let cost = op.row.as_ref().map_or(0, |(_, cost)| *cost);
+                ((*fam, key.to_vec().into()), cost)
+            })
+        });
+        states.chain(rows)
+    }
     fn has_uncommitted_effects(&self) -> bool {
         self.txn.uncommitted_timer_summary().is_some()
             || !self.state_ops.is_empty()
@@ -805,6 +893,61 @@ struct SlotOpenArgs<'a> {
     from_raw_probe: bool,
 }
 
+/// How a slot is about to be opened, for [`HostState::check_open_slot_as`].
+#[derive(Clone, Copy)]
+struct SlotCheck {
+    family_member: bool,
+    raw_probe: bool,
+    /// The first look at a batch, in which no slot is taken away: what is there under the name has to fit. When it is opened that
+    /// is looked at again.
+    fits: bool,
+}
+
+/// What the setup of a module was refused though the module declares that it needs it. Its start waits for that.
+#[derive(Clone)]
+pub(crate) struct Unmet {
+    pub(crate) kind: String,
+    pub(crate) ns: Vec<u8>,
+    /// `None`: any row of a family.
+    pub(crate) key: Option<Vec<u8>>,
+    pub(crate) dir: Dir,
+}
+
+impl Unmet {
+    /// Structured missing grant for both `ModStatus::WaitingForPermission` and `HostError::MissingGrants`.
+    pub(crate) fn as_missing_grant(&self) -> crate::perm::MissingGrant {
+        crate::perm::MissingGrant {
+            kind: self.kind.clone(),
+            key: self.key.clone().filter(|k| !k.is_empty()),
+            dir: self.dir,
+            denied: false,
+        }
+    }
+    pub(crate) fn is_met(&self, m: &ModShared) -> bool {
+        match &self.key {
+            Some(key) => m.looks(&Place::named(&self.kind, &self.ns, key), self.dir),
+            None => m.looks_at_family(&self.kind, &self.ns, self.dir),
+        }
+    }
+    fn slot(p: &Place<'_>, dir: Dir) -> Self {
+        Self {
+            kind: p.kind.to_string(),
+            ns: p.ns.to_vec(),
+            key: Some(p.key.to_vec()),
+            dir,
+        }
+    }
+}
+
+fn shape_name(shape: u8) -> &'static str {
+    match shape {
+        SHAPE_STATE => "state",
+        SHAPE_EVENT => "event",
+        SHAPE_REQUEST => "request",
+        _ => "family",
+    }
+}
+
 /// Active guest entry context passed into [`HostState::apply_outbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryContext {
@@ -833,7 +976,7 @@ pub struct HostState {
     pub(crate) handle_gens: HashMap<u32, u32>,
     pub(crate) free_probe_handles: Vec<u32>,
     pub(crate) next_probe_handle_wid: u32,
-    pub(crate) family_handles: BTreeMap<u32, FamilyHandleEntry>,
+    pub(crate) family_handles: BTreeMap<u32, FamilyHandle>,
     pub(crate) family_gens: HashMap<u32, u32>,
     pub(crate) next_probe_family_wid: u32,
     pub(crate) windows: BTreeMap<u32, WindowReg>,
@@ -848,6 +991,8 @@ pub struct HostState {
     pub(crate) completion_bytes: i64,
     pub(crate) outbound: funga_stroma_core::SwMap<u64, OutEntry>,
     pub(crate) pending_turns: HashMap<u32, PendingTurn>,
+    /// By family, where the module may read only some rows.
+    told: HashMap<u64, Told>,
     pub(crate) dirty_resync_handles: BTreeSet<u32>,
     pub(crate) imported_state_handles: Vec<u32>,
     pub(crate) imported_handles: Vec<u32>,
@@ -886,6 +1031,106 @@ pub struct HostState {
     pub(crate) decode_fail_log_cnt: u32,
     pub(crate) reported_decode_fail_this_call: bool,
     pub(crate) declares_clock: bool,
+    /// Memory that was reserved for the batch that is applied, and not taken yet, with what the batch gave back so far.
+    credit: std::sync::atomic::AtomicI64,
+    /// What the operation that is carried out may still take of it: its own price. [`UNPRICED`]: nothing.
+    price: std::sync::atomic::AtomicI64,
+    /// Something is opened or spawned in the batch.
+    #[cfg(debug_assertions)]
+    opens_in_batch: bool,
+    /// Uses that were counted while the batch is carried out, to take back if it is undone.
+    batch_uses: Vec<Used>,
+    /// What each operation of the last batch left of its price, and what was taken beyond a price.
+    #[cfg(test)]
+    pub(crate) unspent: Vec<i64>,
+    #[cfg(test)]
+    pub(crate) beyond: AtomicU64,
+    /// What the setup was refused though the module needs it: it waits for that.
+    pub(crate) unmet: Option<Unmet>,
+    /// What the entry that is being made takes, until the guest has it.
+    pub(crate) entry_charges: Vec<Charge>,
+    /// The imported states that were counted for the entry that is being made.
+    pub(crate) entry_counted: HashSet<u32>,
+}
+
+/// A message that leaves when its handler has ended, if the module may still send it then. Until then `held` is its memory; from
+/// there on the queue counts it.
+fn if_still(
+    m: Arc<ModShared>,
+    to: Later,
+    staged: Box<dyn funga_stroma_core::erased::StagedSend>,
+    held: Charge,
+) -> funga_stroma_core::slot::TimedCommit {
+    Box::new(move |rt| {
+        m.still(&to)?;
+        drop(held);
+        staged.commit(rt.now())
+    })
+}
+
+/// Which writes of a batch become real at once, and which are staged until their handler has ended. Both looks at a batch go
+/// along with it, op by op.
+#[derive(Clone, Default)]
+struct Turns {
+    /// Not if something is opened or spawned in the batch: that may still fail.
+    at_once: bool,
+    /// The module has been set up.
+    set_up: bool,
+    /// By actor, for each of its handlers that ends in this batch: whether all it wrote is in this batch too.
+    ending: HashMap<u32, VecDeque<bool>>,
+}
+
+impl Turns {
+    fn direct(&self, actor_id: u32) -> bool {
+        self.at_once
+            && if actor_id == 0 {
+                self.set_up
+            } else {
+                self.ending.get(&actor_id).and_then(VecDeque::front) == Some(&true)
+            }
+    }
+    /// A timer that is not `staged` is armed at once also while its handler goes on.
+    fn timer_direct(&self, actor_id: u32, staged: bool) -> bool {
+        self.direct(actor_id) || (self.at_once && self.set_up && !staged)
+    }
+    fn ended(&mut self, actor_id: u32) {
+        if let Some(turns) = self.ending.get_mut(&actor_id) {
+            turns.pop_front();
+        }
+    }
+}
+
+/// [`HostState::price`] of whatever pays for itself: calls, reads, sleeps, which are answered if there is no memory for them, and
+/// all that happens outside a batch.
+const UNPRICED: i64 = -1;
+
+/// What a value that is written costs, by its slot, or by its family and key.
+type Written<'b> = (u64, std::borrow::Cow<'b, [u8]>);
+
+/// What the first look at a batch found for one op, so that carrying it out asks nothing again.
+enum Found {
+    /// Nothing, or something that is opened in this batch.
+    Nothing,
+    Slot(Open),
+    /// The message has its place.
+    Message(Open, Box<dyn funga_stroma_core::erased::StagedSend>),
+    Family(Arc<funga_stroma_core::system::FamilyIdx>, Later),
+    /// Memory of its own, if there was any beside what the batch needs.
+    Memory(Option<Charge>),
+}
+
+impl Found {
+    fn pays_itself(op: &OpRef<'_>) -> bool {
+        matches!(
+            op,
+            OpRef::Call { .. }
+                | OpRef::SendAsync { .. }
+                | OpRef::FamilyRead { .. }
+                | OpRef::Sleep { .. }
+                | OpRef::RandomBytes { .. }
+                | OpRef::RawProbe { .. }
+        )
+    }
 }
 
 impl HostState {
@@ -923,6 +1168,7 @@ impl HostState {
             completion_bytes: 0,
             outbound: Default::default(),
             pending_turns: HashMap::new(),
+            told: HashMap::new(),
             dirty_resync_handles: BTreeSet::new(),
             imported_state_handles: Vec::new(),
             imported_handles: Vec::new(),
@@ -961,7 +1207,76 @@ impl HostState {
             decode_fail_log_cnt: 0,
             reported_decode_fail_this_call: false,
             declares_clock,
+            credit: Default::default(),
+            price: UNPRICED.into(),
+            #[cfg(debug_assertions)]
+            opens_in_batch: false,
+            batch_uses: Vec::new(),
+            #[cfg(test)]
+            unspent: Vec::new(),
+            #[cfg(test)]
+            beyond: AtomicU64::new(0),
+            unmet: None,
+            entry_charges: Vec::new(),
+            entry_counted: HashSet::new(),
         }
+    }
+
+    /// Memory for something that the module has the host keep. What the operation of a batch takes was reserved with the batch, and
+    /// it gets no more of that than its own price: the rest is there for others. Whatever has no price asks the budget, and may
+    /// fail without harm to them.
+    fn reserve(&self, n: i64) -> Result<(), ()> {
+        let price = self.price.load(Ordering::Relaxed);
+        if price == UNPRICED {
+            return self.m.budget.reserve(&self.m, n);
+        }
+        // Never more than there is, whatever the price says: the rest would be memory that nobody was charged for.
+        let of_batch = n.min(price).min(self.credit.load(Ordering::Relaxed)).max(0);
+        if n > of_batch {
+            self.beyond_its_price(n - of_batch);
+        }
+        self.m.budget.reserve(&self.m, n - of_batch)?;
+        self.price.store(price - of_batch, Ordering::Relaxed);
+        self.credit.fetch_sub(of_batch, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The first look at a batch has forgotten something. Not so if something is opened in it: whose name somebody else gives up
+    /// in between costs a slot more.
+    #[cfg_attr(not(debug_assertions), allow(clippy::unused_self))]
+    fn beyond_its_price(&self, _n: i64) {
+        #[cfg(test)]
+        self.beyond.fetch_add(_n as u64, Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        #[allow(
+            clippy::disallowed_macros,
+            reason = "only in debug builds, to find what has the wrong price"
+        )]
+        {
+            assert!(
+                self.opens_in_batch,
+                "an operation takes {_n} bytes more than its batch reserved for it"
+            );
+        }
+    }
+
+    /// Something that a batch replaces is given back. It stays with the batch until that has ended, for what follows in it may
+    /// count on it.
+    fn give_back(&self, n: i64) {
+        if self.price.load(Ordering::Relaxed) == UNPRICED {
+            self.m.budget.release(&self.m, n);
+        } else {
+            self.credit.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// The same, given back by whatever has it.
+    fn hold(&self, n: i64) -> Result<Charge, CallError> {
+        self.reserve(n).map_err(|()| {
+            self.m.account.inc_refused();
+            CallError::OutOfMemory
+        })?;
+        Ok(Charge::of(&self.m, n))
     }
 
     #[inline]
@@ -981,7 +1296,7 @@ impl HostState {
     }
 
     #[inline]
-    pub(crate) fn family_handle(&self, fh: u32) -> Option<&FamilyHandleEntry> {
+    pub(crate) fn family_handle(&self, fh: u32) -> Option<&FamilyHandle> {
         self.family_handles.get(&fh)
     }
 
@@ -1080,7 +1395,8 @@ impl HostState {
         actor_id: Option<u32>,
         _is_reply_resume: bool,
     ) -> (Option<(u64, i64)>, RefusalReason) {
-        let (clk, reason) = self.compute_entry_clock(false);
+        // Whether the guest read it, a trusted one says ([`OpRef::NoteClockUsed`]); with any other, giving it counts.
+        let (clk, reason) = self.compute_entry_clock(!self.m.caps.trust_guest_telemetry);
         if let Some(aid) = actor_id
             && let Some(ga) = self.actor_by_idx_mut(aid)
         {
@@ -1157,7 +1473,7 @@ impl HostState {
         }
 
         let seeded_timers: Vec<String> = {
-            self.m.fired_named_timer_keys.lock().clear();
+            self.m.forget_fired(|_| true);
             self.m.host_named_timers.lock().keys().cloned().collect()
         };
         let timer_sync = (!seeded_timers.is_empty()).then_some((seeded_timers, Vec::new()));
@@ -1221,11 +1537,9 @@ impl HostState {
     /// iff the window's grant state, family change sequence, or cursor spec changed since last push.
     pub(crate) fn eval_window_update(&mut self, wid: u32, force: bool) -> Option<WindowUpdate> {
         let reg = self.windows.get(&wid)?.clone();
-        let granted = if reg.own {
-            true
-        } else {
-            self.m.grants.has_any_key_grant(&self.m.name, &reg.kind, Dir::Read)
-        };
+        self.try_rebind_family(reg.fh);
+        let reach = self.window_family(&reg);
+        let granted = !matches!(reach, WindowFamily::Refused);
         if !granted {
             if !force && reg.last_granted == Some(false) {
                 return None;
@@ -1245,10 +1559,10 @@ impl HostState {
         }
 
         let (cut, cur_spec_ver) = if reg.mode == WINDOW_MODE_AROUND {
-            let spec_pair = self.handle(reg.spec_slot_handle).and_then(|hd| match &hd.erased {
-                Erased::State(s) => s.latest(),
-                _ => None,
-            });
+            let spec_pair = self
+                .handle(reg.spec_slot_handle)
+                .and_then(|hd| self.m.look_handle(hd, Dir::Read))
+                .and_then(|o| o.state().and_then(|s| s.latest()));
             let ver = spec_pair.as_ref().map_or(0, |(meta, _)| meta.version);
             let spec = spec_pair
                 .and_then(|(_, spec_bytes)| RawWindowSpec::from_bytes(&spec_bytes).ok())
@@ -1264,12 +1578,7 @@ impl HostState {
             (spec.into_cut(reg.limit as usize), 0)
         };
 
-        let fam_opt = if reg.fh != 0 {
-            self.family_handle(reg.fh).map(|fe| fe.fam.clone())
-        } else {
-            self.m.sys.lookup_family_scoped(&reg.kind, &reg.ns)
-        };
-        let Some(fam) = fam_opt else {
+        let WindowFamily::There(fam, may) = reach else {
             if let Some(r) = self.windows.get_mut(&wid) {
                 r.range_sub = None;
                 r.seen_sub_ver = u64::MAX;
@@ -1303,11 +1612,25 @@ impl HostState {
             }
         };
         let sub_ver = range_sub.notify().version();
-        let cur_seq = fam.current_change_seq();
-        let kind_wide_grant = reg.own || self.m.grants.is_granted(&self.m.name, &reg.kind, Dir::Read);
+        let cur_seq = if may.all() {
+            fam.current_change_seq()
+        } else {
+            self.told(&fam, &may).changes
+        };
+        let now_ns = self.m.sys.rt.now().0;
+        if reg.again_at.is_some_and(|t| now_ns < t) {
+            return None;
+        }
+        if reg.again_at.is_some()
+            && let Some(r) = self.windows.get_mut(&wid)
+        {
+            r.again_at = None;
+            r.tries += 1;
+        }
         if !force
             && !just_created_sub
-            && kind_wide_grant
+            && reg.again_at.is_none()
+            && may.all()
             && reg.last_granted == Some(true)
             && reg.seen_sub_ver == sub_ver
             && reg.seen_spec_ver == cur_spec_ver
@@ -1315,25 +1638,24 @@ impl HostState {
             return None;
         }
 
-        let read_core_bytes = |core: &Arc<SlotCore>| -> Option<Vec<u8>> {
-            if core.is_gone() {
+        // No more than the module has room for is copied.
+        let room = self.remaining_budget_bytes().max(0) as usize;
+        let mut bytes = 0usize;
+        let mut read_core_bytes = |core: &Arc<SlotCore>| -> Option<Vec<u8>> {
+            if core.is_gone() || bytes > room || !may.sees(&core.key, Some(core)) {
                 return None;
             }
-            if !kind_wide_grant
-                && !self
-                    .m
-                    .grants
-                    .is_granted_key(&self.m.name, &reg.kind, &core.key, Dir::Read)
-            {
-                return None;
-            }
+            let mut copy = |b: Bytes| {
+                bytes = bytes.saturating_add(core.key.len()).saturating_add(b.len());
+                (bytes <= room).then(|| b.to_vec())
+            };
             if let Some(cell) = core
                 .chan
                 .downcast_ref::<Arc<funga_stroma_core::chan::state::ByteSnapCell>>()
             {
-                cell.latest().map(|(_, b)| b.to_vec())
+                cell.latest().and_then(|(_, b)| copy(b))
             } else if let Some(Erased::State(st)) = self.m.sys.erased(core) {
-                st.latest().map(|(_, b)| b.to_vec())
+                st.latest().and_then(|(_, b)| copy(b))
             } else {
                 None
             }
@@ -1342,11 +1664,11 @@ impl HostState {
         let _rg = self.m.sys.commit_read_guard();
         let (total_len, rows, interest) = {
             let idx = fam.keys.lock();
-            let total_len = if kind_wide_grant {
+            let total_len = if may.all() {
                 idx.len() as u32
             } else {
-                let may = |kb: &[u8]| self.m.grants.is_granted_key(&self.m.name, &reg.kind, kb, Dir::Read);
-                idx.iter().filter(|(kb, c)| !c.is_gone() && may(kb)).count() as u32
+                let seen = idx.iter().filter(|(kb, c)| !c.is_gone() && may.sees(kb, Some(c)));
+                seen.count() as u32
             };
             let (rows, interest) = cut.select(&idx, |_, core| read_core_bytes(core));
             (total_len, rows, interest)
@@ -1363,6 +1685,29 @@ impl HostState {
         }
 
         let unchanged = !force && reg.last_granted == Some(true) && reg.last_fp == fp;
+        if !unchanged {
+            let mut hold = None;
+            let keys: Vec<&[u8]> = rows.iter().map(|(kb, _)| kb.as_slice()).collect();
+            // The memory first: what is not given is not counted as read.
+            match Charge::take(&self.m, bytes as i64).filter(|_| bytes <= room) {
+                Some(c) => match may.admit(&keys) {
+                    Ok(()) => self.entry_charges.push(c),
+                    Err(h) => hold = Some(h.again_at_ns),
+                },
+                None => {
+                    self.m.account.inc_refused();
+                    self.m.note_error(format!(
+                        "the rows of the window over `{}` do not fit into memory",
+                        reg.kind
+                    ));
+                    hold = Some(None);
+                }
+            }
+            if let Some(again_at) = hold {
+                self.hold_window(wid, again_at);
+                return None;
+            }
+        }
         if let Some(r) = self.windows.get_mut(&wid) {
             r.last_granted = Some(true);
             r.seen_seq = cur_seq;
@@ -1383,42 +1728,75 @@ impl HostState {
         })
     }
 
+    /// The window keeps the rows it has. Its handlers run again when the newer ones may be read.
+    fn hold_window(&mut self, wid: u32, again_at: Option<u64>) {
+        let Some(r) = self.windows.get_mut(&wid) else {
+            return;
+        };
+        r.again_at = again_at;
+        // Looked at again also if nothing changes until then.
+        r.seen_sub_ver = u64::MAX;
+        if let Some(at) = again_at {
+            let of_window = |ga: &GActor| {
+                ga.windows.iter().any(|&(w, _)| w == wid)
+                    || match &ga.trig {
+                        Trig::MultiState(ws) => ws
+                            .iter()
+                            .any(|w| matches!(w, WatchTrig::Window { window_id, .. } if *window_id == wid)),
+                        Trig::Group { members, .. } => members
+                            .iter()
+                            .any(|w| matches!(w, GroupMemberTrig::Window { window_id, .. } if *window_id == wid)),
+                        _ => false,
+                    }
+            };
+            let actors = self.actors.values().filter(|ga| ga.alive && of_window(ga));
+            self.m.wake_actors_at(at, wid, actors.map(|ga| ga.idx));
+        }
+    }
+
+    /// The family of a window, if the module may read from it now.
+    fn window_family(&self, reg: &WindowReg) -> WindowFamily {
+        let there = if reg.fh != 0 {
+            self.family_handle(reg.fh).map(FamilyHandle::watch)
+        } else if self.m.looks_at_family(&reg.kind, &reg.ns, Dir::Read) {
+            match self.m.sys.lookup_family_scoped(&reg.kind, &reg.ns) {
+                Some(_) => self.m.hold_named_family(&reg.kind, &reg.ns, Dir::Read),
+                None => return WindowFamily::Absent,
+            }
+        } else {
+            None
+        };
+        match there.and_then(|f| self.m.look_watched(&f, Dir::Read)) {
+            Some((fam, may)) => WindowFamily::There(fam, may),
+            None => WindowFamily::Refused,
+        }
+    }
+
     pub(crate) fn peek_window_fingerprint(&self, wid: u32) -> u64 {
         let Some(reg) = self.windows.get(&wid) else {
             return 0;
         };
-        let granted = reg.own || self.m.grants.has_any_key_grant(&self.m.name, &reg.kind, Dir::Read);
-        if !granted {
-            return 0xdead_0000_0000_0000;
-        }
+        let (fam_id, rows_ver, all) = match self.window_family(reg) {
+            WindowFamily::Refused => return 0xdead_0000_0000_0000,
+            WindowFamily::Absent => (0, 0, false),
+            // Who may see every row runs again when any changes, and who may see some when one of these does.
+            WindowFamily::There(fam, may) if may.all() => {
+                let sub = reg.range_sub.as_ref().filter(|s| s.family_id() == fam.id);
+                (fam.id, sub.map_or(0, |s| s.notify().version()), true)
+            }
+            WindowFamily::There(fam, may) => (fam.id, may.versions(&fam), false),
+        };
         let spec_ver = if reg.mode == WINDOW_MODE_AROUND {
-            self.handle(reg.spec_slot_handle)
-                .and_then(|hd| match &hd.erased {
-                    Erased::State(s) => s.meta().map(|m| m.version),
-                    _ => None,
-                })
+            self.look_wid(reg.spec_slot_handle, Dir::Read)
+                .and_then(|spec| spec.state()?.meta().map(|m| m.version))
                 .unwrap_or(0)
         } else {
             0
         };
-        let (fam_id, sub_ver) = match &reg.range_sub {
-            Some(s) => (s.family_id(), s.notify().version()),
-            None => {
-                let fid = if reg.fh != 0 {
-                    self.family_handle(reg.fh).map_or(0, |fe| fe.fam.id)
-                } else {
-                    self.m.sys.lookup_family_scoped(&reg.kind, &reg.ns).map_or(0, |f| f.id)
-                };
-                (fid, 0)
-            }
-        };
-        let grant_ver = if reg.own {
-            0
-        } else {
-            self.m.grants.version.load(Ordering::Relaxed)
-        };
+        let due = reg.again_at.is_some_and(|t| self.m.sys.rt.now().0 >= t);
+        let tries = reg.tries + u64::from(due);
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 1;
-        for word in [fam_id, sub_ver, spec_ver, grant_ver] {
+        for word in [fam_id, rows_ver, u64::from(all), spec_ver, tries] {
             h ^= word;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
@@ -1477,27 +1855,23 @@ impl HostState {
             };
             for (wid, q, sender) in target_ids {
                 let _ = self.try_rebind_handle(wid);
-                let granted = if let Some(hd) = self.handle(wid) {
-                    let allowed = hd.own
-                        || self
-                            .m
-                            .grants
-                            .is_granted_key(&self.m.name, &hd.kind, &hd.core.key, Dir::Call);
-                    if allowed
-                        && !hd.core.is_gone()
-                        && let Erased::Req(req) = &hd.erased
-                    {
-                        req.reserve_places(sender, q as usize).unwrap_or(0) as u32
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
+                let target = self.handle(wid).and_then(|hd| self.m.look_handle(hd, Dir::Call));
+                let held = target.filter(|t| !t.core().is_gone()).and_then(|t| {
+                    let req = t.req()?.clone();
+                    let left = req.reserve_places(sender, q as usize).unwrap_or(0) as u32;
+                    Some(Places {
+                        req,
+                        slot: t.core().id,
+                        sender,
+                        left,
+                    })
+                });
+                let granted = held.as_ref().map_or(0, |p| p.left);
                 if let Some(ga) = self.actor_by_idx_mut(aid)
                     && let Some(win) = ga.declared_targets.get_mut(&wid)
                 {
-                    win.active_reserved = granted;
+                    win.granted = granted;
+                    win.places = held;
                     win.used_this_entry = 0;
                     win.saw_send_full = false;
                 }
@@ -1510,41 +1884,22 @@ impl HostState {
     /// Release unused active-turn send places across every actor on `HostState` and adapt `q` so
     /// idle or sleeping modules hold no reserved places.
     pub(crate) fn release_entry_send_places(&mut self, adapt: bool) {
-        let mut releases: Vec<(u32, u64, u32)> = Vec::new();
         let mut cap_queries: Vec<(u32, u32)> = Vec::new();
-        for ga in self.actors.values() {
-            for (&wid, win) in &ga.declared_targets {
-                let unused = win.active_reserved.saturating_sub(win.used_this_entry);
-                if unused > 0 {
-                    releases.push((wid, ga.rec.id, unused));
-                }
-                if adapt && (win.active_reserved > 0 || win.saw_send_full) {
+        for ga in self.actors.values_mut() {
+            for (&wid, win) in &mut ga.declared_targets {
+                win.places = None;
+                if adapt && (win.granted > 0 || win.saw_send_full) {
                     cap_queries.push((ga.idx, wid));
                 }
             }
         }
-        for (wid, sender, unused) in releases {
-            if let Some(hd) = self.handle(wid)
-                && let Erased::Req(req) = &hd.erased
-            {
-                req.release_places(sender, unused as usize);
-            }
-        }
         if adapt {
             for (aid, wid) in cap_queries {
-                let sender_cap = self
-                    .handle(wid)
-                    .and_then(|hd| match &hd.erased {
-                        Erased::Req(req) => Some(req.max_sender_places().max(4) as u32),
-                        _ => None,
-                    })
-                    .unwrap_or(16);
+                let sender_cap = self.handle(wid).map_or(16, Handle::max_places);
                 if let Some(ga) = self.actor_by_idx_mut(aid)
                     && let Some(win) = ga.declared_targets.get_mut(&wid)
                 {
-                    if (win.used_this_entry == win.active_reserved && win.active_reserved == win.q && win.q > 0)
-                        || win.saw_send_full
-                    {
+                    if (win.used_this_entry == win.granted && win.granted == win.q && win.q > 0) || win.saw_send_full {
                         win.q = win.q.saturating_mul(2).min(sender_cap).max(4);
                     } else if win.used_this_entry < win.q {
                         win.q = win.used_this_entry.max((win.q.saturating_mul(3)) / 4).max(4);
@@ -1554,7 +1909,7 @@ impl HostState {
         }
         for ga in self.actors.values_mut() {
             for win in ga.declared_targets.values_mut() {
-                win.active_reserved = 0;
+                win.granted = 0;
                 win.used_this_entry = 0;
                 win.saw_send_full = false;
             }
@@ -1567,62 +1922,80 @@ impl HostState {
     /// `imported_state_handles` is empty, avoids handle-table scans and lock acquisitions.
     pub(crate) fn collect_dirty_slot_updates(&mut self) -> Vec<SlotUpdate> {
         let mut updates = Vec::new();
+        let counted = std::mem::take(&mut self.entry_counted);
+        // Whether this value goes to the module now. It was counted, if it is why the handler runs.
+        let give = |st: &HostState, wid: u32, hd: &Handle| -> Option<(u64, Bytes)> {
+            let open = if hd.declared() || counted.contains(&wid) {
+                st.m.look_handle(hd, Dir::Read)
+            } else {
+                st.m.ask_handle(hd, Dir::Read).ok()
+            }?;
+            let (meta, bytes) = open.state()?.latest()?;
+            if !hd.declared() {
+                if st.m.budget.check(&st.m, bytes.len() as i64).is_err() {
+                    st.m.account.inc_refused();
+                    return None;
+                }
+                st.m.boundary.dep_sends.fetch_add(1, Ordering::Relaxed);
+            }
+            Some((meta.version, bytes))
+        };
         if !self.dirty_resync_handles.is_empty() {
             let resync: Vec<u32> = std::mem::take(&mut self.dirty_resync_handles).into_iter().collect();
             for wid in resync {
-                if let Some(hd) = self.handle(wid).cloned() {
-                    let dir = match hd.shape {
-                        "state" => Dir::Read,
-                        "event" => Dir::Subscribe,
-                        _ => Dir::Call,
-                    };
-                    let is_granted = hd.own || self.m.grants.is_granted_key(&self.m.name, &hd.kind, &hd.core.key, dir);
-                    if !is_granted {
-                        let was_revoked = self.m.grants.was_revoked_key(&self.m.name, &hd.kind, &hd.core.key, dir);
-                        let sver = hd.core.status_ver();
-                        if let Some(hmut) = self.handle_mut(wid) {
-                            hmut.last_pushed_granted = false;
-                            hmut.last_pushed_revoked = was_revoked;
-                            hmut.last_pushed_ver = 0;
-                            hmut.last_pushed_status_ver = sver;
-                        }
-                        updates.push(SlotUpdate::StatusOnly {
-                            handle: wid,
-                            revoked: was_revoked,
-                            status: Status::WaitingForPermission(vec![hd.declared_kind]),
-                        });
-                        continue;
+                let _ = self.try_rebind_handle(wid);
+                let Some(hd) = self.handle(wid).cloned() else {
+                    continue;
+                };
+                let sver = hd.status_ver();
+                if self.m.look_handle(&hd, shape_dir(hd.shape)).is_none() {
+                    let was_revoked =
+                        self.m
+                            .grants
+                            .was_revoked_key(&self.m.name, &hd.kind, hd.key(), shape_dir(hd.shape));
+                    if let Some(hmut) = self.handle_mut(wid) {
+                        hmut.last_pushed_granted = false;
+                        hmut.last_pushed_revoked = was_revoked;
+                        hmut.last_pushed_ver = 0;
+                        hmut.last_pushed_status_ver = sver;
                     }
-                    if let Erased::State(st_er) = &hd.erased {
-                        let sver = hd.core.status_ver();
-                        if let Some((meta, bytes)) = st_er.latest() {
-                            if let Some(hmut) = self.handle_mut(wid) {
-                                hmut.last_pushed_ver = meta.version;
-                                hmut.last_pushed_status_ver = sver;
-                                hmut.last_pushed_granted = true;
-                                hmut.last_pushed_revoked = false;
-                            }
-                            self.m.boundary.dep_sends.fetch_add(1, Ordering::Relaxed);
-                            updates.push(SlotUpdate::Value {
-                                handle: wid,
-                                version: meta.version,
-                                status: hd.core.status(),
-                                bytes: bytes.to_vec(),
-                            });
-                        } else {
-                            if let Some(hmut) = self.handle_mut(wid) {
-                                hmut.last_pushed_status_ver = sver;
-                                hmut.last_pushed_granted = true;
-                                hmut.last_pushed_revoked = false;
-                            }
-                            updates.push(SlotUpdate::StatusOnly {
-                                handle: wid,
-                                revoked: false,
-                                status: hd.core.status(),
-                            });
-                        }
+                    updates.push(SlotUpdate::StatusOnly {
+                        handle: wid,
+                        revoked: was_revoked,
+                        status: Status::WaitingForPermission(vec![hd.declared_kind]),
+                    });
+                    continue;
+                }
+                if !hd.is_state() {
+                    continue;
+                }
+                let has_value = hd.version().is_some();
+                let value = give(self, wid, &hd);
+                if value.is_none() && has_value {
+                    // Not now: with a later entry, for its version was not pushed.
+                    continue;
+                }
+                if let Some(hmut) = self.handle_mut(wid) {
+                    hmut.last_pushed_status_ver = sver;
+                    hmut.last_pushed_granted = true;
+                    hmut.last_pushed_revoked = false;
+                    if let Some((version, _)) = &value {
+                        hmut.last_pushed_ver = *version;
                     }
                 }
+                updates.push(match value {
+                    Some((version, bytes)) => SlotUpdate::Value {
+                        handle: wid,
+                        version,
+                        status: hd.status(),
+                        bytes: bytes.to_vec(),
+                    },
+                    None => SlotUpdate::StatusOnly {
+                        handle: wid,
+                        revoked: false,
+                        status: hd.status(),
+                    },
+                });
             }
         }
 
@@ -1631,7 +2004,7 @@ impl HostState {
         let any_status_changed = !grants_changed
             && self.imported_handles.iter().any(|&wid| {
                 self.handle(wid)
-                    .is_some_and(|hd| hd.core.status_ver() != hd.last_pushed_status_ver || hd.core.is_gone())
+                    .is_some_and(|hd| !hd.is_inert() && (hd.status_ver() != hd.last_pushed_status_ver || hd.is_gone()))
             });
         if !grants_changed && !any_status_changed {
             if self.imported_state_handles.is_empty() {
@@ -1643,22 +2016,17 @@ impl HostState {
                 let Some(hd) = self.handle(wid) else {
                     continue;
                 };
-                if hd.own {
+                if hd.declared() || hd.is_inert() {
                     continue;
                 }
-                if hd.core.is_gone() && hd.conn.is_none() {
+                if hd.is_gone() {
                     needs_slow_scan = true;
                     break;
                 }
                 if !hd.last_pushed_granted || hd.last_pushed_revoked {
                     continue;
                 }
-                let cur_ver = match (&hd.conn, &hd.erased) {
-                    (Some(c), _) => c.latest().map(|(m, _)| m.version),
-                    (None, Erased::State(s)) => s.meta().map(|m| m.version),
-                    _ => None,
-                };
-                if let Some(ver) = cur_ver {
+                if let Some(ver) = hd.version() {
                     if ver != hd.last_pushed_ver {
                         needs_slow_scan = true;
                         break;
@@ -1686,18 +2054,13 @@ impl HostState {
             let Some(hd) = self.handle(wid).cloned() else {
                 continue;
             };
-            if hd.own {
+            if hd.declared() {
                 continue;
             }
-            let dir = match hd.shape {
-                "state" => Dir::Read,
-                "event" => Dir::Subscribe,
-                _ => Dir::Call,
-            };
-            let sver = hd.core.status_ver();
-            let is_granted = self.m.grants.is_granted_key(&self.m.name, &hd.kind, &hd.core.key, dir);
-            if !is_granted {
-                let was_revoked = self.m.grants.was_revoked_key(&self.m.name, &hd.kind, &hd.core.key, dir);
+            let dir = shape_dir(hd.shape);
+            let sver = hd.status_ver();
+            if self.m.look_handle(&hd, dir).is_none() {
+                let was_revoked = self.m.grants.was_revoked_key(&self.m.name, &hd.kind, hd.key(), dir);
                 if (was_revoked && !hd.last_pushed_revoked) || hd.last_pushed_granted {
                     if let Some(hmut) = self.handle_mut(wid) {
                         hmut.last_pushed_granted = false;
@@ -1720,65 +2083,49 @@ impl HostState {
                     hmut.last_pushed_revoked = false;
                     hmut.last_pushed_status_ver = sver;
                 }
-                let state_has_val = hd.shape == "state"
-                    && !hd.core.is_gone()
-                    && match (&hd.conn, &hd.erased) {
-                        (Some(c), _) => c.latest().is_some(),
-                        (None, Erased::State(s)) => s.meta().is_some(),
-                        _ => false,
-                    };
+                let state_has_val = hd.shape == "state" && !hd.is_gone() && hd.version().is_some();
                 if !state_has_val {
                     pushed_status = true;
                     updates.push(SlotUpdate::StatusOnly {
                         handle: wid,
                         revoked: false,
-                        status: hd.core.status(),
+                        status: hd.status(),
                     });
                 }
             }
-            if hd.shape == "state" && !hd.core.is_gone() {
-                let cur_ver = match (&hd.conn, &hd.erased) {
-                    (Some(c), _) => c.latest().map(|(m, _)| m.version),
-                    (None, Erased::State(s)) => s.meta().map(|m| m.version),
-                    _ => None,
-                };
-                if let Some(ver) = cur_ver {
-                    if ver != hd.last_pushed_ver {
-                        let latest = match (&hd.conn, &hd.erased) {
-                            (Some(c), _) => c.latest(),
-                            (None, Erased::State(s)) => s.latest(),
-                            _ => None,
-                        };
-                        if let Some((meta, bytes)) = latest {
-                            if let Some(hmut) = self.handle_mut(wid) {
-                                hmut.last_pushed_ver = meta.version;
-                                hmut.last_pushed_status_ver = sver;
-                            }
-                            self.m.boundary.dep_sends.fetch_add(1, Ordering::Relaxed);
-                            updates.push(SlotUpdate::Value {
-                                handle: wid,
-                                version: meta.version,
-                                status: hd.core.status(),
-                                bytes: bytes.to_vec(),
-                            });
-                            continue;
+            if hd.shape == "state"
+                && !hd.is_gone()
+                && let Some(ver) = hd.version()
+            {
+                if ver != hd.last_pushed_ver {
+                    if let Some((version, bytes)) = give(self, wid, &hd) {
+                        if let Some(hmut) = self.handle_mut(wid) {
+                            hmut.last_pushed_ver = version;
+                            hmut.last_pushed_status_ver = sver;
                         }
-                    } else {
-                        self.m.boundary.dep_skips.fetch_add(1, Ordering::Relaxed);
+                        updates.push(SlotUpdate::Value {
+                            handle: wid,
+                            version,
+                            status: hd.status(),
+                            bytes: bytes.to_vec(),
+                        });
+                        continue;
                     }
+                } else {
+                    self.m.boundary.dep_skips.fetch_add(1, Ordering::Relaxed);
                 }
             }
             if !pushed_status && sver != hd.last_pushed_status_ver {
                 if let Some(hmut) = self.handle_mut(wid) {
                     hmut.last_pushed_status_ver = sver;
-                    if hd.core.is_gone() {
+                    if hd.is_gone() {
                         hmut.last_pushed_ver = 0;
                     }
                 }
                 updates.push(SlotUpdate::StatusOnly {
                     handle: wid,
                     revoked: false,
-                    status: hd.core.status(),
+                    status: hd.status(),
                 });
             }
         }
@@ -1786,11 +2133,11 @@ impl HostState {
         if grants_changed {
             let fhs: Vec<u32> = self.family_handles.keys().copied().collect();
             for fh in fhs {
+                self.try_rebind_family(fh);
                 if let Some(fe) = self.family_handle(fh).cloned()
-                    && !fe.own
+                    && !fe.writable
                 {
-                    let dir = if fe.is_msg_family { Dir::Call } else { Dir::Read };
-                    let has_grant = self.m.grants.has_any_key_grant(&self.m.name, &fe.fam.kind, dir);
+                    let has_grant = !fe.inert && self.m.looks_at_family(fe.kind(), fe.ns(), fe.dir());
                     updates.push(SlotUpdate::StatusOnly {
                         handle: fh | 0x8000_0000,
                         revoked: !has_grant,
@@ -1806,77 +2153,124 @@ impl HostState {
         updates
     }
 
-    /// Rebind an imported handle if its exported slot was recreated under the same name.
+    /// Rebind an imported handle if its exported slot was recreated under the same name, or if the module may reach it now and
+    /// could not when it opened the handle.
     pub(crate) fn try_rebind_handle(&mut self, wid: u32) -> bool {
-        let lookup_info = {
-            let Some(hd) = self.handle(wid) else {
-                return false;
-            };
-            if hd.own || hd.conn.is_some() || !hd.core.is_gone() {
+        let Some(hd) = self.handle(wid) else {
+            return false;
+        };
+        if hd.declared() || !hd.is_gone() {
+            return false;
+        }
+        let core = if hd.is_inert() {
+            if !self
+                .m
+                .looks(&Place::named(&hd.kind, hd.ns(), hd.key()), shape_dir(hd.shape))
+            {
                 return false;
             }
-            (
-                hd.kind.clone(),
-                hd.core.family_ns.clone(),
-                hd.core.key.clone(),
-                hd.shape,
-                hd.core.id,
+            let hd = hd.clone();
+            match self.import_slot(&hd.kind, hd.ns(), hd.shape, hd.key(), hd.shape_fp) {
+                Ok(core) => core,
+                Err(_) => return false,
+            }
+        } else {
+            match self.m.sys.lookup_ns(&hd.kind, hd.ns(), hd.key()) {
+                Some(core)
+                    if core.id != hd.id()
+                        && !core.is_gone()
+                        && core.shape == hd.shape
+                        && core.visibility() == Visibility::Exported =>
+                {
+                    core
+                }
+                _ => return false,
+            }
+        };
+        let m = self.m.clone();
+        self.handle_mut(wid).is_some_and(|hd| hd.rebind(&m, core).is_ok())
+    }
+
+    /// The family of a handle that was opened before the module was permitted to reach it.
+    pub(crate) fn try_rebind_family(&mut self, fh: u32) {
+        let Some(fe) = self.family_handle(fh) else {
+            return;
+        };
+        if !fe.inert || !self.m.looks_at_family(fe.kind(), fe.ns(), fe.dir()) {
+            return;
+        }
+        let Ok(fam) = self.m.sys.hold_family_fp(fe.kind(), fe.ns(), fe.shape_fp, self.m.scope) else {
+            return;
+        };
+        if let Some(fe) = self.family_handles.get_mut(&fh) {
+            fe.rebind(fam);
+        }
+    }
+
+    /// The slot that the module names, which it may reach. If nobody made it yet, a place that waits for its owner.
+    fn import_slot(
+        &mut self,
+        kind: &str,
+        ns: &[u8],
+        shape: &str,
+        key: &[u8],
+        shape_fp: u64,
+    ) -> Result<Arc<SlotCore>, CallError> {
+        let (core, created) = self
+            .m
+            .sys
+            .dyn_slot_ns_fp(
+                kind,
+                ns,
+                shape,
+                key,
+                shape_fp,
+                self.m.scope,
+                Visibility::Exported,
+                false,
+                true,
             )
-        };
-        let (kind, ns, key, shape, old_id) = lookup_info;
-        let Some(new_core) = self.m.sys.lookup_ns(&kind, &ns, &key) else {
-            return false;
-        };
-        if new_core.id == old_id
-            || new_core.is_gone()
-            || new_core.shape != shape
-            || new_core.visibility() != Visibility::Exported
-        {
-            return false;
+            .map_err(|msg| {
+                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+                if msg.contains("shape fingerprint mismatch") {
+                    let dir = shape_dir(shape).name();
+                    CallError::Refused(Refusal::new(kind, dir, RefusalReason::ShapeFingerprintMismatch, msg))
+                } else {
+                    CallError::Failed(msg)
+                }
+            })?;
+        if created {
+            let sc = slot_alloc_cost(kind.len(), ns.len(), key.len());
+            if self.reserve(sc).is_err() {
+                self.m.account.inc_refused();
+                self.m.sys.remove_slot(&core, "budget exceeded");
+                return Err(CallError::OutOfMemory);
+            }
+            self.m.slot_charged.lock().insert(core.id, sc);
         }
-        let Some(new_erased) = self.m.sys.erased(&new_core) else {
-            return false;
-        };
-        if let Erased::Req(r) = &new_erased {
-            crate::module::install_charge(&self.m.registry, r);
+        if !self.m.owns(&core) {
+            core.read_by(self.m.scope);
         }
-        if let Some(hd) = self.handle_mut(wid) {
-            hd.core = new_core;
-            hd.erased = new_erased;
-            hd.last_pushed_ver = 0;
-            hd.last_pushed_status_ver = 0;
-            return true;
-        }
-        false
+        Ok(core)
     }
 
-    pub(crate) fn check_handle(&mut self, wid: u32, dir: Dir) -> Result<(), Refusal> {
+    /// Asks the gate about the slot behind a handle, for a use now.
+    pub(crate) fn ask_wid(&mut self, wid: u32, dir: Dir) -> Result<Open, CallError> {
         let _ = self.try_rebind_handle(wid);
-        let Some(hd) = self.handle(wid).cloned() else {
-            return Err(Refusal::new(
-                "slot",
-                dir.name(),
-                RefusalReason::NoGrant,
-                "invalid slot handle",
-            ));
+        let Some(hd) = self.handle(wid) else {
+            return Err(CallError::InvalidHandle);
         };
-        if hd.own {
-            return Ok(());
+        let open = self.m.ask_handle(hd, dir).map_err(CallError::Refused)?;
+        if dir == Dir::Read {
+            self.entry_counted.insert(wid);
         }
-        let now_ns = self.m.sys.rt.now().0;
-        self.m
-            .grants
-            .allowed_key_ns(&self.m.name, &hd.kind, &hd.core.key, dir, now_ns)
-            .map_err(|mut r| {
-                self.m
-                    .sys
-                    .enrich_refusal_with_exports(&self.m.name, &mut r, &hd.kind, Some(&hd.core.key));
-                self.m.record_perm_refusal(&r);
-                r.target = hd.declared_kind;
-                r
-            })
+        Ok(open)
     }
 
+    /// The slot behind a handle that was asked about in this batch already.
+    fn look_wid(&self, wid: u32, dir: Dir) -> Option<Open> {
+        self.m.look_handle(self.handle(wid)?, dir)
+    }
     pub(crate) fn refresh_waiting_call_state(&self) {
         let mut earliest: Option<(u64, &str)> = None;
         for entry in self.outbound.values() {
@@ -2056,14 +2450,7 @@ impl HostState {
         for &wid in &pt.state_handles_touched {
             self.dirty_resync_handles.insert(wid);
         }
-        let timer_charges: i64 = pt
-            .named_timer_ops
-            .iter()
-            .map(|op| match op {
-                PendingNamedTimerOp::Arm { charge, .. } => *charge,
-                PendingNamedTimerOp::Cancel { .. } => 0,
-            })
-            .sum();
+        let timer_charges: i64 = pt.named_timer_ops.iter().map(PendingNamedTimerOp::charge).sum();
         let rel = pt.base_charge + pt.staged_bytes + timer_charges;
         drop(pt);
         if rel > 0 {
@@ -2083,9 +2470,12 @@ impl HostState {
         self.abort_all_txns();
     }
 
-    pub(crate) fn commit_init_turn(&mut self) {
+    pub(crate) fn commit_init_turn(&mut self) -> Result<(), CallError> {
         let mut init_aids: Vec<u32> = self.pending_turns.keys().copied().collect();
         init_aids.sort_unstable();
+        for &aid in &init_aids {
+            self.ask_staged_writes(aid)?;
+        }
         for aid in init_aids {
             let touched = self
                 .pending_turns
@@ -2094,13 +2484,23 @@ impl HostState {
                 .unwrap_or_default();
             self.commit_pending_turn(aid);
             for wid in touched {
-                if let Some(hd) = self.handle(wid)
-                    && matches!(hd.core.status(), Status::Empty | Status::Starting)
+                if let Some(open) = self.look_wid(wid, Dir::Publish)
+                    && matches!(open.core().status(), Status::Empty | Status::Starting)
                 {
-                    hd.core.set_status(Status::Ready);
+                    open.core().set_status(Status::Ready);
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Give the answer to a request, if the module may still serve it.
+    pub(crate) fn answer(&self, p: PendingReply, res: Result<ReplyBody, CallError>) {
+        let res = match (res, p.trigger_core()) {
+            (Ok(body), Some(core)) => self.m.still(&Later::Slot(core.clone(), Dir::Serve)).map(|()| body),
+            (res, _) => res,
+        };
+        p.finish(res);
     }
 
     fn commit_pending_turn(&mut self, actor_id: u32) {
@@ -2129,12 +2529,12 @@ impl HostState {
         let mut net_steady_delta = 0i64;
         if !pt.family_ops.is_empty() {
             let mut fc = self.m.family_charged.lock();
-            for (fam_id, ops) in pt.family_ops {
+            for (fam_id, (_, ops)) in pt.family_ops {
                 let bucket = fc.entry(fam_id).or_default();
-                for (kb, opt_val) in ops {
+                for (kb, op) in ops {
                     let prev = bucket.get::<[u8]>(&kb).copied().unwrap_or(0);
-                    let next = match opt_val {
-                        Some((_vb, cost_val)) => {
+                    let next = match op.row {
+                        Some((_, cost_val)) => {
                             bucket.insert(kb, cost_val);
                             cost_val
                         }
@@ -2149,35 +2549,47 @@ impl HostState {
         }
         if !pt.state_ops.is_empty() {
             let mut pc = self.m.published_charged.lock();
-            for (sid, next) in pt.state_ops {
+            for (sid, (next, _)) in pt.state_ops {
                 let prev = pc.insert(sid, next).unwrap_or(0);
                 net_steady_delta += next - prev;
             }
         }
         let _mod_ns = funga_stroma_core::seam::enter_sender_mod_name(Some(self.m.name_arc.clone()));
         self.m.sys.commit_txn(pt.txn);
-        let release_amt = pt.base_charge + pt.staged_bytes - net_steady_delta;
-        if release_amt > 0 {
-            self.m.budget.release(&self.m, release_amt);
-        } else if release_amt < 0 {
-            let _ = self.m.budget.reserve(&self.m, -release_amt);
-        }
+        // Each staged value was reserved in full, so there is always something over.
+        let over = pt.base_charge + pt.staged_bytes - net_steady_delta;
+        self.m.budget.release(&self.m, over);
         for top in pt.named_timer_ops {
             match top {
                 PendingNamedTimerOp::Arm {
                     key,
                     delay_ms,
-                    target_core,
+                    target,
                     sender_actor,
                     msg,
                     charge,
                 } => {
+                    if let Err(e) = self.m.still(&target).and_then(|()| self.m.still(&Later::Clock)) {
+                        self.m.budget.release(&self.m, charge);
+                        let what = format!("timer `{}`", cut(&key, MAX_ACTOR_NAME_LEN));
+                        self.m
+                            .sys
+                            .record_commit_send_failure(sender_actor, self.m.id, &what, &e);
+                        continue;
+                    }
                     let deadline = self.m.sys.rt.now().add(Duration::from_millis(delay_ms));
-                    let _ = self
+                    let what = format!("timer `{}`", cut(&key, MAX_ACTOR_NAME_LEN));
+                    if let Err(e) = self
                         .m
-                        .arm_host_named_timer(key, deadline, target_core, sender_actor, msg, charge);
+                        .arm_host_named_timer(key, deadline, target, sender_actor, msg, charge)
+                    {
+                        self.m
+                            .sys
+                            .record_commit_send_failure(sender_actor, self.m.id, &what, &e);
+                    }
                 }
-                PendingNamedTimerOp::Cancel { key } => {
+                PendingNamedTimerOp::Cancel { key, charge } => {
+                    self.m.budget.release(&self.m, charge);
                     let _ = self.m.cancel_host_named_timer(&key);
                 }
             }
@@ -2197,6 +2609,7 @@ impl HostState {
 
     pub(crate) fn release_all(&mut self) {
         self.abort_all_txns();
+        self.forget_told();
         let inst_slots: i64 = self.inst_slot_charged.drain().map(|(_, n)| n).sum();
         let handles = std::mem::replace(&mut self.handle_bytes, 0);
         let fam_handles = std::mem::replace(&mut self.family_handle_bytes, 0);
@@ -2232,69 +2645,13 @@ impl HostState {
         }
     }
 
-    fn validate_namespace(&self, ns: &[u8], allow_private_ns: bool) -> Result<(), CallError> {
-        if ns.is_empty() {
-            return Ok(());
-        }
-        match ns.first().copied() {
-            Some(MANAGED_FAMILY_NS_TAG) => Ok(()),
-            Some(0xFE) if allow_private_ns => Ok(()),
-            Some(SCOPED_MSG_NS_TAG) => {
-                let tail = ns.get(1..).unwrap_or_default();
-                let own_prefix = self.m.name.as_bytes();
-                if tail == own_prefix || (tail.starts_with(own_prefix) && tail.get(own_prefix.len()) == Some(&b':')) {
-                    Ok(())
-                } else {
-                    Err(CallError::Refused(Refusal::new(
-                        "namespace",
-                        "open",
-                        RefusalReason::NotOwner,
-                        "cannot open scoped message namespace belonging to another module",
-                    )))
-                }
-            }
-            _ => Err(CallError::Refused(Refusal::new(
-                "namespace",
-                "open",
-                RefusalReason::NotOwner,
-                "unknown raw slot/family namespace tag",
-            ))),
-        }
-    }
-
-    fn check_service_live(&self, kind: &str) -> Result<(), CallError> {
-        if !has_live_provider(&self.m.sys, kind) {
-            self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-            self.m.account.inc_refused();
-            return Err(CallError::Refused(Refusal::new(
-                kind,
-                "service",
-                RefusalReason::NoGrant,
-                format!("install a provider plugin serving `{kind}`"),
-            )));
-        }
-        let now_ns = self.m.sys.rt.now().0;
-        self.m
-            .grants
-            .allowed_ns(&self.m.name, kind, Dir::Service, now_ns)
-            .map_err(|r| {
-                self.m.record_perm_refusal(&r);
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                self.m.account.inc_refused();
-                CallError::Refused(r)
-            })
+    /// The namespace that is meant: for a private slot always one of the module's own.
+    fn effective_ns(&self, ns: &[u8], private: bool) -> Vec<u8> {
+        if private { self.m.private_ns(ns) } else { ns.to_vec() }
     }
 
     fn log_line(&mut self, msg: &str) {
-        let clamped = if msg.len() <= MAX_LOG_LEN {
-            msg
-        } else {
-            let mut end = MAX_LOG_LEN;
-            while end > 0 && !msg.is_char_boundary(end) {
-                end -= 1;
-            }
-            msg.get(..end).unwrap_or("")
-        };
+        let clamped = cut(msg, MAX_LOG_LEN);
         if !self.m.try_consume_log_budget(clamped.len()) {
             return;
         }
@@ -2319,15 +2676,7 @@ impl HostState {
     }
 
     fn record_decode_fail(&mut self, handle_or_fh: u32, is_family: bool, detail: &str) {
-        let clamped = if detail.len() <= MAX_LOG_LEN {
-            detail
-        } else {
-            let mut end = MAX_LOG_LEN;
-            while end > 0 && !detail.is_char_boundary(end) {
-                end -= 1;
-            }
-            detail.get(..end).unwrap_or("")
-        };
+        let clamped = cut(detail, MAX_TEXT_LEN);
         let now_s = self.m.sys.rt.now().0 / 1_000_000_000;
         if self.decode_fail_log_sec != now_s {
             self.decode_fail_log_sec = now_s;
@@ -2340,23 +2689,17 @@ impl HostState {
             false
         };
         if is_family {
-            if let Some(fam_kind) = self.family_handle(handle_or_fh).map(|fe| fe.fam.kind.clone()) {
+            if let Some(fam_kind) = self.family_handle(handle_or_fh).map(|fe| fe.kind().to_string()) {
                 self.reported_decode_fail_this_call = true;
                 self.m.health.decode_failures.fetch_add(1, Ordering::Relaxed);
-                self.m.sys.record_decode_failure_kind_ext(
-                    fam_kind.as_ref(),
-                    "state",
-                    clamped,
-                    &self.m.name,
-                    forward_core_log,
-                );
+                self.m
+                    .sys
+                    .record_decode_failure_kind_ext(&fam_kind, "state", clamped, &self.m.name, forward_core_log);
             }
-        } else if let Some(core) = self.handle(handle_or_fh).map(|hd| hd.core.clone()) {
+        } else if let Some(hd) = self.handle(handle_or_fh).cloned() {
             self.reported_decode_fail_this_call = true;
             self.m.health.decode_failures.fetch_add(1, Ordering::Relaxed);
-            self.m
-                .sys
-                .record_decode_failure_for_reader(&core, clamped, Some(self.m.name.as_str()), forward_core_log);
+            hd.note_decode_failure(&self.m, clamped, forward_core_log);
         }
     }
 
@@ -2365,50 +2708,40 @@ impl HostState {
     /// its own family mid-turn.
     fn answer_family_read(&mut self, actor_id: u32, fh: u32, query: FamilyReadQueryRef<'_>) -> FamilyReadReplyBody {
         self.m.boundary.family_abi_calls.fetch_add(1, Ordering::Relaxed);
+        self.try_rebind_family(fh);
         let Some(fe) = self.family_handle(fh).cloned() else {
             return FamilyReadReplyBody::Get(Err(CallError::InvalidHandle));
         };
         let now_ns = self.m.sys.rt.now().0;
-        let kind_wide_grant = if fe.own {
-            true
-        } else if self.m.grants.is_granted(&self.m.name, &fe.fam.kind, Dir::Read) {
-            if let Err(mut r) = self.m.grants.allowed_ns(&self.m.name, &fe.fam.kind, Dir::Read, now_ns) {
-                self.m.record_perm_refusal(&r);
-                r.target = fe.declared_kind.clone();
+        let (fam, rows) = match self.m.ask_family(&fe, Dir::Read) {
+            Ok(x) => x,
+            Err(r) => {
+                let r = CallError::Refused(r);
                 return match query {
-                    FamilyReadQueryRef::Len => FamilyReadReplyBody::Len(Err(CallError::Refused(r))),
-                    FamilyReadQueryRef::Get { .. } => FamilyReadReplyBody::Get(Err(CallError::Refused(r))),
-                    FamilyReadQueryRef::Range { .. } => FamilyReadReplyBody::Range(Err(CallError::Refused(r))),
-                    FamilyReadQueryRef::ChangesSince { .. } => {
-                        FamilyReadReplyBody::ChangesSince(Err(CallError::Refused(r)))
-                    }
+                    FamilyReadQueryRef::Len => FamilyReadReplyBody::Len(Err(r)),
+                    FamilyReadQueryRef::Get { .. } => FamilyReadReplyBody::Get(Err(r)),
+                    FamilyReadQueryRef::Range { .. } => FamilyReadReplyBody::Range(Err(r)),
+                    FamilyReadQueryRef::ChangesSince { .. } => FamilyReadReplyBody::ChangesSince(Err(r)),
                 };
             }
-            true
-        } else {
-            if let Err(mut r) = self
-                .m
-                .grants
-                .check_any_key_grant(&self.m.name, &fe.fam.kind, &[Dir::Read])
-            {
-                self.m.record_perm_refusal(&r);
-                r.target = fe.declared_kind.clone();
-                return match query {
-                    FamilyReadQueryRef::Len => FamilyReadReplyBody::Len(Err(CallError::Refused(r))),
-                    FamilyReadQueryRef::Get { .. } => FamilyReadReplyBody::Get(Err(CallError::Refused(r))),
-                    FamilyReadQueryRef::Range { .. } => FamilyReadReplyBody::Range(Err(CallError::Refused(r))),
-                    FamilyReadQueryRef::ChangesSince { .. } => {
-                        FamilyReadReplyBody::ChangesSince(Err(CallError::Refused(r)))
-                    }
-                };
-            }
-            false
         };
 
+        if let FamilyReadQueryRef::ChangesSince { since_seq, limit } = query
+            && !rows.all()
+        {
+            let res = self.changes_of_some(&fam, &rows, since_seq, limit).map_err(|mut e| {
+                if let CallError::Refused(r) = &mut e {
+                    r.target.clone_from(&fe.declared_kind);
+                }
+                e
+            });
+            return FamilyReadReplyBody::ChangesSince(res);
+        }
         let overlay = self
             .pending_turns
             .get(&actor_id)
-            .and_then(|pt| pt.family_ops.get(&fe.fam.id));
+            .and_then(|pt| pt.family_ops.get(&fam.id))
+            .map(|(_, ops)| ops);
 
         let read_committed = |core: &Arc<SlotCore>| -> Option<Vec<u8>> {
             if core.is_gone() {
@@ -2426,16 +2759,23 @@ impl HostState {
             }
         };
 
+        let refused = |mut r: Refusal| {
+            r.target.clone_from(&fe.declared_kind);
+            CallError::Refused(r)
+        };
         match query {
             FamilyReadQueryRef::Len => {
+                if let Err(r) = rows.ask_whole() {
+                    return FamilyReadReplyBody::Len(Err(refused(r)));
+                }
                 let _rg = self.m.sys.commit_read_guard();
-                let idx = fe.fam.keys.lock();
-                if kind_wide_grant {
+                let idx = fam.keys.lock();
+                if rows.all() {
                     let mut count = idx.len();
                     if let Some(ov) = overlay {
-                        for (kb, opt_v) in ov {
+                        for (kb, op) in ov {
                             let exists = idx.contains_key::<[u8]>(kb);
-                            match (exists, opt_v.is_some()) {
+                            match (exists, op.row.is_some()) {
                                 (false, true) => count = count.saturating_add(1),
                                 (true, false) => count = count.saturating_sub(1),
                                 _ => {}
@@ -2449,13 +2789,13 @@ impl HostState {
                     if core.is_gone() {
                         continue;
                     }
-                    if !kind_wide_grant && !self.m.grants.is_granted_key(&self.m.name, &fe.fam.kind, kb, Dir::Read) {
+                    if !rows.sees(kb, Some(core)) {
                         continue;
                     }
                     if let Some(ov) = overlay
-                        && let Some(opt_v) = ov.get(kb.as_slice())
+                        && let Some(op) = ov.get(kb.as_slice())
                     {
-                        if opt_v.is_some() {
+                        if op.row.is_some() {
                             count += 1;
                         }
                         continue;
@@ -2463,8 +2803,8 @@ impl HostState {
                     count += 1;
                 }
                 if let Some(ov) = overlay {
-                    for (kb, opt_v) in ov {
-                        if opt_v.is_some() && !idx.contains_key::<[u8]>(kb) {
+                    for (kb, op) in ov {
+                        if op.row.is_some() && !idx.contains_key::<[u8]>(kb) {
                             count += 1;
                         }
                     }
@@ -2472,23 +2812,21 @@ impl HostState {
                 FamilyReadReplyBody::Len(Ok(count as u32))
             }
             FamilyReadQueryRef::Get { key } => {
-                if !kind_wide_grant
-                    && let Err(mut r) = self
-                        .m
-                        .grants
-                        .allowed_key_ns(&self.m.name, &fe.fam.kind, key, Dir::Read, now_ns)
+                if !rows.all()
+                    && let Err(mut e) = self.m.ask_named(&fam.kind, &fam.ns, key, Dir::Read)
                 {
-                    self.m.record_perm_refusal(&r);
-                    r.target = fe.declared_kind.clone();
-                    return FamilyReadReplyBody::Get(Err(CallError::Refused(r)));
+                    if let CallError::Refused(r) = &mut e {
+                        r.target.clone_from(&fe.declared_kind);
+                    }
+                    return FamilyReadReplyBody::Get(Err(e));
                 }
                 if let Some(ov) = overlay
-                    && let Some(opt_v) = ov.get(key)
+                    && let Some(op) = ov.get(key)
                 {
-                    return FamilyReadReplyBody::Get(Ok(opt_v.as_ref().map(|(vb, _)| vb.to_vec())));
+                    return FamilyReadReplyBody::Get(Ok(op.row.as_ref().map(|(vb, _)| vb.to_vec())));
                 }
                 let _rg = self.m.sys.commit_read_guard();
-                let core_opt = fe.fam.keys.lock().get(key).cloned();
+                let core_opt = fam.keys.lock().get(key).cloned();
                 let val_opt = core_opt.and_then(|c| read_committed(&c));
                 FamilyReadReplyBody::Get(Ok(val_opt))
             }
@@ -2539,12 +2877,10 @@ impl HostState {
                 {
                     let _rg = self.m.sys.commit_read_guard();
                     let committed_cores: Vec<(Vec<u8>, Arc<SlotCore>)> = {
-                        let idx = fe.fam.keys.lock();
+                        let idx = fam.keys.lock();
                         idx.iter()
                             .filter_map(|(kb, core)| {
-                                if !kind_wide_grant
-                                    && !self.m.grants.is_granted_key(&self.m.name, &fe.fam.kind, kb, Dir::Read)
-                                {
+                                if !rows.sees(kb, Some(core)) {
                                     return None;
                                 }
                                 Some((kb.clone(), core.clone()))
@@ -2557,8 +2893,8 @@ impl HostState {
                             merged.insert(kb, Some(vb));
                         }
                     }
-                    for (kb, opt_v) in ov {
-                        match opt_v {
+                    for (kb, op) in ov {
+                        match &op.row {
                             Some((vb, _)) => {
                                 merged.insert(kb.to_vec(), Some(vb.to_vec()));
                             }
@@ -2580,7 +2916,7 @@ impl HostState {
                         };
                         s_ok && e_ok
                     };
-                    let mut rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = if descending || from_end {
+                    let mut picked: Vec<(Vec<u8>, Option<Vec<u8>>)> = if descending || from_end {
                         merged
                             .iter()
                             .rev()
@@ -2597,17 +2933,16 @@ impl HostState {
                             .collect()
                     };
                     if from_end && !descending {
-                        rows.reverse();
+                        picked.reverse();
                     }
-                    return FamilyReadReplyBody::Range(Ok(rows));
+                    return FamilyReadReplyBody::Range(Ok(picked));
                 }
 
-                let mut rows = Vec::new();
+                let mut picked = Vec::new();
                 let max_rem = self.remaining_budget_bytes().max(1) as usize;
-                let scope_key = (self.m.name.clone(), fe.fam.kind.to_string(), Dir::Read);
                 let mut first_refusal: Option<Refusal> = None;
                 let res = self.m.sys.family_range_stream(
-                    &fe.fam,
+                    &fam,
                     (start_bound, end_bound),
                     FamilyRangeOpts {
                         limit,
@@ -2619,22 +2954,15 @@ impl HostState {
                     Some(self.m.id),
                     None,
                     |kb| {
-                        if kind_wide_grant {
-                            Ok(true)
-                        } else {
-                            match self.m.grants.try_allow_key_in_scan(&scope_key, kb, now_ns) {
-                                Ok(allowed) => Ok(allowed),
-                                Err(r) => {
-                                    if first_refusal.is_none() {
-                                        first_refusal = Some(r.clone());
-                                    }
-                                    Err(CallError::Refused(r))
-                                }
+                        rows.take(kb, now_ns).map_err(|r| {
+                            if first_refusal.is_none() {
+                                first_refusal = Some(r.clone());
                             }
-                        }
+                            CallError::Refused(r)
+                        })
                     },
                     |key_bytes, val_slice| {
-                        rows.push((key_bytes.to_vec(), val_slice.map(|b| b.to_vec())));
+                        picked.push((key_bytes.to_vec(), val_slice.map(|b| b.to_vec())));
                         Ok(())
                     },
                 );
@@ -2650,56 +2978,57 @@ impl HostState {
                     }
                     return FamilyReadReplyBody::Range(Err(e));
                 }
-                if from_end && !descending {
-                    rows.reverse();
+                // That there is nothing was read too.
+                if !picked.iter().any(|(k, _)| rows.counts(k))
+                    && let Err(r) = rows.ask_whole()
+                {
+                    return FamilyReadReplyBody::Range(Err(refused(r)));
                 }
-                FamilyReadReplyBody::Range(Ok(rows))
+                if from_end && !descending {
+                    picked.reverse();
+                }
+                FamilyReadReplyBody::Range(Ok(picked))
             }
             FamilyReadQueryRef::ChangesSince { since_seq, limit } => {
                 if since_seq == u64::MAX && limit == 0 {
-                    return FamilyReadReplyBody::ChangesSince(Ok((fe.fam.current_change_seq(), false, Vec::new())));
+                    return FamilyReadReplyBody::ChangesSince(Ok((fam.current_change_seq(), false, Vec::new())));
                 }
                 let max_rem = self.remaining_budget_bytes().max(0) as usize;
                 let mut total_bytes = 0usize;
                 let mut deltas = Vec::new();
-                let scope_key = (self.m.name.clone(), fe.fam.kind.to_string(), Dir::Read);
                 let mut first_refusal: Option<Refusal> = None;
                 let _rg = self.m.sys.commit_read_guard();
-                let res = fe
-                    .fam
-                    .changes_since_stream(since_seq, limit as usize, |_seq, ch_kind, kb| {
-                        if !kind_wide_grant {
-                            match self.m.grants.try_allow_key_in_scan(&scope_key, kb, now_ns) {
-                                Ok(true) => {}
-                                Ok(false) => return Ok(()),
-                                Err(r) => {
-                                    if first_refusal.is_none() {
-                                        first_refusal = Some(r);
-                                    }
-                                    return Ok(());
-                                }
+                let res = fam.changes_since_stream(since_seq, limit as usize, |_seq, ch_kind, kb| {
+                    match rows.take(kb, now_ns) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(r) => {
+                            if first_refusal.is_none() {
+                                first_refusal = Some(r);
                             }
+                            return Ok(());
                         }
-                        let val_opt = match ch_kind {
-                            FamilyChangeKind::Removed => None,
-                            FamilyChangeKind::Inserted | FamilyChangeKind::Updated => {
-                                let core_opt = fe.fam.keys.lock().get(kb).cloned();
-                                core_opt.and_then(|c| read_committed(&c))
-                            }
-                        };
-                        let add = kb
-                            .len()
-                            .saturating_add(val_opt.as_ref().map_or(0, Vec::len))
-                            .saturating_add(32);
-                        total_bytes = total_bytes.saturating_add(add);
-                        if total_bytes > max_rem {
-                            self.m.budget.refusals.fetch_add(1, Ordering::Relaxed);
-                            self.m.account.inc_refused();
-                            return Err(CallError::OutOfMemory);
+                    }
+                    let val_opt = match ch_kind {
+                        FamilyChangeKind::Removed => None,
+                        FamilyChangeKind::Inserted | FamilyChangeKind::Updated => {
+                            let core_opt = fam.keys.lock().get(kb).cloned();
+                            core_opt.and_then(|c| read_committed(&c))
                         }
-                        deltas.push((kb.to_vec(), val_opt));
-                        Ok(())
-                    });
+                    };
+                    let add = kb
+                        .len()
+                        .saturating_add(val_opt.as_ref().map_or(0, Vec::len))
+                        .saturating_add(32);
+                    total_bytes = total_bytes.saturating_add(add);
+                    if total_bytes > max_rem {
+                        self.m.budget.refusals.fetch_add(1, Ordering::Relaxed);
+                        self.m.account.inc_refused();
+                        return Err(CallError::OutOfMemory);
+                    }
+                    deltas.push((kb.to_vec(), val_opt));
+                    Ok(())
+                });
                 if let Some(mut r) = first_refusal {
                     self.m.record_perm_refusal(&r);
                     r.target = fe.declared_kind.clone();
@@ -2719,7 +3048,122 @@ impl HostState {
         }
     }
 
-    fn install_actor_from_spec(&mut self, actor_id: u32, spec: SpawnSpecV2) -> Result<(), CallError> {
+    /// The changes since `since` of the rows that the module may see, by its own count of them.
+    fn changes_of_some(
+        &mut self,
+        fam: &Arc<funga_stroma_core::system::FamilyIdx>,
+        rows: &Rows,
+        since: u64,
+        limit: u32,
+    ) -> Result<funga_stroma::v2_wire::RawChangesSincePayload, CallError> {
+        let now_ns = self.m.sys.rt.now().0;
+        let mut room = self.remaining_budget_bytes().max(0) as usize;
+        let sys = self.m.sys.clone();
+        let _rg = sys.commit_read_guard();
+        let told = self.told(fam, rows);
+        // Only where it stands, or nothing new, or that it has to start afresh: a reading of what it may see all the same.
+        let from = if since == 0 { Some(0) } else { told.at(since) };
+        let known = since != u64::MAX && since != told.changes;
+        let changes = from.filter(|_| known).map(|from| fam.changes_since_raw(from, 0));
+        let Some((_, false, changes)) = changes else {
+            rows.ask_whole().map_err(CallError::Refused)?;
+            return Ok((told.changes, known, Vec::new()));
+        };
+        let max = if limit == 0 { usize::MAX } else { limit as usize };
+        let mut deltas = Vec::new();
+        for (seq, kind, key) in changes {
+            let core = fam.keys.lock().get(&key).cloned();
+            if !rows.sees(&key, core.as_deref()) {
+                continue;
+            }
+            if let Err(r) = rows.take(&key, now_ns) {
+                self.m.record_perm_refusal(&r);
+                return Err(CallError::Refused(r));
+            }
+            let value = match (kind, core.filter(|c| !c.is_gone()).and_then(|c| sys.erased(&c))) {
+                (FamilyChangeKind::Inserted | FamilyChangeKind::Updated, Some(Erased::State(s))) => {
+                    s.latest().map(|(_, b)| b.to_vec())
+                }
+                _ => None,
+            };
+            let Some(left) = room.checked_sub(key.len() + value.as_ref().map_or(0, Vec::len) + 32) else {
+                self.m.budget.refusals.fetch_add(1, Ordering::Relaxed);
+                self.m.account.inc_refused();
+                return Err(CallError::OutOfMemory);
+            };
+            room = left;
+            deltas.push((key, value));
+            if deltas.len() == max {
+                let upto = (since + max as u64).min(told.changes);
+                if let Some(t) = self.told.get_mut(&fam.id) {
+                    t.note(upto, seq);
+                }
+                return Ok((upto, false, deltas));
+            }
+        }
+        Ok((told.changes, false, deltas))
+    }
+
+    /// How many changes of `fam` a reader of some of its rows knows of, brought up to date.
+    fn told(&mut self, fam: &Arc<funga_stroma_core::system::FamilyIdx>, may: &Rows) -> Told {
+        if !self.told.contains_key(&fam.id) {
+            if self.told.len() >= self.m.caps.max_family_handles {
+                // Whoever comes back with a number from before is told to start afresh.
+                self.forget_told();
+            }
+            if self.m.budget.reserve(&self.m, Told::COST).is_err() {
+                // The same: it is not kept where it stands, so it is told a number that it never comes back with in time.
+                self.m.account.inc_refused();
+                return Told {
+                    changes: self.m.sys.rt.now().0.max(1),
+                    ..Default::default()
+                };
+            }
+        }
+        let told = self.told.entry(fam.id).or_default();
+        let (latest, missed, changes) = fam.changes_since_raw(told.real, 0);
+        let keys = fam.keys.lock();
+        let seen = changes
+            .iter()
+            .filter(|(_, _, k)| may.sees(k, keys.get(k).map(|c| &**c)));
+        // The family keeps the last changes only: of those that were dropped, one may have been for this reader.
+        told.changes += if missed { 1 } else { seen.count() as u64 };
+        told.real = latest;
+        told.note(told.changes, latest);
+        told.clone()
+    }
+
+    fn forget_told(&mut self) {
+        let kept = std::mem::take(&mut self.told).len() as i64;
+        self.m.budget.release(&self.m, kept * Told::COST);
+    }
+
+    /// The wiring of an actor is bounded like everything else that a module makes the host keep.
+    fn check_spec(&self, spec: &SpawnSpecV2) -> Result<i64, CallError> {
+        let caps = &self.m.caps;
+        let inputs = spec.triggers.len().max(spec.deps.len()).max(spec.outs.len());
+        if inputs > caps.max_handles
+            || spec.windows.len() > caps.max_windows
+            || spec.patterns.len() > caps.max_patterns
+            || spec.declared_send_targets.len() > caps.max_declared_targets_per_actor
+        {
+            self.m.account.inc_refused();
+            return Err(CallError::Full);
+        }
+        let names = spec.triggers.iter().map(|t| t.kind.len() + t.key_bytes.len());
+        let deps = spec.deps.iter().map(|d| d.kind.len() + d.key_bytes.len());
+        let kept = names.chain(deps).sum::<usize>();
+        let name = cut(&spec.name, MAX_ACTOR_NAME_LEN).len();
+        Ok(cost::ACTOR.saturating_add(name as i64).saturating_add(kept as i64))
+    }
+
+    fn install_actor_from_spec(&mut self, actor_id: u32, mut spec: SpawnSpecV2) -> Result<(), CallError> {
+        let charge = self.check_spec(&spec)?;
+        if !self.actors.contains_key(&actor_id) && self.actors.len() >= self.m.caps.max_actors {
+            self.m.account.inc_refused();
+            return Err(CallError::Full);
+        }
+        spec.name.truncate(cut(&spec.name, MAX_ACTOR_NAME_LEN).len());
         // Binding a required input (`Watch`, `Dep`, `WatchFamily`, `Window`) to an optional need
         // in `ModuleDecl` fails setup (`NeverStarted`).
         for t in &spec.triggers {
@@ -2787,8 +3231,7 @@ impl HostState {
             }
         }
 
-        let charge = cost::ACTOR.saturating_add(spec.name.len() as i64);
-        if self.m.budget.reserve(&self.m, charge).is_err() {
+        if self.reserve(charge).is_err() {
             self.m.account.inc_refused();
             return Err(CallError::OutOfMemory);
         }
@@ -2814,16 +3257,14 @@ impl HostState {
             }
             if out_spec.shape == "family" {
                 if let Some(fe) = self.family_handle(out_spec.handle).cloned() {
-                    if !fe.writable {
-                        rollback_claims(self, &claimed_cores);
-                        return Err(CallError::Refused(Refusal::new(
-                            &fe.declared_kind,
-                            "family_write",
-                            RefusalReason::NotOwner,
-                            "cannot claim writer ownership on a read-only family handle",
-                        )));
-                    }
-                    if let Err(s) = self.m.sys.claim_family_writer(&fe.fam, rec.id) {
+                    let fam = match self.m.ask_family_write(&fe) {
+                        Ok(fam) => fam,
+                        Err(r) => {
+                            rollback_claims(self, &claimed_cores);
+                            return Err(CallError::Refused(r));
+                        }
+                    };
+                    if let Err(s) = self.m.sys.claim_family_writer(&fam, rec.id) {
                         rollback_claims(self, &claimed_cores);
                         return Err(CallError::Refused(Refusal::new(
                             &fe.declared_kind,
@@ -2833,21 +3274,20 @@ impl HostState {
                         )));
                     }
                     let mut pf = rec.produces_families.lock();
-                    if !pf.iter().any(|x| Arc::ptr_eq(x, &fe.fam)) {
-                        pf.push(fe.fam);
+                    if !pf.iter().any(|x| Arc::ptr_eq(x, &fam)) {
+                        pf.push(fam);
                     }
                 }
             } else if let Some(hd) = self.handle(out_spec.handle).cloned() {
-                if !hd.own {
-                    rollback_claims(self, &claimed_cores);
-                    return Err(CallError::Refused(Refusal::new(
-                        &hd.declared_kind,
-                        "publish",
-                        RefusalReason::NotOwner,
-                        "cannot produce on a slot owned by another module",
-                    )));
-                }
-                if let Err(s) = self.m.sys.claim(&hd.core, rec.id) {
+                let open = match self.m.ask_handle(&hd, write_dir(hd.shape)) {
+                    Ok(open) => open,
+                    Err(r) => {
+                        rollback_claims(self, &claimed_cores);
+                        return Err(CallError::Refused(r));
+                    }
+                };
+                let core = open.core();
+                if let Err(s) = self.m.sys.claim(core, rec.id) {
                     rollback_claims(self, &claimed_cores);
                     return Err(CallError::Refused(Refusal::new(
                         &hd.declared_kind,
@@ -2856,10 +3296,10 @@ impl HostState {
                         s,
                     )));
                 }
-                rec.produces.lock().push(hd.core.clone());
-                claimed_cores.push(hd.core.clone());
-                if hd.shape == "request" && !hd.core.is_gone() {
-                    hd.core.set_status(Status::Ready);
+                rec.produces.lock().push(core.clone());
+                claimed_cores.push(core.clone());
+                if hd.shape == "request" && !core.is_gone() {
+                    core.set_status(Status::Ready);
                 }
             }
         }
@@ -2874,20 +3314,9 @@ impl HostState {
             } else {
                 self.m.resolve_imported_kind(&d.kind)
             };
-            let (core_id, rebirth) = if let Some(hd) = self.handle(d.handle) {
-                let rb = if !hd.own && hd.core.visibility() == Visibility::Exported {
-                    Some(
-                        self.m
-                            .sys
-                            .slot_rebirth_notify(&hd.kind, &hd.core.family_ns, &hd.core.key)
-                            .listener_from(0),
-                    )
-                } else {
-                    None
-                };
-                (hd.core.id, rb)
-            } else {
-                (0, None)
+            let (core_id, rebirth) = match self.handle(d.handle) {
+                Some(hd) => (hd.id(), hd.reborn(&self.m)),
+                None => (0, None),
             };
             deps.push(ActorDep {
                 kind: eff_kind,
@@ -2904,75 +3333,47 @@ impl HostState {
         }
 
         // Build `trig`.
-        let acct = self.m.account.clone();
         let trig = if spec.mode == SPAWN_MODE_FAMILY {
-            let eff_kind = if spec.family_handle != 0 {
-                self.family_handle(spec.family_handle)
-                    .map(|fe| fe.fam.kind.to_string())
-                    .unwrap_or_else(|| self.m.resolve_imported_kind(&spec.family_kind))
-            } else {
-                self.m.resolve_imported_kind(&spec.family_kind)
+            let handle = self.family_handle(spec.family_handle).cloned();
+            let eff_kind = self.m.resolve_imported_kind(&spec.family_kind);
+            let held = match &handle {
+                None if spec.family_handle != 0 => Err(CallError::InvalidHandle),
+                Some(fe) => self
+                    .m
+                    .ask_any_row(fe.kind(), fe.ns(), &[Dir::Read, Dir::Subscribe])
+                    .map(|()| fe.watch())
+                    .map_err(|mut r| {
+                        r.target.clone_from(&fe.declared_kind);
+                        CallError::Refused(r)
+                    }),
+                None => self
+                    .m
+                    .ask_any_row(&eff_kind, &[], &[Dir::Read, Dir::Subscribe])
+                    .map_err(CallError::Refused)
+                    .and_then(|()| {
+                        let dirs = [Dir::Read, Dir::Subscribe];
+                        let fam = dirs.iter().find_map(|&d| self.m.hold_named_family(&eff_kind, &[], d));
+                        fam.ok_or(CallError::InvalidHandle)
+                    }),
             };
-            if spec.family_handle != 0 {
-                let Some(fe) = self.family_handle(spec.family_handle).cloned() else {
-                    self.m.sys.actor_finished(&rec, None);
-                    self.m.sys.reclaim_actor(&rec);
-                    self.m.budget.release(&self.m, charge);
-                    return Err(CallError::InvalidHandle);
-                };
-                if !fe.own
-                    && let Err(mut r) =
-                        self.m
-                            .grants
-                            .check_any_key_grant(&self.m.name, &fe.fam.kind, &[Dir::Read, Dir::Subscribe])
-                {
-                    self.m.record_perm_refusal(&r);
-                    r.target = fe.declared_kind.clone();
-                    self.m.sys.actor_finished(&rec, None);
-                    self.m.sys.reclaim_actor(&rec);
-                    self.m.budget.release(&self.m, charge);
-                    return Err(CallError::Refused(r));
+            let fam = match held {
+                Ok(fam) => fam,
+                Err(e) => {
+                    rollback_claims(self, &claimed_cores);
+                    return Err(e);
                 }
-                let listener = fe.fam.notify.listener_from(0);
-                Trig::Family {
-                    kind: eff_kind,
-                    coming: self.m.note_mounter(fe.fam.clone()),
-                    module: self.m.clone(),
-                    fam: Some(fe.fam),
-                    listener,
-                    seen_keys: None,
-                    seen_at: 0,
-                    told: true,
-                }
-            } else {
-                let is_own = eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                    && !crate::module::RESERVED_SHARED_PREFIXES
-                        .iter()
-                        .any(|&rp| eff_kind.starts_with(&format!("{rp}/")));
-                if !is_own
-                    && let Err(r) =
-                        self.m
-                            .grants
-                            .check_any_key_grant(&self.m.name, &eff_kind, &[Dir::Read, Dir::Subscribe])
-                {
-                    self.m.record_perm_refusal(&r);
-                    self.m.sys.actor_finished(&rec, None);
-                    self.m.sys.reclaim_actor(&rec);
-                    self.m.budget.release(&self.m, charge);
-                    return Err(CallError::Refused(r));
-                }
-                let fam = self.m.sys.hold_family(&eff_kind, &[], self.m.scope);
-                let listener = fam.notify.listener_from(0);
-                Trig::Family {
-                    kind: eff_kind,
-                    coming: self.m.note_mounter(fam),
-                    module: self.m.clone(),
-                    fam: None,
-                    listener,
-                    seen_keys: None,
-                    seen_at: 0,
-                    told: true,
-                }
+            };
+            Trig::Family {
+                values: handle.is_some(),
+                listener: fam.keys_change(),
+                coming: fam.mounter(&self.m),
+                module: self.m.clone(),
+                fam,
+                seen_keys: None,
+                all_keys: Vec::new(),
+                again_at: None,
+                seen_at: 0,
+                told: true,
             }
         } else if spec.mode == SPAWN_MODE_GROUP {
             let order_seq = self.m.sys.ledger.shared_order_seq();
@@ -2980,70 +3381,34 @@ impl HostState {
             for t in &spec.triggers {
                 match t.shape.as_str() {
                     "request" => {
-                        let Some(hd) = self.handle(t.handle).cloned() else {
-                            rollback_claims(self, &claimed_cores);
-                            return Err(CallError::InvalidHandle);
-                        };
-                        if !hd.own {
-                            rollback_claims(self, &claimed_cores);
-                            return Err(CallError::Refused(Refusal::new(
-                                &hd.declared_kind,
-                                "serve",
-                                RefusalReason::NoGrant,
-                                "cannot serve a request slot owned by another module",
-                            )));
-                        }
-                        if let Erased::Req(r) = &hd.erased {
-                            if let Err(s) = self.m.sys.claim(&hd.core, rec.id) {
+                        let (r, core) = match self.claim_served(t.handle, rec.id) {
+                            Ok(x) => x,
+                            Err(e) => {
                                 rollback_claims(self, &claimed_cores);
-                                return Err(CallError::Failed(s));
+                                return Err(e);
                             }
-                            rec.produces.lock().push(hd.core.clone());
-                            claimed_cores.push(hd.core.clone());
-                            if !hd.core.is_gone() {
-                                hd.core.set_status(Status::Ready);
-                            }
-                            let listener = r.notifier().listener_from(0);
-                            members.push(GroupMemberTrig::Req {
-                                handle: t.handle,
-                                r: r.clone(),
-                                listener,
-                                is_batch: t.is_batch,
-                                member_idx: t.member_idx,
-                            });
-                        } else {
-                            rollback_claims(self, &claimed_cores);
-                            return Err(CallError::InvalidHandle);
-                        }
+                        };
+                        rec.produces.lock().push(core.clone());
+                        claimed_cores.push(core);
+                        members.push(GroupMemberTrig::Req {
+                            handle: t.handle,
+                            listener: r.notifier().listener_from(0),
+                            r,
+                            is_batch: t.is_batch,
+                            member_idx: t.member_idx,
+                        });
                     }
                     "event" => {
                         if let Some(hd) = self.handle(t.handle)
-                            && let Erased::Event(e) = &hd.erased
+                            && let Some(sub) = hd.hear(&self.m)
                         {
-                            let sub = e.subscribe(
-                                256,
-                                EventOverload::DropOldest,
-                                Some(acct.clone()),
-                                cost::EVENT_ITEM as usize,
-                            );
                             sub.attach_order_seq(order_seq.clone());
-                            let listener = sub.notifier().listener_from(0);
-                            let rebirth = if !hd.own && hd.core.visibility() == Visibility::Exported {
-                                Some(
-                                    self.m
-                                        .sys
-                                        .slot_rebirth_notify(&hd.kind, &hd.core.family_ns, &hd.core.key)
-                                        .listener_from(0),
-                                )
-                            } else {
-                                None
-                            };
                             members.push(GroupMemberTrig::Event {
                                 handle: t.handle,
-                                core_id: hd.core.id,
+                                core_id: hd.id(),
+                                listener: sub.notifier().listener_from(0),
                                 sub,
-                                listener,
-                                rebirth,
+                                rebirth: hd.reborn(&self.m),
                                 is_batch: t.is_batch,
                                 member_idx: t.member_idx,
                             });
@@ -3065,26 +3430,15 @@ impl HostState {
                                 member_idx: t.member_idx,
                             });
                         } else if let Some(hd) = self.handle(t.handle)
-                            && let Erased::State(s) = &hd.erased
+                            && let Some(s) = hd.watch()
                         {
-                            let listener = s.notifier().listener_from(0);
-                            let rebirth = if !hd.own && hd.core.visibility() == Visibility::Exported {
-                                Some(
-                                    self.m
-                                        .sys
-                                        .slot_rebirth_notify(&hd.kind, &hd.core.family_ns, &hd.core.key)
-                                        .listener_from(0),
-                                )
-                            } else {
-                                None
-                            };
                             members.push(GroupMemberTrig::State {
                                 handle: t.handle,
-                                core_id: hd.core.id,
-                                s: OrderSeqWatcherGuard::new(s.clone()),
+                                core_id: hd.id(),
+                                listener: s.notifier().listener_from(0),
+                                s: OrderSeqWatcherGuard::new(s),
                                 seen: 0,
-                                listener,
-                                rebirth,
+                                rebirth: hd.reborn(&self.m),
                                 member_idx: t.member_idx,
                             });
                         }
@@ -3150,26 +3504,15 @@ impl HostState {
                                 dep_idx: t.member_idx,
                             });
                         } else if let Some(hd) = self.handle(t.handle)
-                            && let Erased::State(s) = &hd.erased
+                            && let Some(s) = hd.watch()
                         {
-                            let listener = s.notifier().listener_from(0);
-                            let rebirth = if !hd.own && hd.core.visibility() == Visibility::Exported {
-                                Some(
-                                    self.m
-                                        .sys
-                                        .slot_rebirth_notify(&hd.kind, &hd.core.family_ns, &hd.core.key)
-                                        .listener_from(0),
-                                )
-                            } else {
-                                None
-                            };
                             ws.push(WatchTrig::State {
                                 handle: t.handle,
-                                core_id: hd.core.id,
-                                s: s.clone(),
+                                core_id: hd.id(),
+                                listener: s.notifier().listener_from(0),
+                                s,
                                 seen: 0,
-                                listener,
-                                rebirth,
+                                rebirth: hd.reborn(&self.m),
                                 dep_idx: t.member_idx,
                             });
                         }
@@ -3179,7 +3522,7 @@ impl HostState {
                         if t.optional {
                             let ns = self
                                 .family_handle(t.handle)
-                                .map(|fe| fe.fam.ns.clone())
+                                .map(|fe| fe.ns().to_vec())
                                 .unwrap_or_else(|| vec![MANAGED_FAMILY_NS_TAG]);
                             ws.push(WatchTrig::OptFamily {
                                 kind: eff_kind,
@@ -3190,10 +3533,11 @@ impl HostState {
                                 dep_idx: t.member_idx,
                             });
                         } else if let Some(fe) = self.family_handle(t.handle) {
-                            let listener = fe.fam.change_notify.listener_from(0);
+                            let fam = fe.watch();
+                            let listener = fam.changes();
                             ws.push(WatchTrig::Family {
                                 fh: t.handle,
-                                fam: fe.fam.clone(),
+                                fam,
                                 seen_seq: u64::MAX,
                                 listener,
                                 dep_idx: t.member_idx,
@@ -3255,64 +3599,33 @@ impl HostState {
         } else if let Some(t) = spec.triggers.first() {
             match t.shape.as_str() {
                 "request" => {
-                    let Some(hd) = self.handle(t.handle).cloned() else {
-                        rollback_claims(self, &claimed_cores);
-                        return Err(CallError::InvalidHandle);
-                    };
-                    if !hd.own {
-                        rollback_claims(self, &claimed_cores);
-                        return Err(CallError::Refused(Refusal::new(
-                            &hd.declared_kind,
-                            "serve",
-                            RefusalReason::NoGrant,
-                            "cannot serve a request slot owned by another module",
-                        )));
-                    }
-                    if let Erased::Req(r) = &hd.erased {
-                        if let Err(s) = self.m.sys.claim(&hd.core, rec.id) {
+                    let (r, core) = match self.claim_served(t.handle, rec.id) {
+                        Ok(x) => x,
+                        Err(e) => {
                             rollback_claims(self, &claimed_cores);
-                            return Err(CallError::Failed(s));
+                            return Err(e);
                         }
-                        rec.produces.lock().push(hd.core.clone());
-                        claimed_cores.push(hd.core.clone());
-                        if !hd.core.is_gone() {
-                            hd.core.set_status(Status::Ready);
-                        }
-                        let listener = r.notifier().listener_from(0);
-                        Trig::Req {
-                            handle: t.handle,
-                            r: r.clone(),
-                            listener,
-                            is_batch: t.is_batch,
-                            member_idx: t.member_idx,
-                        }
-                    } else {
-                        rollback_claims(self, &claimed_cores);
-                        return Err(CallError::InvalidHandle);
+                    };
+                    rec.produces.lock().push(core.clone());
+                    claimed_cores.push(core);
+                    Trig::Req {
+                        handle: t.handle,
+                        listener: r.notifier().listener_from(0),
+                        r,
+                        is_batch: t.is_batch,
+                        member_idx: t.member_idx,
                     }
                 }
                 "event" => {
                     if let Some(hd) = self.handle(t.handle)
-                        && let Erased::Event(e) = &hd.erased
+                        && let Some(sub) = hd.hear(&self.m)
                     {
-                        let sub = e.subscribe(256, EventOverload::DropOldest, Some(acct), cost::EVENT_ITEM as usize);
-                        let listener = sub.notifier().listener_from(0);
-                        let rebirth = if !hd.own && hd.core.visibility() == Visibility::Exported {
-                            Some(
-                                self.m
-                                    .sys
-                                    .slot_rebirth_notify(&hd.kind, &hd.core.family_ns, &hd.core.key)
-                                    .listener_from(0),
-                            )
-                        } else {
-                            None
-                        };
                         Trig::Event {
                             handle: t.handle,
-                            core_id: hd.core.id,
+                            core_id: hd.id(),
+                            listener: sub.notifier().listener_from(0),
                             sub,
-                            listener,
-                            rebirth,
+                            rebirth: hd.reborn(&self.m),
                             is_batch: t.is_batch,
                         }
                     } else {
@@ -3320,39 +3633,17 @@ impl HostState {
                     }
                 }
                 "state" => {
-                    if let Some(hd) = self.handle(t.handle) {
-                        if let Some(c) = &hd.conn {
-                            let listener = c.notify.listener_from(0);
-                            Trig::Conn {
-                                handle: t.handle,
-                                c: c.clone(),
-                                seen: 0,
-                                seen_gen: 0,
-                                listener,
-                            }
-                        } else if let Erased::State(s) = &hd.erased {
-                            let listener = s.notifier().listener_from(0);
-                            let rebirth = if !hd.own && hd.core.visibility() == Visibility::Exported {
-                                Some(
-                                    self.m
-                                        .sys
-                                        .slot_rebirth_notify(&hd.kind, &hd.core.family_ns, &hd.core.key)
-                                        .listener_from(0),
-                                )
-                            } else {
-                                None
-                            };
-                            Trig::State {
-                                handle: t.handle,
-                                core_id: hd.core.id,
-                                s: s.clone(),
-                                seen: 0,
-                                listener,
-                                rebirth,
-                                member_idx: t.member_idx,
-                            }
-                        } else {
-                            Trig::None
+                    if let Some(hd) = self.handle(t.handle)
+                        && let Some(s) = hd.watch()
+                    {
+                        Trig::State {
+                            handle: t.handle,
+                            core_id: hd.id(),
+                            listener: s.notifier().listener_from(0),
+                            s,
+                            seen: 0,
+                            rebirth: hd.reborn(&self.m),
+                            member_idx: t.member_idx,
                         }
                     } else {
                         Trig::None
@@ -3360,10 +3651,11 @@ impl HostState {
                 }
                 "family" => {
                     if let Some(fe) = self.family_handle(t.handle) {
-                        let listener = fe.fam.change_notify.listener_from(0);
+                        let fam = fe.watch();
+                        let listener = fam.changes();
                         Trig::WatchFamily {
                             fh: t.handle,
-                            fam: fe.fam.clone(),
+                            fam,
                             seen_seq: u64::MAX,
                             listener,
                             member_idx: t.member_idx,
@@ -3381,6 +3673,13 @@ impl HostState {
         let mut declared_targets = BTreeMap::new();
         for &twid in &spec.declared_send_targets {
             declared_targets.insert(twid, TargetSendWindow::default());
+        }
+        let targets_charge = (declared_targets.len() as i64).saturating_mul(cost::EVENT_ITEM);
+        if self.reserve(targets_charge).is_err() {
+            drop(trig);
+            rollback_claims(self, &claimed_cores);
+            self.m.account.inc_refused();
+            return Err(CallError::OutOfMemory);
         }
         let parent = self.cur_actor;
         if let Some(p) = parent
@@ -3403,21 +3702,29 @@ impl HostState {
             parent,
             children: HashSet::new(),
             alive: true,
-            inner_listener: None,
-            inner_gen: 0,
             waker: None,
             charge,
             turn_clock_ok: false,
         };
-        if !self.actors.contains_key(&actor_id) && self.actors.len() >= self.m.caps.max_actors {
-            self.m.budget.release(&self.m, charge);
-            self.m.account.inc_refused();
-            return Err(CallError::Full);
-        }
+        self.declared_target_bytes = self.declared_target_bytes.saturating_add(targets_charge);
         self.actors.insert(actor_id, ga);
         self.m.account.inc_objects();
         self.new_actors.push(actor_id);
         Ok(())
+    }
+
+    /// The module serves the request slot behind `handle` with the actor `by`.
+    fn claim_served(&mut self, handle: u32, by: u64) -> Result<(Arc<dyn ErasedReq>, Arc<SlotCore>), CallError> {
+        let open = self.ask_wid(handle, Dir::Serve)?;
+        let Some(r) = open.req() else {
+            return Err(CallError::InvalidHandle);
+        };
+        let core = open.core();
+        self.m.sys.claim(core, by).map_err(CallError::Failed)?;
+        if !core.is_gone() {
+            core.set_status(Status::Ready);
+        }
+        Ok((r.clone(), core.clone()))
     }
 
     pub(crate) fn window_listeners(&mut self, window_id: u32) -> (Option<Listener>, Option<Listener>, bool) {
@@ -3432,15 +3739,16 @@ impl HostState {
             ),
             None => return (None, None, false),
         };
+        self.try_rebind_family(fh);
         let fam = if fh != 0 {
-            self.family_handle(fh).map(|fe| fe.fam.clone())
+            self.family_handle(fh).map(FamilyHandle::watch)
         } else {
-            Some(self.m.sys.hold_family(&kind, &ns, self.m.scope))
+            self.m.hold_named_family(&kind, &ns, Dir::Read)
         };
         let mut fam_replaced = false;
         let fam_listener = fam.map(|f| {
             let sub = match cur_sub {
-                Some(s) if s.family_id() == f.id => s,
+                Some(s) if s.family_id() == f.id() => s,
                 _ => {
                     let s = Arc::new(f.subscribe_range());
                     if let Some(r) = self.windows.get_mut(&window_id) {
@@ -3454,10 +3762,9 @@ impl HostState {
             sub.notify().listener_from(0)
         });
         let spec_listener = if mode == WINDOW_MODE_AROUND && spec_slot_handle != 0 {
-            self.handle(spec_slot_handle).and_then(|hd| match &hd.erased {
-                Erased::State(s) => Some(s.notifier().listener_from(0)),
-                _ => None,
-            })
+            self.handle(spec_slot_handle)
+                .and_then(Handle::watch)
+                .map(|s| s.notifier().listener_from(0))
         } else {
             None
         };
@@ -3512,29 +3819,14 @@ impl HostState {
                 } else {
                     ga.alive = false;
                     ga.trig = Trig::None;
-                    let rels: Vec<(u32, u64, u32)> = ga
-                        .declared_targets
-                        .iter()
-                        .filter_map(|(&wid, w)| {
-                            let u = w.active_reserved.saturating_sub(w.used_this_entry);
-                            (u > 0).then_some((wid, ga.rec.id, u))
-                        })
-                        .collect();
                     let rel_target_charge = (ga.declared_targets.len() as i64).saturating_mul(cost::EVENT_ITEM);
                     ga.declared_targets.clear();
-                    Some((ga.rec.clone(), ga.charge, rel_target_charge, ga.parent, rels))
+                    Some((ga.rec.clone(), ga.charge, rel_target_charge, ga.parent))
                 }
             } else {
                 None
             };
-            if let Some((rec, charge, rel_target_charge, parent_opt, rels)) = release_info {
-                for (wid, sender, unused) in rels {
-                    if let Some(hd) = self.handle(wid)
-                        && let Erased::Req(req) = &hd.erased
-                    {
-                        req.release_places(sender, unused as usize);
-                    }
-                }
+            if let Some((rec, charge, rel_target_charge, parent_opt)) = release_info {
                 if let Some(p) = parent_opt
                     && let Some(pga) = self.actor_by_idx_mut(p)
                 {
@@ -3557,9 +3849,26 @@ impl HostState {
                 self.stopped_actors.push(aid);
             }
             self.actors.remove(&aid);
+            self.m.forget_looks(Some(aid));
         }
     }
 
+    /// The shortest time that this module may have itself woken after, whatever it calls that.
+    fn check_delay(&self, delay_ms: u64) -> Result<(), CallError> {
+        let min = self.m.caps.min_timer_delay_ms;
+        if delay_ms >= min {
+            return Ok(());
+        }
+        self.m.account.inc_refused();
+        Err(CallError::Refused(Refusal::new(
+            "core/Now@1",
+            "timer",
+            RefusalReason::RateLimited,
+            format!("timer delay_ms {delay_ms} is below minimum {min}"),
+        )))
+    }
+
+    /// The caller has asked about the clock and the target.
     fn spawn_host_timer_actor(
         &mut self,
         actor_id: u32,
@@ -3567,44 +3876,23 @@ impl HostState {
         delay_ms: u64,
         handle: u32,
         msg: &[u8],
-        grants_prechecked: bool,
     ) -> Result<(), CallError> {
-        if !grants_prechecked {
-            self.check_service_live("core/Now@1")?;
-        }
-        if delay_ms < self.m.caps.min_timer_delay_ms {
-            self.m.account.inc_refused();
-            return Err(CallError::Refused(Refusal::new(
-                "core/Now@1",
-                "timer",
-                RefusalReason::RateLimited,
-                format!(
-                    "timer delay_ms {delay_ms} is below minimum {}",
-                    self.m.caps.min_timer_delay_ms
-                ),
-            )));
-        }
+        self.check_delay(delay_ms)?;
         if !self.actors.contains_key(&actor_id) && self.actors.len() >= self.m.caps.max_actors {
             self.m.account.inc_refused();
             return Err(CallError::Full);
         }
-        let Some(hd) = self.handle(handle).cloned() else {
+        if self.handle(handle).is_none() {
             return Err(CallError::InvalidHandle);
-        };
-        if !grants_prechecked && !hd.own {
-            let now_ns = self.m.sys.rt.now().0;
-            if let Err(mut r) = self
-                .m
-                .grants
-                .allowed_key_ns(&self.m.name, &hd.kind, &hd.core.key, Dir::Call, now_ns)
-            {
-                self.m.record_perm_refusal(&r);
-                r.target = hd.declared_kind.clone();
-                return Err(CallError::Refused(r));
-            }
         }
+        let Some(target) = self.look_wid(handle, Dir::Call) else {
+            return Err(self
+                .ask_wid(handle, Dir::Call)
+                .err()
+                .unwrap_or(CallError::InvalidHandle));
+        };
         let charge = cost::ACTOR.saturating_add(cost::TIMER).saturating_add(msg.len() as i64);
-        if self.m.budget.reserve(&self.m, charge).is_err() {
+        if self.reserve(charge).is_err() {
             self.m.account.inc_refused();
             return Err(CallError::OutOfMemory);
         }
@@ -3627,8 +3915,6 @@ impl HostState {
             parent: self.cur_actor,
             children: HashSet::new(),
             alive: true,
-            inner_listener: None,
-            inner_gen: 0,
             waker: None,
             charge,
             turn_clock_ok: false,
@@ -3647,7 +3933,7 @@ impl HostState {
         self.host_timer_holders.push((actor_id, sleep_holder.clone()));
 
         let m = self.m.clone();
-        let target_core = hd.core.clone();
+        let target = target.later(Dir::Call);
         let msg_bytes = Bytes::from_slice(msg);
         let dur = Duration::from_millis(delay_ms);
         let class = if periodic {
@@ -3686,32 +3972,9 @@ impl HostState {
                 if stopped || rec.stop.is_set() || m.sys.is_scope_closing(scope) || m.is_unloaded() {
                     break;
                 }
-                m.health.timers_fired.fetch_add(1, Ordering::Relaxed);
-                let is_own = target_core.module() == Some(m.id) && !target_core.placeholder.load(Ordering::SeqCst);
-                if !is_own
-                    && let Err(ref r) = m.grants.allowed_key_ns(
-                        &m.name,
-                        &target_core.kind,
-                        &target_core.key,
-                        Dir::Call,
-                        m.sys.rt.now().0,
-                    )
-                {
-                    m.record_perm_refusal(r);
-                    if !periodic {
-                        break;
-                    }
-                    continue;
-                }
-                if let Some(Erased::Req(req)) = m.sys.erased(&target_core) {
-                    let env_charge = (msg_bytes.len() as i64).saturating_add(cost::ENVELOPE);
-                    if m.budget.check(&m, env_charge).is_ok() {
-                        let _ag = funga_stroma_core::seam::enter_actor(rec.id);
-                        let _mg = funga_stroma_core::seam::enter_sender_mod_name(Some(m.name_arc.clone()));
-                        let _ = req.send_bytes(msg_bytes.clone(), m.id, false, None, None, m.sys.rt.now(), env_charge);
-                    } else {
-                        m.account.inc_refused();
-                    }
+                match m.fire_timer(&target, rec.id, msg_bytes.clone()) {
+                    Err(CallError::Refused(_)) if periodic => continue,
+                    _ => {}
                 }
                 if !periodic {
                     break;
@@ -3721,6 +3984,247 @@ impl HostState {
             m.sys.actor_finished(&rec, None);
         });
         Ok(())
+    }
+
+    /// Something is exported in the setup: whether the declaration knows of it.
+    fn note_undeclared_export(&mut self, p: &Place<'_>, shape: &str) {
+        if !self.in_init || p.kind.len() > MAX_KIND_LEN || self.undeclared_exports.len() >= MAX_LISTED {
+            return;
+        }
+        let known = self.m.decl.read().exports().iter().any(|e| {
+            e.export() == p.kind
+                && e.shape() == shape
+                && (e.dynamic() || e.key() == "*" || resolve_export_key(e.key(), &self.m.name) == p.key)
+        });
+        let pair = (p.kind.to_string(), shape.to_string());
+        if !known && !self.undeclared_exports.contains(&pair) {
+            self.undeclared_exports.push(pair);
+        }
+    }
+
+    /// The kind that is meant when the module names `resolved`: of its private slots its own, of an import what that is bound to.
+    fn kind_to_open(&self, resolved: &str, declares: bool, private: bool) -> String {
+        if private && !resolved.contains('/') {
+            format!("{}/{resolved}", self.m.name)
+        } else if declares {
+            resolved.to_string()
+        } else {
+            self.m.resolve_imported_kind(resolved)
+        }
+    }
+
+    /// Whether the module declares that it exports or needs this kind, and whether as an optional need, and as one that it cannot
+    /// do without.
+    fn declares(&self, kind: &str, dir: Dir) -> (bool, bool, bool) {
+        let decl = self.m.decl.read();
+        let needs = decl.derived_needs();
+        let of_kind = needs.iter().filter(|n| n.covers_kind(kind) && n.dir() == dir.name());
+        let (required, optional): (Vec<_>, Vec<_>) = of_kind.partition(|n| n.required());
+        let needed = !required.is_empty() || !optional.is_empty();
+        let covered = needed || decl.exports().iter().any(|e| e.export() == kind);
+        (covered, !optional.is_empty(), !required.is_empty())
+    }
+
+    /// Whether the module may open this slot now, for the first look at a batch: changes nothing. `false`: only later, and until
+    /// then the handle leads nowhere.
+    fn check_open_slot(
+        &mut self,
+        p: &Place<'_>,
+        declared: &str,
+        shape: u8,
+        flags: u32,
+        shape_fp: u64,
+        frees_names: bool,
+    ) -> Result<bool, CallError> {
+        let how = SlotCheck {
+            family_member: false,
+            raw_probe: false,
+            fits: !frees_names,
+        };
+        self.check_open_slot_as(p, declared, shape, flags, shape_fp, how)
+    }
+
+    fn check_open_slot_as(
+        &mut self,
+        p: &Place<'_>,
+        declared: &str,
+        shape: u8,
+        flags: u32,
+        shape_fp: u64,
+        how: SlotCheck,
+    ) -> Result<bool, CallError> {
+        let refused = |kind: &str, dir: &str, reason, why: String| {
+            self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+            Err(CallError::Refused(Refusal::new(
+                cut(kind, MAX_KIND_LEN),
+                dir,
+                reason,
+                why,
+            )))
+        };
+        let known_flags = OPEN_FLAG_DECLARE | OPEN_FLAG_PRIVATE | OPEN_FLAG_OPTIONAL | OPEN_FLAG_DYNAMIC_INSTANCE;
+        if (flags & !known_flags) != 0 {
+            let why = format!("unknown slot open flag bits 0x{flags:x}");
+            return refused(declared, "open", RefusalReason::NoGrant, why);
+        }
+        if p.kind.is_empty() || p.kind.len() > MAX_KIND_LEN || p.ns.len() > MAX_KEY_LEN || p.key.len() > MAX_KEY_LEN {
+            self.m.account.inc_refused();
+            return Err(CallError::OutOfMemory);
+        }
+        let shape = match shape {
+            SHAPE_STATE | SHAPE_EVENT | SHAPE_REQUEST => shape_name(shape),
+            _ => {
+                let why = format!("unknown slot shape tag {shape}");
+                return refused(declared, "open", RefusalReason::NoGrant, why);
+            }
+        };
+        let private = (flags & OPEN_FLAG_PRIVATE) != 0;
+        let there = self.m.sys.lookup_ns(p.kind, p.ns, p.key).filter(|_| how.fits);
+        if private || (flags & OPEN_FLAG_DECLARE) != 0 {
+            if private && !self.m.name_is_own(p.kind) {
+                let why = "private slot must be declared under the owning module's prefix";
+                return refused(p.kind, "publish", RefusalReason::NotOwner, why.into());
+            }
+            self.m.may_name(p, write_dir(shape)).map_err(CallError::Refused)?;
+            if !private && let Err(r) = check_export_kind_allowed(&self.m.grants, &self.m.name, p.kind, shape) {
+                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+                return Err(CallError::Refused(r));
+            }
+            if let Some(c) = &there
+                && !private
+                && !c.is_gone()
+                && !c.placeholder.load(Ordering::SeqCst)
+                && !self.m.owns(c)
+            {
+                let why = match c.module() {
+                    Some(other) if self.m.registry.get(other).is_none() => None,
+                    Some(other) => Some(format!("{} is already exported by module {other}", p.kind)),
+                    None => Some(format!("{} is owned by a live native service", p.kind)),
+                };
+                if let Some(why) = why {
+                    return refused(p.kind, "publish", RefusalReason::NotOwner, why);
+                }
+            }
+            self.check_shape(p, there.as_deref(), shape, shape_fp, "publish", how.fits)?;
+            return Ok(true);
+        }
+
+        let dir = shape_dir(shape);
+        let (covered, optional, required) = self.declares(declared, dir);
+        if (flags & OPEN_FLAG_DYNAMIC_INSTANCE) != 0 && !covered {
+            let why = format!("dynamic import `{declared}` is not covered by any declared need or pattern");
+            return refused(declared, dir.name(), RefusalReason::NoGrant, why);
+        }
+        // A look: what is counted against a limit is each use.
+        if !self.m.looks(p, dir) {
+            // An optional need, or a row of a family, may be named before it is granted.
+            let may_wait = how.family_member || (((flags & OPEN_FLAG_OPTIONAL) != 0 || !how.raw_probe) && optional);
+            if may_wait {
+                return Ok(false);
+            }
+            let mut r = self.m.refusal_of(p, dir);
+            if self.in_init && required && !how.raw_probe {
+                self.unmet = Some(Unmet::slot(p, dir));
+            }
+            r.target = declared.to_string();
+            return Err(CallError::Refused(r));
+        }
+        if let Some(c) = self.m.sys.lookup_ns(p.kind, p.ns, p.key)
+            && c.visibility() == Visibility::Private
+            && c.module() != Some(self.m.id)
+        {
+            let why = "cannot import another module's private slot";
+            return refused(declared, dir.name(), RefusalReason::PrivateSlot, why.into());
+        }
+        self.check_shape(p, there.as_deref(), shape, shape_fp, dir.name(), how.fits)
+            .map_err(|e| match e {
+                CallError::Refused(mut r) => {
+                    r.target = declared.to_string();
+                    CallError::Refused(r)
+                }
+                e => e,
+            })?;
+        Ok(true)
+    }
+
+    /// Whether what is there under this name, if anything is, has the shape that the module takes it to have.
+    fn check_shape(
+        &self,
+        p: &Place<'_>,
+        there: Option<&SlotCore>,
+        shape: &str,
+        shape_fp: u64,
+        dir: &str,
+        fits: bool,
+    ) -> Result<(), CallError> {
+        if !fits || p.ns.first() == Some(&funga_stroma_core::system::PRIVATE_SLOT_NS_TAG) {
+            return Ok(());
+        }
+        if let Err(why) = self.m.sys.check_kind_shape_fp(p.kind, p.ns, shape_fp) {
+            self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+            let reason = RefusalReason::ShapeFingerprintMismatch;
+            return Err(CallError::Refused(Refusal::new(p.kind, dir, reason, why)));
+        }
+        match there {
+            Some(c) if c.shape != shape => Err(CallError::Failed(format!(
+                "{} is a {} slot, not {shape}",
+                p.kind, c.shape
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the clock and the target of a timer are the module's to use, and both uses counted, or none. `planned`: the target,
+    /// if it is opened in this batch.
+    fn ask_timer(&mut self, handle: u32, planned: Option<&PlannedHandle>) -> Result<Vec<Used>, CallError> {
+        let _ = self.try_rebind_handle(handle);
+        let clock = self.m.ask_service("core/Now@1")?;
+        let target = match (planned, self.handle(handle)) {
+            (Some(ph), _) => ph.ask_call(&self.m),
+            (None, Some(hd)) if hd.shape == "request" => self.m.use_handle(hd, Dir::Call).map_err(CallError::Refused),
+            _ => Err(CallError::InvalidHandle),
+        };
+        match target {
+            Ok(target) => Ok(clock.into_iter().chain(target).collect()),
+            Err(e) => {
+                self.m.grants.take_back(&self.m.name, clock.into_iter().collect());
+                Err(e)
+            }
+        }
+    }
+
+    /// The message in its place in the queue of `open`: one that `actor_id` holds for this handler, or a new one.
+    fn place_message(
+        &mut self,
+        actor_id: u32,
+        handle: u32,
+        open: &Open,
+        val: &[u8],
+    ) -> Result<Box<dyn funga_stroma_core::erased::StagedSend>, CallError> {
+        let req = open.req().ok_or(CallError::InvalidHandle)?;
+        let env_charge = cost::ENVELOPE.saturating_add(val.len() as i64);
+        let from = self.m.id;
+        let _mg = funga_stroma_core::seam::enter_sender_mod_name(Some(self.m.name_arc.clone()));
+        let (sender, held) = match self.actor_by_idx_mut(actor_id) {
+            Some(ga) => {
+                let sender = ga.rec.id;
+                let win = ga.declared_targets.get_mut(&handle);
+                // From here on the message has it, and gives it back if it goes nowhere.
+                let held = win.is_some_and(|w| {
+                    let held = w.places.as_mut().is_some_and(|p| p.take(open.core().id));
+                    w.used_this_entry += u32::from(held);
+                    held
+                });
+                (sender, held)
+            }
+            None => (0, false),
+        };
+        let _ag = funga_stroma_core::seam::enter_actor(sender);
+        if held {
+            req.stage_from_place(sender, sender, from, val, None, None, env_charge)
+        } else {
+            req.reserve_send(sender, sender, from, Bytes::from_slice(val), None, None, env_charge)
+        }
     }
 
     fn open_slot_live(&mut self, args: SlotOpenArgs<'_>) -> Result<(), CallError> {
@@ -3735,107 +4239,37 @@ impl HostState {
             family_member_verified,
             from_raw_probe,
         } = args;
-        let known_flags = OPEN_FLAG_DECLARE | OPEN_FLAG_PRIVATE | OPEN_FLAG_OPTIONAL | OPEN_FLAG_DYNAMIC_INSTANCE;
-        if (flags & !known_flags) != 0 {
-            return Err(CallError::Refused(Refusal::new(
-                declared_kind,
-                "open",
-                RefusalReason::NoGrant,
-                format!("unknown slot open flag bits 0x{flags:x}"),
-            )));
-        }
         if handle == 0 || handle > MAX_WIRE_ID {
             return Err(CallError::InvalidHandle);
         }
-        if declared_kind.is_empty()
-            || declared_kind.len() > MAX_KIND_LEN
-            || ns.len() > MAX_KEY_LEN
-            || key.len() > MAX_KEY_LEN
-        {
-            self.m.account.inc_refused();
-            return Err(CallError::OutOfMemory);
-        }
         let is_private = (flags & OPEN_FLAG_PRIVATE) != 0;
         let is_declare = (flags & OPEN_FLAG_DECLARE) != 0 || is_private;
-        let is_optional = (flags & OPEN_FLAG_OPTIONAL) != 0;
-        let is_dyn_inst = (flags & OPEN_FLAG_DYNAMIC_INSTANCE) != 0;
-        self.validate_namespace(ns, is_private)?;
-        let shape_str = match shape {
-            SHAPE_STATE => "state",
-            SHAPE_EVENT => "event",
-            SHAPE_REQUEST => "request",
-            _ => {
-                return Err(CallError::Refused(Refusal::new(
-                    declared_kind,
-                    "open",
-                    RefusalReason::NoGrant,
-                    format!("unknown slot shape tag {shape}"),
-                )));
-            }
-        };
-
+        let ns = &self.effective_ns(ns, is_private)[..];
         let resolved_declared = crate::decl::resolve_kind_for_module(declared_kind, &self.m.name);
-        let mut eff_kind = if is_declare {
-            resolved_declared.clone()
-        } else {
-            self.m.resolve_imported_kind(&resolved_declared)
+        let eff_kind = self.kind_to_open(&resolved_declared, is_declare, is_private);
+        let named = Place::named(&eff_kind, ns, key);
+        let checked = SlotCheck {
+            family_member: family_member_verified,
+            raw_probe: from_raw_probe,
+            fits: false,
         };
-
-        if is_private {
-            if !eff_kind.contains('/') {
-                eff_kind = format!("{}/{eff_kind}", self.m.name);
-            }
-            let own_prefix = eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                && !crate::module::RESERVED_SHARED_PREFIXES
-                    .iter()
-                    .any(|&rp| eff_kind.starts_with(&format!("{rp}/")));
-            if !own_prefix {
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                return Err(CallError::Refused(Refusal::new(
-                    &eff_kind,
-                    "publish",
-                    RefusalReason::NotOwner,
-                    "private slot must be declared under the owning module's prefix",
-                )));
-            }
+        // Compared with the declaration at the end of the setup, also what is refused now.
+        let shape_str = shape_name(shape);
+        if is_declare && !is_private {
+            self.note_undeclared_export(&named, shape_str);
+        } else if !is_declare && (flags & OPEN_FLAG_DYNAMIC_INSTANCE) == 0 {
+            self.record_opened_need(&resolved_declared, shape_str, shape_dir(shape_str).name());
         }
-
-        let handle_charge = cost::HANDLE.saturating_add(eff_kind.len() as i64);
-        if self.m.budget.check(&self.m, handle_charge).is_err() {
-            self.m.account.inc_refused();
-            return Err(CallError::OutOfMemory);
-        }
-
+        let permitted = self.check_open_slot_as(&named, &resolved_declared, shape, flags, shape_fp, checked)?;
         if is_declare {
             let vis = if is_private {
                 Visibility::Private
             } else {
                 Visibility::Exported
             };
-            if !is_private {
-                if self.in_init {
-                    let decl = self.m.decl.read();
-                    let declared_in_manifest = decl.exports().iter().any(|e| {
-                        e.export() == eff_kind
-                            && e.shape() == shape_str
-                            && (e.dynamic() || e.key() == "*" || resolve_export_key(e.key(), &self.m.name) == key)
-                    });
-                    drop(decl);
-                    if !declared_in_manifest {
-                        let pair = (eff_kind.clone(), shape_str.to_string());
-                        if !self.undeclared_exports.contains(&pair) {
-                            self.undeclared_exports.push(pair);
-                        }
-                    }
-                }
-                if let Err(r) = check_export_kind_allowed(&self.m.grants, &self.m.name, &eff_kind, shape_str) {
-                    self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                    return Err(CallError::Refused(r));
-                }
-                if self.in_init {
-                    self.opened_exports
-                        .insert((eff_kind.clone(), shape_str.to_string(), key.to_vec()));
-                }
+            if !is_private && self.in_init {
+                self.opened_exports
+                    .insert((eff_kind.clone(), shape_str.to_string(), key.to_vec()));
             }
             let owner_scope = if is_private && shape != SHAPE_STATE {
                 self.scope
@@ -3901,7 +4335,7 @@ impl HostState {
             }
             if created {
                 let sc = slot_alloc_cost(eff_kind.len(), ns.len(), key.len());
-                if self.m.budget.reserve(&self.m, sc).is_err() {
+                if self.reserve(sc).is_err() {
                     self.m.account.inc_refused();
                     if is_private {
                         self.m.sys.remove_slot(&core, "budget exceeded");
@@ -3914,186 +4348,72 @@ impl HostState {
                     self.m.slot_charged.lock().insert(core.id, sc);
                 }
             }
-            let Some(erased) = self.m.sys.erased(&core) else {
-                return Err(CallError::Failed("slot erased channel missing".into()));
-            };
-            if let Erased::Req(r) = &erased {
-                crate::module::install_charge(&self.m.registry, r);
+            if is_private && core.module() != Some(self.m.id) {
+                return Err(CallError::Refused(Refusal::new(
+                    &eff_kind,
+                    "publish",
+                    RefusalReason::NotOwner,
+                    "the private slot belongs to another module",
+                )));
             }
             if !is_private {
-                let mut ex = self.m.exports.lock();
-                if !ex.iter().any(|x| Arc::ptr_eq(x, &core)) {
-                    ex.push(core.clone());
-                }
+                self.m.note_export(core.clone());
             }
-            let init_sver = core.status_ver();
-            return self.store_handle(
-                handle,
-                Handle {
+            let status_ver = core.status_ver();
+            let hd = Handle::new(
+                &self.m,
+                NewHandle {
                     core,
-                    erased,
+                    declared: true,
+                    inert: false,
+                    shape_fp,
                     kind: eff_kind,
                     declared_kind: resolved_declared,
-                    shape: shape_str,
-                    own: true,
-                    conn: None,
-                    charge: handle_charge,
-                    last_pushed_ver: 0,
-                    last_pushed_status_ver: init_sver,
-                    last_pushed_revoked: false,
-                    last_pushed_granted: true,
+                    status_ver,
                 },
-            );
+            )?;
+            return self.store_handle(handle, hd);
         }
 
         // Importing an external or own-module exported slot:
-        let import_dir = match shape {
-            SHAPE_STATE => Dir::Read,
-            SHAPE_EVENT => Dir::Subscribe,
-            _ => Dir::Call,
-        };
-        if is_dyn_inst {
-            let decl = self.m.decl.read();
-            let covered = decl.exports().iter().any(|e| e.export() == resolved_declared)
-                || decl
-                    .derived_needs()
-                    .iter()
-                    .any(|n| n.covers_kind(&resolved_declared) && n.dir() == import_dir.name());
-            drop(decl);
-            if !covered {
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                return Err(CallError::Refused(Refusal::new(
-                    &resolved_declared,
-                    import_dir.name(),
-                    RefusalReason::NoGrant,
-                    format!("dynamic import `{resolved_declared}` is not covered by any declared need or pattern"),
-                )));
-            }
+        // Not permitted yet: until then the handle leads to a slot that nobody else knows of, and nothing about the one it names
+        // is said or done.
+        let core = if permitted {
+            self.import_slot(&eff_kind, ns, shape_str, key, shape_fp)
+                .map_err(|e| match e {
+                    CallError::Refused(mut r) => {
+                        r.target.clone_from(&resolved_declared);
+                        CallError::Refused(r)
+                    }
+                    e => e,
+                })?
         } else {
-            self.record_opened_need(&resolved_declared, shape_str, import_dir.name());
-        }
-
-        let is_own_export = eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-            && !crate::module::RESERVED_SHARED_PREFIXES
-                .iter()
-                .any(|&rp| eff_kind.starts_with(&format!("{rp}/")));
-
-        let decl_allows_optional = family_member_verified
-            || ((is_optional || !from_raw_probe) && {
-                let decl = self.m.decl.read();
-                decl.derived_needs()
-                    .iter()
-                    .any(|n| !n.required() && n.covers_kind(&resolved_declared) && n.dir() == import_dir.name())
-            });
-
-        if !is_own_export
-            && !decl_allows_optional
-            && let Err(mut r) = self.m.grants.check_grant_key(&self.m.name, &eff_kind, key, import_dir)
-        {
             self.m
                 .sys
-                .enrich_refusal_with_exports(&self.m.name, &mut r, &eff_kind, Some(key));
-            self.m.record_perm_refusal(&r);
-            self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-            r.target = resolved_declared;
-            return Err(CallError::Refused(r));
-        }
-
-        // Refuse importing another module's private slot.
-        if let Some(existing) = self.m.sys.lookup_ns(&eff_kind, ns, key)
-            && existing.visibility() == Visibility::Private
-            && existing.module() != Some(self.m.id)
-        {
-            self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-            return Err(CallError::Refused(Refusal::new(
-                &resolved_declared,
-                import_dir.name(),
-                RefusalReason::PrivateSlot,
-                "cannot import another module's private slot",
-            )));
-        }
-
-        let (core, created) = self
-            .m
-            .sys
-            .dyn_slot_ns_fp(
-                &eff_kind,
-                ns,
-                shape_str,
-                key,
-                shape_fp,
-                self.m.scope,
-                Visibility::Exported,
-                false,
-                true,
-            )
-            .map_err(|msg| {
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                if msg.contains("shape fingerprint mismatch") {
-                    CallError::Refused(Refusal::new(
-                        &resolved_declared,
-                        import_dir.name(),
-                        RefusalReason::ShapeFingerprintMismatch,
-                        msg,
-                    ))
-                } else {
-                    CallError::Failed(msg)
-                }
-            })?;
-        if created {
-            let sc = slot_alloc_cost(eff_kind.len(), ns.len(), key.len());
-            if self.m.budget.reserve(&self.m, sc).is_err() {
-                self.m.account.inc_refused();
-                self.m.sys.remove_slot(&core, "budget exceeded");
-                return Err(CallError::OutOfMemory);
-            }
-            self.m.slot_charged.lock().insert(core.id, sc);
-        }
-        let Some(erased) = self.m.sys.erased(&core) else {
-            return Err(CallError::Failed("slot erased channel missing".into()));
+                .inert_slot(&eff_kind, ns, shape_str, key)
+                .map_err(CallError::Failed)?
         };
-        if let Erased::Req(r) = &erased {
-            crate::module::install_charge(&self.m.registry, r);
-        }
-        let own_flag = core.module() == Some(self.m.id) && !core.placeholder.load(Ordering::SeqCst);
-        if !own_flag {
-            core.read_by(self.m.scope);
-        }
-        let init_granted = own_flag || self.m.grants.is_granted_key(&self.m.name, &eff_kind, key, import_dir);
-        let init_ver = if shape == SHAPE_STATE {
-            if init_granted
-                && let Erased::State(st_er) = &erased
-                && st_er.latest().is_some()
-            {
-                // Queue initial `SlotUpdate::Value` for next entry so `Read::get()` on
-                // imported state sees already-published values.
-                self.dirty_resync_handles.insert(handle);
-            }
-            0
-        } else {
-            0
-        };
-        let init_sver = if init_granted { core.status_ver() } else { 0 };
-        self.store_handle(
-            handle,
-            Handle {
+        let own = self.m.owns(&core);
+        let status_ver = if permitted { core.status_ver() } else { 0 };
+        let hd = Handle::new(
+            &self.m,
+            NewHandle {
                 core,
-                erased,
+                declared: own,
+                inert: !permitted,
+                shape_fp,
                 kind: eff_kind,
                 declared_kind: resolved_declared,
-                shape: shape_str,
-                own: own_flag,
-                conn: None,
-                charge: handle_charge,
-                last_pushed_ver: init_ver,
-                last_pushed_status_ver: init_sver,
-                last_pushed_revoked: false,
-                // If `!init_granted` (e.g., per-key `opt_read("b")` when key `"a"` was granted),
-                // mark `last_pushed_granted: true` and `last_pushed_status_ver: 0` so
-                // `collect_dirty_slot_updates` immediately pushes `SlotUpdate::StatusOnly { WaitingForPermission }`.
-                last_pushed_granted: true,
+                status_ver,
             },
-        )
+        )?;
+        if permitted && hd.version().is_some() {
+            // Queue initial `SlotUpdate::Value` for next entry so `Read::get()` on
+            // imported state sees already-published values.
+            self.dirty_resync_handles.insert(handle);
+        }
+        // Not permitted: with status version 0 and `last_pushed_granted`, the next entry says `WaitingForPermission`.
+        self.store_handle(handle, hd)
     }
 
     fn store_handle(&mut self, wid: u32, mut hd: Handle) -> Result<(), CallError> {
@@ -4101,13 +4421,16 @@ impl HostState {
             self.m.account.inc_refused();
             return Err(CallError::Full);
         }
-        let charge = cost::HANDLE.saturating_add(hd.kind.len() as i64);
-        if self.m.budget.reserve(&self.m, charge).is_err() {
+        let mut charge = cost::HANDLE.saturating_add(hd.kind.len() as i64);
+        if hd.is_inert() {
+            charge = charge.saturating_add(slot_alloc_cost(hd.kind.len(), hd.ns().len(), hd.key().len()));
+        }
+        if self.reserve(charge).is_err() {
             self.m.account.inc_refused();
             return Err(CallError::OutOfMemory);
         }
-        let is_imported = !hd.own;
-        let is_imported_state = !hd.own && hd.shape == "state";
+        let is_imported = !hd.declared();
+        let is_imported_state = is_imported && hd.shape == "state";
         hd.charge = charge;
         if let Some(prev) = self.handles.insert(wid, hd) {
             self.handle_bytes -= prev.charge;
@@ -4127,6 +4450,81 @@ impl HostState {
         Ok(())
     }
 
+    /// The same as [`Self::check_open_slot`], for a family.
+    fn check_open_family(
+        &mut self,
+        kind: &str,
+        declared: &str,
+        ns: &[u8],
+        flags: u32,
+        shape_fp: u64,
+        frees_names: bool,
+    ) -> Result<bool, CallError> {
+        let refused = |kind: &str, dir: &str, reason, why: String| {
+            self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+            Err(CallError::Refused(Refusal::new(
+                cut(kind, MAX_KIND_LEN),
+                dir,
+                reason,
+                why,
+            )))
+        };
+        let known_flags = FAM_FLAG_WRITABLE | FAM_FLAG_OPTIONAL | FAM_FLAG_MSG | FAM_FLAG_DYNAMIC_INSTANCE;
+        if (flags & !known_flags) != 0 {
+            let why = format!("unknown family open flag bits 0x{flags:x}");
+            return refused(declared, "open", RefusalReason::NoGrant, why);
+        }
+        if kind.is_empty() || kind.len() > MAX_KIND_LEN || ns.len() > MAX_KEY_LEN {
+            self.m.account.inc_refused();
+            return Err(CallError::OutOfMemory);
+        }
+        let p = Place::named(kind, ns, &[]);
+        let is_msg = (flags & FAM_FLAG_MSG) != 0;
+        if (flags & FAM_FLAG_WRITABLE) != 0 {
+            let shape = if is_msg { "request" } else { "state" };
+            self.m.may_name(&p, Dir::Publish).map_err(CallError::Refused)?;
+            if let Err(r) = check_export_kind_allowed(&self.m.grants, &self.m.name, kind, shape) {
+                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+                return Err(CallError::Refused(r));
+            }
+            if let Some(fam) = self.m.sys.lookup_family_scoped(kind, ns)
+                && let Err(why) = self.m.sys.check_family_owner(&fam, self.m.scope)
+            {
+                return refused(declared, "publish", RefusalReason::NotOwner, why);
+            }
+        } else {
+            let dir = if is_msg { Dir::Call } else { Dir::Read };
+            let (covered, optional, required) = self.declares(declared, dir);
+            if (flags & FAM_FLAG_DYNAMIC_INSTANCE) != 0 && !covered {
+                let why = format!("dynamic family import `{declared}` is not covered by any declared need or pattern");
+                return refused(declared, dir.name(), RefusalReason::NoGrant, why);
+            }
+            if !self.m.looks_at_family(kind, ns, dir) {
+                if (flags & FAM_FLAG_OPTIONAL) != 0 && optional {
+                    return Ok(false);
+                }
+                let mut r = self.m.refusal_of_family(kind, ns, dir);
+                if self.in_init && required {
+                    self.unmet = Some(Unmet {
+                        key: None,
+                        ..Unmet::slot(&p, dir)
+                    });
+                }
+                r.target = declared.to_string();
+                return Err(CallError::Refused(r));
+            }
+        }
+        if !frees_names && let Err(why) = self.m.sys.check_kind_shape_fp(kind, ns, shape_fp) {
+            let dir = if (flags & FAM_FLAG_WRITABLE) != 0 {
+                "publish"
+            } else {
+                "read"
+            };
+            return refused(declared, dir, RefusalReason::ShapeFingerprintMismatch, why);
+        }
+        Ok(true)
+    }
+
     fn open_family_live(
         &mut self,
         fh: u32,
@@ -4135,45 +4533,15 @@ impl HostState {
         flags: u32,
         shape_fp: u64,
     ) -> Result<(), CallError> {
-        let known_flags = FAM_FLAG_WRITABLE | FAM_FLAG_OPTIONAL | FAM_FLAG_MSG | FAM_FLAG_DYNAMIC_INSTANCE;
-        if (flags & !known_flags) != 0 {
-            return Err(CallError::Refused(Refusal::new(
-                declared_kind,
-                "open",
-                RefusalReason::NoGrant,
-                format!("unknown family open flag bits 0x{flags:x}"),
-            )));
-        }
         if fh == 0 || fh > MAX_WIRE_ID {
             return Err(CallError::InvalidHandle);
         }
-        if declared_kind.is_empty() || declared_kind.len() > MAX_KIND_LEN || ns.len() > MAX_KEY_LEN {
-            self.m.account.inc_refused();
-            return Err(CallError::OutOfMemory);
-        }
-        self.validate_namespace(ns, false)?;
         let writable = (flags & FAM_FLAG_WRITABLE) != 0;
-        let optional = (flags & FAM_FLAG_OPTIONAL) != 0;
         let is_msg = (flags & FAM_FLAG_MSG) != 0;
-        let is_dyn_inst = (flags & FAM_FLAG_DYNAMIC_INSTANCE) != 0;
-
         let resolved_declared = crate::decl::resolve_kind_for_module(declared_kind, &self.m.name);
-        let eff_kind = if writable {
-            resolved_declared.clone()
-        } else {
-            self.m.resolve_imported_kind(&resolved_declared)
-        };
-
+        let eff_kind = self.kind_to_open(&resolved_declared, writable, false);
+        let permitted = self.check_open_family(&eff_kind, &resolved_declared, ns, flags, shape_fp, true)?;
         if writable {
-            if let Err(r) = check_export_kind_allowed(
-                &self.m.grants,
-                &self.m.name,
-                &eff_kind,
-                if is_msg { "request" } else { "state" },
-            ) {
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                return Err(CallError::Refused(r));
-            }
             if self.in_init {
                 self.opened_exports.insert((
                     eff_kind.clone(),
@@ -4181,68 +4549,31 @@ impl HostState {
                     Vec::new(),
                 ));
             }
-        } else {
-            let dir = if is_msg { Dir::Call } else { Dir::Read };
-            if is_dyn_inst {
-                let decl = self.m.decl.read();
-                let covered = decl.exports().iter().any(|e| e.export() == resolved_declared)
-                    || decl
-                        .derived_needs()
-                        .iter()
-                        .any(|n| n.covers_kind(&resolved_declared) && n.dir() == dir.name());
-                drop(decl);
-                if !covered {
-                    self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                    return Err(CallError::Refused(Refusal::new(
-                        &resolved_declared,
-                        dir.name(),
-                        RefusalReason::NoGrant,
-                        format!(
-                            "dynamic family import `{resolved_declared}` is not covered by any declared need or pattern"
-                        ),
-                    )));
-                }
+        } else if (flags & FAM_FLAG_DYNAMIC_INSTANCE) == 0 {
+            let (shape, dir) = if is_msg {
+                ("request", Dir::Call)
             } else {
-                self.record_opened_need(
-                    &resolved_declared,
-                    if is_msg { "request" } else { "family" },
-                    dir.name(),
-                );
-            }
-            let is_own = eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                && !crate::module::RESERVED_SHARED_PREFIXES
-                    .iter()
-                    .any(|&rp| eff_kind.starts_with(&format!("{rp}/")));
-            let decl_allows_optional = optional && {
-                let decl = self.m.decl.read();
-                decl.derived_needs()
-                    .iter()
-                    .any(|n| !n.required() && n.covers_kind(&resolved_declared) && n.dir() == dir.name())
+                ("family", Dir::Read)
             };
-            if !is_own
-                && !decl_allows_optional
-                && let Err(mut r) = self.m.grants.check_any_key_grant(&self.m.name, &eff_kind, &[dir])
-            {
-                self.m.record_perm_refusal(&r);
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                r.target = resolved_declared;
-                return Err(CallError::Refused(r));
-            }
+            self.record_opened_need(&resolved_declared, shape, dir.name());
         }
 
-        let fam = self
-            .m
-            .sys
-            .hold_family_fp(&eff_kind, ns, shape_fp, self.m.scope)
-            .map_err(|msg| {
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                CallError::Refused(Refusal::new(
-                    &resolved_declared,
-                    if writable { "publish" } else { "read" },
-                    RefusalReason::ShapeFingerprintMismatch,
-                    msg,
-                ))
-            })?;
+        let fam = if permitted {
+            self.m
+                .sys
+                .hold_family_fp(&eff_kind, ns, shape_fp, self.m.scope)
+                .map_err(|msg| {
+                    self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+                    CallError::Refused(Refusal::new(
+                        &resolved_declared,
+                        if writable { "publish" } else { "read" },
+                        RefusalReason::ShapeFingerprintMismatch,
+                        msg,
+                    ))
+                })?
+        } else {
+            self.m.sys.inert_family(&eff_kind, ns)
+        };
 
         if writable {
             self.m.sys.claim_family_owner(&fam, self.m.scope).map_err(|s| {
@@ -4253,7 +4584,7 @@ impl HostState {
                 let fc = cost::FAMILY_IDX
                     .saturating_add(eff_kind.len() as i64)
                     .saturating_add(ns.len() as i64);
-                if self.m.budget.reserve(&self.m, fc).is_err() {
+                if self.reserve(fc).is_err() {
                     self.m.account.inc_refused();
                     return Err(CallError::OutOfMemory);
                 }
@@ -4268,23 +4599,11 @@ impl HostState {
         let charge = cost::HANDLE
             .saturating_add(fam.kind.len() as i64)
             .saturating_add(fam.ns.len() as i64);
-        if self.m.budget.reserve(&self.m, charge).is_err() {
+        if self.reserve(charge).is_err() {
             self.m.account.inc_refused();
             return Err(CallError::OutOfMemory);
         }
-        let own = writable
-            || (eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                && !crate::module::RESERVED_SHARED_PREFIXES
-                    .iter()
-                    .any(|&rp| eff_kind.starts_with(&format!("{rp}/"))));
-        let entry = FamilyHandleEntry {
-            fam,
-            declared_kind: resolved_declared,
-            writable,
-            own,
-            is_msg_family: is_msg,
-            charge,
-        };
+        let entry = FamilyHandle::new(fam, resolved_declared, writable, !permitted, shape_fp, is_msg, charge);
         if let Some(prev) = self.family_handles.insert(fh, entry) {
             self.family_handle_bytes -= prev.charge;
             self.m.budget.release(&self.m, prev.charge);
@@ -4294,6 +4613,7 @@ impl HostState {
     }
 }
 
+/// A handle that is opened in this batch: the gate is asked about its name, as about the slot of one that is there.
 struct PlannedHandle {
     declared_kind: String,
     eff_kind: String,
@@ -4311,6 +4631,26 @@ struct PlannedFamily {
     own: bool,
 }
 
+impl PlannedHandle {
+    fn ask_call(&self, m: &ModShared) -> Result<Option<Used>, CallError> {
+        if self.shape != SHAPE_REQUEST {
+            return Err(CallError::InvalidHandle);
+        }
+        if self.own {
+            return Ok(None);
+        }
+        let slot = m.sys.lookup_ns(&self.eff_kind, &self.ns, &self.key);
+        let place = Place {
+            core: slot.as_deref(),
+            ..Place::named(&self.eff_kind, &self.ns, &self.key)
+        };
+        m.ask(&place, Dir::Call).map_err(|mut r| {
+            r.target.clone_from(&self.declared_kind);
+            CallError::Refused(r)
+        })
+    }
+}
+
 struct Phase1SpawnCtx<'a> {
     is_init_ctx: bool,
     planned_handles: &'a HashMap<u32, PlannedHandle>,
@@ -4326,7 +4666,9 @@ struct Phase2BatchState {
     has_setup_ops: bool,
     remaining_setup_ops: usize,
     need_atomic_direct: bool,
-    turn_direct_queue: HashMap<u32, VecDeque<bool>>,
+    turns: Turns,
+    /// By op, in order, with its price: what it takes of the memory of the batch, or gives back (less than nothing).
+    found: VecDeque<(Found, i64)>,
     ready_to_commit_turns: Vec<(u32, PendingTurn)>,
     touched_pending: BTreeSet<u32>,
     spawned_actors: Vec<u32>,
@@ -4407,30 +4749,23 @@ impl HostState {
         pctx: &mut Phase1SpawnCtx<'_>,
     ) -> Result<(), CallError> {
         if let Some(hd) = self.handle(req_handle) {
-            if !hd.own {
-                return Err(CallError::Refused(Refusal::new(
-                    &hd.declared_kind,
-                    "serve",
-                    RefusalReason::NoGrant,
-                    "cannot serve a request slot owned by another module",
-                )));
-            }
-            if !matches!(hd.erased, Erased::Req(_)) {
+            let open = self.m.ask_handle(hd, Dir::Serve).map_err(CallError::Refused)?;
+            if open.req().is_none() {
                 return Err(CallError::InvalidHandle);
             }
-            if let Some(other) = self.slot_live_producer(&hd.core, pctx.released_host_actors) {
+            if let Some(other) = self.slot_live_producer(open.core(), pctx.released_host_actors) {
                 return Err(CallError::Failed(format!(
                     "{} already has a producer (actor {other})",
-                    hd.core.label()
+                    hd.label()
                 )));
             }
-            let skey = (hd.core.kind.to_string(), hd.core.family_ns.clone(), hd.core.key.clone());
+            let skey = (hd.kind.clone(), hd.ns().to_vec(), hd.key().to_vec());
             if let Some(&prev_aid) = pctx.planned_slot_producers.get(&skey)
                 && prev_aid != actor_id
             {
                 return Err(CallError::Failed(format!(
                     "{} already has a producer (planned actor {prev_aid})",
-                    hd.core.label()
+                    hd.label()
                 )));
             }
             pctx.planned_slot_producers.insert(skey, actor_id);
@@ -4477,6 +4812,7 @@ impl HostState {
         spec: &SpawnSpecV2,
         pctx: &mut Phase1SpawnCtx<'_>,
     ) -> Result<(i64, Vec<u32>), CallError> {
+        let charge = self.check_spec(spec)?;
         for t in &spec.triggers {
             if !t.optional && (t.shape == "state" || t.shape == "family") {
                 let rk = if !t.kind.is_empty() {
@@ -4557,15 +4893,8 @@ impl HostState {
             }
             if out_spec.shape == "family" {
                 if let Some(fe) = self.family_handle(out_spec.handle) {
-                    if !fe.writable {
-                        return Err(CallError::Refused(Refusal::new(
-                            &fe.declared_kind,
-                            "family_write",
-                            RefusalReason::NotOwner,
-                            "cannot claim writer ownership on a read-only family handle",
-                        )));
-                    }
-                    if let Err(s) = self.check_family_writer_claimable(&fe.fam, pctx.released_host_actors) {
+                    let fam = self.m.ask_family_write(fe).map_err(CallError::Refused)?;
+                    if let Err(s) = self.check_family_writer_claimable(&fam, pctx.released_host_actors) {
                         return Err(CallError::Refused(Refusal::new(
                             &fe.declared_kind,
                             "publish",
@@ -4573,7 +4902,7 @@ impl HostState {
                             s,
                         )));
                     }
-                    let fkey = (fe.fam.kind.to_string(), fe.fam.ns.clone());
+                    let fkey = (fam.kind.to_string(), fam.ns.clone());
                     if let Some(&prev_aid) = pctx.planned_family_writers.get(&fkey)
                         && prev_aid != actor_id
                     {
@@ -4583,7 +4912,7 @@ impl HostState {
                             RefusalReason::NotOwner,
                             format!(
                                 "family `{}` already has a writer actor (planned actor {prev_aid})",
-                                fe.fam.kind
+                                fam.kind
                             ),
                         )));
                     }
@@ -4636,23 +4965,16 @@ impl HostState {
                     return Err(CallError::InvalidHandle);
                 }
             } else if let Some(hd) = self.handle(out_spec.handle) {
-                if !hd.own {
+                let open = self.m.ask_handle(hd, write_dir(hd.shape)).map_err(CallError::Refused)?;
+                if let Some(other) = self.slot_live_producer(open.core(), pctx.released_host_actors) {
                     return Err(CallError::Refused(Refusal::new(
                         &hd.declared_kind,
                         "publish",
                         RefusalReason::NotOwner,
-                        "cannot produce on a slot owned by another module",
+                        format!("{} already has a producer (actor {other})", hd.label()),
                     )));
                 }
-                if let Some(other) = self.slot_live_producer(&hd.core, pctx.released_host_actors) {
-                    return Err(CallError::Refused(Refusal::new(
-                        &hd.declared_kind,
-                        "publish",
-                        RefusalReason::NotOwner,
-                        format!("{} already has a producer (actor {other})", hd.core.label()),
-                    )));
-                }
-                let skey = (hd.core.kind.to_string(), hd.core.family_ns.clone(), hd.core.key.clone());
+                let skey = (hd.kind.clone(), hd.ns().to_vec(), hd.key().to_vec());
                 if let Some(&prev_aid) = pctx.planned_slot_producers.get(&skey)
                     && prev_aid != actor_id
                 {
@@ -4660,7 +4982,7 @@ impl HostState {
                         &hd.declared_kind,
                         "publish",
                         RefusalReason::NotOwner,
-                        format!("{} already has a producer (planned actor {prev_aid})", hd.core.label()),
+                        format!("{} already has a producer (planned actor {prev_aid})", hd.label()),
                     )));
                 }
                 pctx.planned_slot_producers.insert(skey, actor_id);
@@ -4703,40 +5025,26 @@ impl HostState {
         if spec.mode == SPAWN_MODE_FAMILY {
             if spec.family_handle != 0 {
                 let fam_meta = if let Some(fe) = self.family_handle(spec.family_handle) {
-                    Some((fe.fam.kind.to_string(), fe.declared_kind.clone(), fe.own))
+                    Some((fe.kind().to_string(), fe.ns().to_vec(), fe.declared_kind.clone()))
                 } else {
                     pctx.planned_families
                         .get(&spec.family_handle)
-                        .map(|pf| (pf.eff_kind.clone(), pf.declared_kind.clone(), pf.own))
+                        .map(|pf| (pf.eff_kind.clone(), pf.ns.clone(), pf.declared_kind.clone()))
                 };
-                let Some((eff_kind, declared_kind, own)) = fam_meta else {
+                let Some((eff_kind, ns, declared_kind)) = fam_meta else {
                     return Err(CallError::InvalidHandle);
                 };
-                if !own
-                    && let Err(mut r) =
-                        self.m
-                            .grants
-                            .check_any_key_grant(&self.m.name, &eff_kind, &[Dir::Read, Dir::Subscribe])
-                {
-                    self.m.record_perm_refusal(&r);
-                    r.target = declared_kind;
-                    return Err(CallError::Refused(r));
-                }
+                self.m
+                    .ask_any_row(&eff_kind, &ns, &[Dir::Read, Dir::Subscribe])
+                    .map_err(|mut r| {
+                        r.target = declared_kind;
+                        CallError::Refused(r)
+                    })?;
             } else {
                 let eff_kind = self.m.resolve_imported_kind(&spec.family_kind);
-                let is_own = eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                    && !crate::module::RESERVED_SHARED_PREFIXES
-                        .iter()
-                        .any(|&rp| eff_kind.starts_with(&format!("{rp}/")));
-                if !is_own
-                    && let Err(r) =
-                        self.m
-                            .grants
-                            .check_any_key_grant(&self.m.name, &eff_kind, &[Dir::Read, Dir::Subscribe])
-                {
-                    self.m.record_perm_refusal(&r);
-                    return Err(CallError::Refused(r));
-                }
+                self.m
+                    .ask_any_row(&eff_kind, &[], &[Dir::Read, Dir::Subscribe])
+                    .map_err(CallError::Refused)?;
             }
         } else if spec.mode == SPAWN_MODE_GROUP {
             for t in &spec.triggers {
@@ -4761,8 +5069,27 @@ impl HostState {
             }
         }
 
-        let charge = cost::ACTOR.saturating_add(spec.name.len() as i64);
-        Ok((charge, spec.declared_send_targets.clone()))
+        let targets = spec.declared_send_targets.clone();
+        let distinct = targets.iter().collect::<HashSet<_>>().len() as i64;
+        Ok((
+            charge.saturating_add(distinct.saturating_mul(cost::EVENT_ITEM)),
+            targets,
+        ))
+    }
+
+    /// Remove a slot of the module's own, with what it was charged for.
+    fn remove_own_slot(&mut self, hd: &Handle, why: &str) {
+        if !hd.remove(&self.m, why) {
+            return;
+        }
+        let id = hd.id();
+        self.m.exports.lock().retain(|x| x.id != id);
+        let slot = self.m.slot_charged.lock().remove(&id);
+        let value = self.m.published_charged.lock().remove(&id);
+        let charged = [self.inst_slot_charged.remove(&id), slot, value];
+        for sc in charged.into_iter().flatten() {
+            self.m.budget.release(&self.m, sc);
+        }
     }
 
     fn rollback_outbox_phase2(&mut self, p2: &mut Phase2BatchState) {
@@ -4796,21 +5123,8 @@ impl HostState {
                 self.handle_bytes -= hd.charge;
                 self.m.budget.release(&self.m, hd.charge);
                 self.m.health.live_handles.fetch_sub(1, Ordering::Relaxed);
-                if created_owned_slot && hd.own {
-                    self.m.sys.remove_slot(&hd.core, "rolled back failed outbox");
-                    {
-                        let mut ex = self.m.exports.lock();
-                        ex.retain(|x| !Arc::ptr_eq(x, &hd.core));
-                    }
-                    if let Some(sc) = self.inst_slot_charged.remove(&hd.core.id) {
-                        self.m.budget.release(&self.m, sc);
-                    }
-                    if let Some(sc) = self.m.slot_charged.lock().remove(&hd.core.id) {
-                        self.m.budget.release(&self.m, sc);
-                    }
-                    if let Some(pc) = self.m.published_charged.lock().remove(&hd.core.id) {
-                        self.m.budget.release(&self.m, pc);
-                    }
+                if created_owned_slot {
+                    self.remove_own_slot(&hd, "rolled back failed outbox");
                 }
             }
         }
@@ -4820,13 +5134,14 @@ impl HostState {
                 self.family_handle_bytes -= fe.charge;
                 self.m.budget.release(&self.m, fe.charge);
                 if newly_claimed_writable {
-                    if let Some(fc) = self.m.owned_families.lock().remove(&fe.fam.id) {
+                    let fc = self.m.owned_families.lock().remove(&fe.id());
+                    if let Some(fc) = fc {
                         self.m.budget.release(&self.m, fc);
                     }
-                    self.m.sys.prune_owned_family(&fe.fam, self.m.scope);
+                    fe.release(&self.m, true);
                 }
-                if !self.family_handles.values().any(|other| other.fam.id == fe.fam.id) {
-                    self.m.sys.release_family(&fe.fam, self.m.scope);
+                if !self.family_handles.values().any(|other| other.id() == fe.id()) {
+                    fe.let_go(&self.m);
                 }
             }
         }
@@ -4840,14 +5155,38 @@ impl HostState {
         }
     }
 
-    /// Two-phase atomic `Outbox` validator and applier.
+    /// Everything in a batch is done, or nothing.
     ///
-    /// Phase 1 validates every structural and buffered write op in `outbox_bytes` (including
-    /// `SpawnActor`/`SpawnTimer` ownership and grants, batch-spawned actor turn completion, and
-    /// cumulative memory budget) before mutating any live state, family, event, mailbox, or timer.
-    /// Phase 2 stages writes whenever setup/spawn ops appear in the batch and rolls back cleanly
-    /// if any Phase 2 setup op fails so no partial writes become visible.
+    /// The first look ([`Self::check_outbox`]) goes over all of it and changes nothing that anybody sees: names, permissions,
+    /// owners, limits, sizes; a message takes its place in the queue, and the memory for the whole batch is reserved. Uses are
+    /// counted against rate limits there too, each when nothing else of its op can be refused, and taken back if the batch is.
+    /// The second ([`Self::apply_outbox_phase2`]) carries out what the first found. Nothing can be refused there any more, except
+    /// that something is opened or spawned and somebody else was faster: then all writes of the batch are staged, and undone.
     pub(crate) fn apply_outbox(&mut self, outbox_bytes: &[u8], ctx: EntryContext) -> Result<(), BatchRefusal> {
+        let mut used = Vec::new();
+        self.batch_uses.clear();
+        let applied = match self.check_outbox(outbox_bytes, ctx, &mut used) {
+            Ok(None) => return Ok(()),
+            Ok(Some(mut p2)) => self.apply_checked(outbox_bytes, ctx, &mut p2),
+            Err(refusal) => Err(refusal),
+        };
+        *self.price.get_mut() = UNPRICED;
+        let over = std::mem::take(self.credit.get_mut());
+        self.m.budget.release(&self.m, over);
+        used.append(&mut self.batch_uses);
+        if applied.is_err() {
+            self.m.grants.take_back(&self.m.name, used);
+        }
+        applied
+    }
+
+    /// The first look at a batch: `None` if there is nothing in it.
+    fn check_outbox(
+        &mut self,
+        outbox_bytes: &[u8],
+        ctx: EntryContext,
+        used: &mut Vec<Used>,
+    ) -> Result<Option<Phase2BatchState>, BatchRefusal> {
         self.reported_decode_fail_this_call = false;
         let ob_len = outbox_bytes.len() as u64;
         self.m.boundary.bytes_out.fetch_add(ob_len, Ordering::Relaxed);
@@ -4895,12 +5234,20 @@ impl HostState {
                 }
             }
             self.release_entry_send_places(true);
-            return Ok(());
+            return Ok(None);
         }
 
-        // Phase 1: read-only validation scan over `OutboxIter`.
-        let mut stopped_in_batch: Vec<u32> = Vec::new();
+        let mut stopped_in_batch: HashSet<u32> = HashSet::new();
         let mut setup_op_count: usize = 0;
+        // Slots are taken away here, so what is there now says nothing about what may be opened.
+        let mut frees_names = false;
+        let (mut ops, mut writes) = (0, 0);
+        let mut turns = Turns {
+            at_once: false,
+            set_up: ctx != EntryContext::Init && !self.in_init,
+            ending: HashMap::new(),
+        };
+        let mut open_turns: HashSet<u32> = self.pending_turns.keys().copied().collect();
         {
             let mut pre = OutboxIter::new(outbox_bytes).map_err(|e| BatchRefusal {
                 err: CallError::Decode(e.0),
@@ -4910,11 +5257,10 @@ impl HostState {
                 err: CallError::Decode(e.0),
                 affected_actor: default_actor,
             })? {
+                ops += 1;
                 match op {
                     OpRef::StopActor { actor_id } => {
-                        if !stopped_in_batch.contains(&actor_id) {
-                            stopped_in_batch.push(actor_id);
-                        }
+                        stopped_in_batch.insert(actor_id);
                     }
                     OpRef::OpenSlot { .. }
                     | OpRef::OpenFamily { .. }
@@ -4923,11 +5269,36 @@ impl HostState {
                     | OpRef::SpawnTimer { .. } => {
                         setup_op_count = setup_op_count.saturating_add(1);
                     }
+                    OpRef::RemoveSlot { .. } => frees_names = true,
+                    OpRef::Publish { .. } | OpRef::FamilyPut { .. } | OpRef::FamilyRemove { .. } => writes += 1,
+                    OpRef::Call { actor_id, .. }
+                    | OpRef::SendAsync { actor_id, .. }
+                    | OpRef::FamilyRead { actor_id, .. }
+                    | OpRef::Sleep { actor_id, .. }
+                    | OpRef::RandomBytes { actor_id, .. }
+                    | OpRef::RawProbe { actor_id, .. } => {
+                        open_turns.insert(actor_id);
+                    }
+                    OpRef::ActorTurnDone { actor_id, committed } => {
+                        // What was staged before, or while it waited, goes with it.
+                        let direct = !open_turns.remove(&actor_id) && committed;
+                        turns.ending.entry(actor_id).or_default().push_back(direct);
+                    }
                     _ => {}
                 }
             }
         }
         let has_setup_ops = setup_op_count > 0;
+        turns.at_once = !has_setup_ops;
+        let second = turns.clone();
+        let mut found: VecDeque<(Found, i64)> = VecDeque::with_capacity(ops);
+        // What the values cost that this batch has written so far. Only if there is more than one write to it.
+        let follow = turns.at_once && writes + usize::from(!self.pending_turns.is_empty()) > 1;
+        let mut written: HashMap<Written<'_>, i64> = HashMap::new();
+        let mut staged_here: HashMap<u32, Vec<(Written<'_>, i64)>> = HashMap::new();
+        let mut ended_here: HashSet<u32> = HashSet::new();
+        // Slots that the batch takes away: what it writes to them afterwards goes nowhere.
+        let mut taken_away: HashSet<u64> = HashSet::new();
 
         let mut iter1 = OutboxIter::new(outbox_bytes).map_err(|e| BatchRefusal {
             err: CallError::Decode(e.0),
@@ -4938,13 +5309,17 @@ impl HostState {
         let mut planned_families: HashMap<u32, PlannedFamily> = HashMap::new();
         let mut planned_windows: HashMap<u32, (u32, String, bool)> = HashMap::new();
         let mut planned_actors: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut planned_send_counts: HashMap<(u32, u32), u32> = HashMap::new();
+        let (mut new_handles, mut new_families) = (0, 0);
+        let mut new_windows: HashSet<u32> = HashSet::new();
+        let mut new_patterns: HashSet<u32> = HashSet::new();
+        let mut new_targets: HashSet<(u32, u32)> = HashSet::new();
+        let mut new_timers: HashSet<&str> = HashSet::new();
+        // The actors whose turn is opened in this batch, which has its price.
+        let mut staging: HashSet<u32> = self.pending_turns.keys().copied().collect();
         let mut planned_slot_producers: HashMap<(String, Vec<u8>, Vec<u8>), u32> = HashMap::new();
         let mut planned_family_writers: HashMap<(String, Vec<u8>), u32> = HashMap::new();
         let mut released_host_actors: HashSet<u64> = HashSet::new();
         let mut planned_pass_handles: HashSet<u32> = HashSet::new();
-        let mut sim_pending: HashSet<u32> = self.pending_turns.keys().copied().collect();
-        let mut turn_direct_queue: HashMap<u32, VecDeque<bool>> = HashMap::new();
         let mut cancelled_cids: Vec<u64> = Vec::new();
         let mut batch_call_owners: Vec<(u64, u32)> = Vec::new();
         let mut sim_outbound_for_default: usize = default_actor.map_or(0, |aid| {
@@ -4959,10 +5334,19 @@ impl HostState {
         let mut saw_reply_for_run_token = false;
         let mut saw_halt_failed = false;
         let mut any_staged_commit = false;
+        // What the batch takes up to here, less what it gave back; the most that it was; and what it was before this op.
         let mut batch_extra_budget: i64 = 0;
+        let mut most: i64 = 0;
+        let mut before: i64 = 0;
+        // Ops that ask for memory of their own, and how much.
+        let mut asks: Vec<(usize, i64)> = Vec::new();
         let mut total_state_fam_ops: u32 = 0;
         let mut has_send_or_emit = false;
 
+        let refuse = |err: CallError| BatchRefusal {
+            err,
+            affected_actor: default_actor,
+        };
         let check_write_actor = |actor_id: u32, planned_actors: &HashMap<u32, Vec<u32>>| -> Result<(), BatchRefusal> {
             if actor_id == 0 {
                 if is_init_ctx {
@@ -4987,6 +5371,12 @@ impl HostState {
             err: CallError::Decode(e.0),
             affected_actor: default_actor,
         })? {
+            if let Some((_, price)) = found.back_mut() {
+                *price = batch_extra_budget - before;
+            }
+            before = batch_extra_budget;
+            most = most.max(before);
+            found.push_back((Found::Nothing, 0));
             if is_stop_ctx {
                 let stop_allowed = match op {
                     OpRef::NamedTimerCancel {
@@ -5023,13 +5413,13 @@ impl HostState {
                     ns,
                     key,
                     flags,
-                    ..
+                    shape_fp,
                 } => {
                     let known = OPEN_FLAG_DECLARE | OPEN_FLAG_PRIVATE | OPEN_FLAG_OPTIONAL | OPEN_FLAG_DYNAMIC_INSTANCE;
                     if (flags & !known) != 0 {
                         return Err(BatchRefusal {
                             err: CallError::Refused(Refusal::new(
-                                kind,
+                                cut(kind, MAX_KIND_LEN),
                                 "open",
                                 RefusalReason::NoGrant,
                                 format!("unknown slot open flag bits 0x{flags:x}"),
@@ -5051,24 +5441,31 @@ impl HostState {
                         });
                     }
                     let is_priv = (flags & OPEN_FLAG_PRIVATE) != 0;
-                    if let Err(e) = self.validate_namespace(ns, is_priv) {
+                    let eff_ns = self.effective_ns(ns, is_priv);
+                    if let Err(r) = self.m.may_name(&Place::named(kind, &eff_ns, key), Dir::Read) {
                         return Err(BatchRefusal {
-                            err: e,
+                            err: CallError::Refused(r),
                             affected_actor: default_actor,
                         });
                     }
                     let own = (flags & OPEN_FLAG_DECLARE) != 0 || is_priv;
                     let resolved = crate::decl::resolve_kind_for_module(kind, &self.m.name);
-                    let eff = if own {
-                        resolved.clone()
-                    } else {
-                        self.m.resolve_imported_kind(&resolved)
-                    };
-                    let eff_ns = if is_priv && ns.first() != Some(&0xFE) {
-                        funga_stroma_core::system::private_module_ns(self.m.id)
-                    } else {
-                        ns.to_vec()
-                    };
+                    let eff = self.kind_to_open(&resolved, own, is_priv);
+                    let place = Place::named(&eff, &eff_ns, key);
+                    let permitted = self
+                        .check_open_slot(&place, &resolved, shape, flags, shape_fp, frees_names)
+                        .map_err(refuse)?;
+                    if !self.handles.contains_key(&handle) && !planned_handles.contains_key(&handle) {
+                        new_handles += 1;
+                        if self.handles.len() + new_handles > self.m.caps.max_handles {
+                            self.m.account.inc_refused();
+                            return Err(refuse(CallError::Full));
+                        }
+                    }
+                    if !permitted || frees_names || self.m.sys.lookup_ns(&eff, &eff_ns, key).is_none() {
+                        batch_extra_budget =
+                            batch_extra_budget.saturating_add(slot_alloc_cost(eff.len(), eff_ns.len(), key.len()));
+                    }
                     batch_extra_budget = batch_extra_budget
                         .saturating_add(cost::HANDLE)
                         .saturating_add(eff.len() as i64);
@@ -5085,13 +5482,17 @@ impl HostState {
                     );
                 }
                 OpRef::OpenFamily {
-                    fh, kind, ns, flags, ..
+                    fh,
+                    kind,
+                    ns,
+                    flags,
+                    shape_fp,
                 } => {
                     let known = FAM_FLAG_WRITABLE | FAM_FLAG_OPTIONAL | FAM_FLAG_MSG | FAM_FLAG_DYNAMIC_INSTANCE;
                     if (flags & !known) != 0 {
                         return Err(BatchRefusal {
                             err: CallError::Refused(Refusal::new(
-                                kind,
+                                cut(kind, MAX_KIND_LEN),
                                 "open",
                                 RefusalReason::NoGrant,
                                 format!("unknown family open flag bits 0x{flags:x}"),
@@ -5111,9 +5512,9 @@ impl HostState {
                             affected_actor: default_actor,
                         });
                     }
-                    if let Err(e) = self.validate_namespace(ns, false) {
+                    if let Err(r) = self.m.may_name(&Place::named(kind, ns, &[]), Dir::Read) {
                         return Err(BatchRefusal {
-                            err: e,
+                            err: CallError::Refused(r),
                             affected_actor: default_actor,
                         });
                     }
@@ -5124,14 +5525,23 @@ impl HostState {
                     } else {
                         self.m.resolve_imported_kind(&resolved)
                     };
-                    let own = writable
-                        || (eff.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                            && !crate::module::RESERVED_SHARED_PREFIXES
-                                .iter()
-                                .any(|&rp| eff.starts_with(&format!("{rp}/"))));
-                    batch_extra_budget = batch_extra_budget
-                        .saturating_add(cost::HANDLE)
-                        .saturating_add(eff.len() as i64);
+                    let own = writable || self.m.name_is_own(&eff);
+                    self.check_open_family(&eff, &resolved, ns, flags, shape_fp, frees_names)
+                        .map_err(refuse)?;
+                    if !self.family_handles.contains_key(&fh) && !planned_families.contains_key(&fh) {
+                        new_families += 1;
+                        if self.family_handles.len() + new_families > self.m.caps.max_family_handles {
+                            self.m.account.inc_refused();
+                            return Err(refuse(CallError::Full));
+                        }
+                    }
+                    let name = (eff.len() + ns.len()) as i64;
+                    let there = self.m.sys.lookup_family_scoped(&eff, ns);
+                    let owned = there.is_some_and(|f| self.m.owned_families.lock().contains_key(&f.id));
+                    if writable && !owned {
+                        batch_extra_budget = batch_extra_budget.saturating_add(cost::FAMILY_IDX).saturating_add(name);
+                    }
+                    batch_extra_budget = batch_extra_budget.saturating_add(cost::HANDLE).saturating_add(name);
                     planned_families.insert(
                         fh,
                         PlannedFamily {
@@ -5157,12 +5567,13 @@ impl HostState {
                             affected_actor: default_actor,
                         });
                     }
-                    let (declared_kind, eff_kind, ns, own) = if let Some(fe) = self.family_handle(fh) {
+                    let live = self.family_handle(fh).filter(|_| !planned_families.contains_key(&fh));
+                    let (declared_kind, eff_kind, ns, own) = if let Some(fe) = live {
                         (
                             fe.declared_kind.clone(),
-                            fe.fam.kind.to_string(),
-                            fe.fam.ns.clone(),
-                            fe.own,
+                            fe.kind().to_string(),
+                            fe.ns().to_vec(),
+                            fe.writable || self.m.owns_family_of(fe),
                         )
                     } else if let Some(pf) = planned_families.get(&fh) {
                         (pf.declared_kind.clone(), pf.eff_kind.clone(), pf.ns.clone(), pf.own)
@@ -5171,6 +5582,18 @@ impl HostState {
                         let eff = self.m.resolve_imported_kind(&rk);
                         (rk, eff, Vec::new(), false)
                     };
+                    // What cannot be opened leaves the module without the handle, and does not refuse the batch.
+                    if !self.handles.contains_key(&handle) && !planned_handles.contains_key(&handle) {
+                        new_handles += 1;
+                    }
+                    let place = Place::named(&eff_kind, &ns, key);
+                    if frees_names
+                        || self.m.sys.lookup_ns(&eff_kind, &ns, key).is_none()
+                        || !(own || self.m.looks(&place, shape_dir(shape_name(shape))))
+                    {
+                        batch_extra_budget =
+                            batch_extra_budget.saturating_add(slot_alloc_cost(eff_kind.len(), ns.len(), key.len()));
+                    }
                     batch_extra_budget = batch_extra_budget
                         .saturating_add(cost::HANDLE)
                         .saturating_add(eff_kind.len() as i64);
@@ -5191,23 +5614,80 @@ impl HostState {
                     fh,
                     kind,
                     optional,
+                    limit,
+                    ref range,
                     ..
                 } => {
+                    let max = self.m.caps.max_window_rows;
+                    if kind.len() > MAX_KIND_LEN || range.size() > 2 * MAX_KEY_LEN + 16 || limit > max {
+                        self.m.account.inc_refused();
+                        return Err(BatchRefusal {
+                            err: CallError::Failed(format!(
+                                "a window over `{}` may hold up to {max} rows, not {limit}",
+                                cut(kind, MAX_KIND_LEN)
+                            )),
+                            affected_actor: default_actor,
+                        });
+                    }
                     if window_id > 0 && window_id <= MAX_WIRE_ID {
+                        if !self.windows.contains_key(&window_id) && new_windows.insert(window_id) {
+                            let there = self.windows.len() + new_windows.len();
+                            if there > self.m.caps.max_windows {
+                                self.m.account.inc_refused();
+                                return Err(refuse(CallError::Full));
+                            }
+                        }
                         let resolved_declared = crate::decl::resolve_kind_for_module(kind, &self.m.name);
+                        let (kind_len, ns_len) = match (self.family_handle(fh), planned_families.get(&fh)) {
+                            (_, Some(pf)) => (pf.eff_kind.len(), pf.ns.len()),
+                            (Some(fe), None) => (fe.kind().len(), fe.ns().len()),
+                            (None, None) => (self.m.resolve_imported_kind(&resolved_declared).len(), 1),
+                        };
+                        batch_extra_budget = batch_extra_budget
+                            .saturating_add(cost::SUBSCRIPTION)
+                            .saturating_add((kind_len + ns_len + range.size()) as i64);
                         planned_windows.insert(window_id, (fh, resolved_declared, optional));
                     }
                 }
+                OpRef::RegisterPattern {
+                    pattern_id,
+                    pattern,
+                    suffix_kind,
+                    dir,
+                    ..
+                } => {
+                    if Dir::parse(dir).is_none() || pattern_id == 0 || pattern_id > MAX_WIRE_ID {
+                        continue;
+                    }
+                    if pattern.len() > MAX_KIND_LEN || suffix_kind.len() > MAX_KIND_LEN {
+                        self.m.account.inc_refused();
+                        return Err(refuse(CallError::OutOfMemory));
+                    }
+                    if !self.patterns.contains_key(&pattern_id) && new_patterns.insert(pattern_id) {
+                        let there = self.patterns.len() + new_patterns.len();
+                        if there > self.m.caps.max_patterns {
+                            self.m.account.inc_refused();
+                            return Err(refuse(CallError::Full));
+                        }
+                    }
+                    batch_extra_budget = batch_extra_budget
+                        .saturating_add(cost::SUBSCRIPTION)
+                        .saturating_add((pattern.len() + suffix_kind.len()) as i64);
+                }
                 OpRef::PassWatchers { raw_u32_le } => {
+                    if raw_u32_le.len() / 4 > self.m.caps.max_handles {
+                        self.m.account.inc_refused();
+                        return Err(refuse(CallError::Full));
+                    }
                     for chunk in raw_u32_le.as_chunks::<4>().0 {
                         let wid = u32::from_le_bytes(*chunk);
                         if wid == 0 {
                             continue;
                         }
                         if let Some(hd) = self.handle(wid) {
-                            if hd.own
-                                && hd.shape == "state"
-                                && self.slot_live_producer(&hd.core, &released_host_actors).is_none()
+                            if hd.shape == "state"
+                                && let Some(open) = self.m.look_handle(hd, Dir::Publish)
+                                && self.slot_live_producer(open.core(), &released_host_actors).is_none()
                             {
                                 planned_pass_handles.insert(wid);
                             }
@@ -5240,6 +5720,11 @@ impl HostState {
                             affected_actor: default_actor,
                         });
                     }
+                    let there = self.actors.len().saturating_sub(released_host_actors.len()) + planned_actors.len();
+                    if there >= self.m.caps.max_actors {
+                        self.m.account.inc_refused();
+                        return Err(refuse(CallError::Full));
+                    }
                     let spec = SpawnSpecV2::from_bytes(spec_bytes).map_err(|e| BatchRefusal {
                         err: CallError::Decode(e.0),
                         affected_actor: default_actor,
@@ -5263,7 +5748,11 @@ impl HostState {
                     planned_actors.insert(actor_id, targets);
                 }
                 OpRef::SpawnTimer {
-                    actor_id, handle, msg, ..
+                    actor_id,
+                    handle,
+                    msg,
+                    delay_ms,
+                    ..
                 } => {
                     let already_alive = self
                         .actor_by_idx(actor_id)
@@ -5285,56 +5774,14 @@ impl HostState {
                             affected_actor: default_actor,
                         });
                     }
-                    if let Err(e) = self.check_service_live("core/Now@1") {
-                        return Err(BatchRefusal {
-                            err: e,
-                            affected_actor: default_actor,
-                        });
+                    let there = self.actors.len().saturating_sub(released_host_actors.len()) + planned_actors.len();
+                    if there >= self.m.caps.max_actors {
+                        self.m.account.inc_refused();
+                        return Err(refuse(CallError::Full));
                     }
-                    if let Some(hd) = self.handle(handle).cloned() {
-                        if !hd.own {
-                            let now_ns = self.m.sys.rt.now().0;
-                            if let Err(mut r) =
-                                self.m
-                                    .grants
-                                    .allowed_key_ns(&self.m.name, &hd.kind, &hd.core.key, Dir::Call, now_ns)
-                            {
-                                self.m.record_perm_refusal(&r);
-                                r.target = hd.declared_kind;
-                                return Err(BatchRefusal {
-                                    err: CallError::Refused(r),
-                                    affected_actor: default_actor,
-                                });
-                            }
-                        }
-                    } else if let Some(ph) = planned_handles.get(&handle) {
-                        if ph.shape != SHAPE_REQUEST {
-                            return Err(BatchRefusal {
-                                err: CallError::InvalidHandle,
-                                affected_actor: default_actor,
-                            });
-                        }
-                        if !ph.own {
-                            let now_ns = self.m.sys.rt.now().0;
-                            if let Err(mut r) =
-                                self.m
-                                    .grants
-                                    .allowed_key_ns(&self.m.name, &ph.eff_kind, &ph.key, Dir::Call, now_ns)
-                            {
-                                self.m.record_perm_refusal(&r);
-                                r.target = ph.declared_kind.clone();
-                                return Err(BatchRefusal {
-                                    err: CallError::Refused(r),
-                                    affected_actor: default_actor,
-                                });
-                            }
-                        }
-                    } else {
-                        return Err(BatchRefusal {
-                            err: CallError::InvalidHandle,
-                            affected_actor: default_actor,
-                        });
-                    }
+                    self.check_delay(delay_ms).map_err(refuse)?;
+                    let planned = planned_handles.get(&handle);
+                    used.extend(self.ask_timer(handle, planned).map_err(refuse)?);
                     batch_extra_budget = batch_extra_budget
                         .saturating_add(cost::ACTOR)
                         .saturating_add(cost::TIMER)
@@ -5353,6 +5800,14 @@ impl HostState {
                         });
                     }
                     self.collect_actor_subtree_host_ids(actor_id, &mut released_host_actors);
+                    // What was open of its turns, and of its children's, is undone.
+                    staging.clear();
+                    if let Some(ga) = default_actor.and_then(|aid| self.actor_by_idx(aid))
+                        && released_host_actors.contains(&ga.rec.id)
+                    {
+                        staged_here.remove(&ga.idx);
+                        ended_here.insert(ga.idx);
+                    }
                     if default_actor != Some(actor_id) {
                         planned_actors.remove(&actor_id);
                         extra_uncommitted_actors.remove(&actor_id);
@@ -5360,7 +5815,31 @@ impl HostState {
                         planned_family_writers.retain(|_, &mut aid| aid != actor_id);
                     }
                 }
+                OpRef::RemoveSlot { handle } => {
+                    taken_away.extend(self.handle(handle).filter(|hd| hd.declared()).map(Handle::id));
+                }
                 OpRef::DeclareSendTarget { actor_id, handle } => {
+                    if self.handle(handle).is_none() && !planned_handles.contains_key(&handle) {
+                        return Err(refuse(CallError::InvalidHandle));
+                    }
+                    let declared = match self.actor_by_idx(actor_id) {
+                        _ if actor_id == 0 => Some(&self.pass_declared_targets),
+                        Some(ga) if ga.alive => Some(&ga.declared_targets),
+                        _ => None,
+                    };
+                    let planned = planned_actors.get(&actor_id).is_some_and(|t| t.contains(&handle));
+                    if !planned
+                        && declared.is_none_or(|d| !d.contains_key(&handle))
+                        && new_targets.insert((actor_id, handle))
+                    {
+                        let there = declared.map_or(0, BTreeMap::len);
+                        let more = new_targets.iter().filter(|(a, _)| *a == actor_id).count();
+                        if there + more > self.m.caps.max_declared_targets_per_actor {
+                            self.m.account.inc_refused();
+                            return Err(refuse(CallError::Full));
+                        }
+                        batch_extra_budget = batch_extra_budget.saturating_add(cost::EVENT_ITEM);
+                    }
                     if actor_id == 0 {
                         if !is_init_ctx {
                             return Err(BatchRefusal {
@@ -5369,6 +5848,13 @@ impl HostState {
                             });
                         }
                     } else if let Some(targets) = planned_actors.get_mut(&actor_id) {
+                        if targets.len() >= self.m.caps.max_declared_targets_per_actor {
+                            self.m.account.inc_refused();
+                            return Err(BatchRefusal {
+                                err: CallError::Full,
+                                affected_actor: default_actor,
+                            });
+                        }
                         if !targets.contains(&handle) {
                             targets.push(handle);
                         }
@@ -5400,22 +5886,19 @@ impl HostState {
                             affected_actor: aff,
                         });
                     }
-                    if let Some(hd) = self.handle(handle) {
-                        if !hd.own {
-                            return Err(BatchRefusal {
-                                err: CallError::Refused(Refusal::new(
-                                    &hd.declared_kind,
-                                    "publish",
-                                    RefusalReason::NotOwner,
-                                    "cannot publish to an imported state slot",
-                                )),
-                                affected_actor: aff,
-                            });
-                        }
-                        if init_only
-                            && !is_init_ctx
-                            && self.slot_live_producer(&hd.core, &released_host_actors).is_some()
-                        {
+                    let staged = !turns.direct(actor_id);
+                    if let Some(hd) = self.handle(handle).filter(|_| !planned_handles.contains_key(&handle)) {
+                        let open = match self.m.ask_handle(hd, Dir::Publish) {
+                            Ok(open) => open,
+                            Err(r) => {
+                                return Err(BatchRefusal {
+                                    err: CallError::Refused(r),
+                                    affected_actor: aff,
+                                });
+                            }
+                        };
+                        let core = open.core();
+                        if init_only && !is_init_ctx && self.slot_live_producer(core, &released_host_actors).is_some() {
                             return Err(BatchRefusal {
                                 err: CallError::Refused(Refusal::new(
                                     &hd.declared_kind,
@@ -5428,16 +5911,16 @@ impl HostState {
                         }
                         if !init_only && !is_init_ctx {
                             let is_pass =
-                                self.pass_claimed.contains(&hd.core.id) || planned_pass_handles.contains(&handle);
-                            let is_prod = !hd.core.is_family_managed()
+                                self.pass_claimed.contains(&core.id) || planned_pass_handles.contains(&handle);
+                            let is_prod = !core.is_family_managed()
                                 && (self
                                     .actor_by_idx(actor_id)
-                                    .is_some_and(|ga| *hd.core.producer.lock() == Some(ga.rec.id))
+                                    .is_some_and(|ga| *core.producer.lock() == Some(ga.rec.id))
                                     || (!planned_slot_producers.is_empty()
                                         && planned_slot_producers.get(&(
-                                            hd.core.kind.to_string(),
-                                            hd.core.family_ns.clone(),
-                                            hd.core.key.clone(),
+                                            core.kind.to_string(),
+                                            core.family_ns.clone(),
+                                            core.key.clone(),
                                         )) == Some(&actor_id)));
                             if !is_pass && !is_prod {
                                 return Err(BatchRefusal {
@@ -5451,16 +5934,47 @@ impl HostState {
                                 });
                             }
                         }
-                        if hd.core.is_gone() {
+                        if core.is_gone() {
                             return Err(BatchRefusal {
                                 err: CallError::Gone("state slot removed".into()),
                                 affected_actor: aff,
                             });
                         }
-                        let prev = self.m.published_charged.lock().get(&hd.core.id).copied().unwrap_or(0);
+                        let id: Written<'_> = (core.id, Default::default());
                         let next = cost::STATE_VALUE.saturating_add(val.len() as i64);
-                        if next > prev {
-                            batch_extra_budget = batch_extra_budget.saturating_add(next - prev);
+                        // What costs nothing: to set what is there already.
+                        let staged_before = || {
+                            let earlier = self.pending_turns.get(&actor_id);
+                            earlier.is_some_and(|pt| pt.state_ops.contains_key(&core.id))
+                                || staged_here
+                                    .get(&actor_id)
+                                    .is_some_and(|s| s.iter().any(|(i, _)| *i == id))
+                        };
+                        let idle = init_only
+                            && (open.state().is_some_and(|s| s.latest().is_some())
+                                || written.contains_key(&id)
+                                || (staged && staged_before()));
+                        let idle = idle || taken_away.contains(&core.id);
+                        if !idle && staged {
+                            if staging.insert(actor_id) {
+                                batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                            }
+                            batch_extra_budget = batch_extra_budget.saturating_add(next);
+                            if follow {
+                                staged_here.entry(actor_id).or_default().push((id, next));
+                            }
+                        } else if !idle {
+                            let prev = written
+                                .get(&id)
+                                .copied()
+                                .unwrap_or_else(|| self.m.published_charged.lock().get(&core.id).copied().unwrap_or(0));
+                            batch_extra_budget += next - prev;
+                            if follow {
+                                written.insert(id, next);
+                            }
+                        }
+                        if let Some((f, _)) = found.back_mut() {
+                            *f = Found::Slot(open);
                         }
                     } else if let Some(ph) = planned_handles.get(&handle) {
                         if ph.shape != SHAPE_STATE || !ph.own {
@@ -5485,6 +5999,9 @@ impl HostState {
                                     affected_actor: aff,
                                 });
                             }
+                        }
+                        if staging.insert(actor_id) {
+                            batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
                         }
                         batch_extra_budget = batch_extra_budget
                             .saturating_add(cost::STATE_VALUE)
@@ -5512,24 +6029,26 @@ impl HostState {
                             affected_actor: aff,
                         });
                     }
-                    if let Some(fe) = self.family_handle(fh) {
-                        if !fe.writable {
-                            return Err(BatchRefusal {
-                                err: CallError::Refused(Refusal::new(
-                                    &fe.declared_kind,
-                                    "publish",
-                                    RefusalReason::NotOwner,
-                                    "family handle is read-only",
-                                )),
-                                affected_actor: aff,
-                            });
-                        }
+                    let staged = !turns.direct(actor_id);
+                    if staged && staging.insert(actor_id) {
+                        batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                    }
+                    if let Some(fe) = self.family_handle(fh).filter(|_| !planned_families.contains_key(&fh)) {
+                        let fam = match self.m.ask_family_write(fe) {
+                            Ok(fam) => fam,
+                            Err(r) => {
+                                return Err(BatchRefusal {
+                                    err: CallError::Refused(r),
+                                    affected_actor: aff,
+                                });
+                            }
+                        };
                         if !is_init_ctx {
                             let is_writer = self
                                 .actor_by_idx(actor_id)
-                                .is_some_and(|ga| *fe.fam.writer_actor.lock() == Some(ga.rec.id))
+                                .is_some_and(|ga| *fam.writer_actor.lock() == Some(ga.rec.id))
                                 || (!planned_family_writers.is_empty()
-                                    && planned_family_writers.get(&(fe.fam.kind.to_string(), fe.fam.ns.clone()))
+                                    && planned_family_writers.get(&(fam.kind.to_string(), fam.ns.clone()))
                                         == Some(&actor_id));
                             if !is_writer {
                                 return Err(BatchRefusal {
@@ -5544,27 +6063,24 @@ impl HostState {
                             }
                         }
                         let bad_existing = {
-                            let idx = fe.fam.keys.lock();
+                            let idx = fam.keys.lock();
                             if let Some(existing) = idx.get(key) {
                                 (!existing.is_family_managed()
                                     || existing.visibility() == Visibility::Private
                                     || existing.producer.lock().is_some()
-                                    || existing.family_ns != fe.fam.ns
+                                    || existing.family_ns != fam.ns
                                     || *existing.owner.lock() != self.m.scope)
                                     .then(|| existing.label())
                             } else {
                                 drop(idx);
-                                self.m
-                                    .sys
-                                    .lookup_ns(&fe.fam.kind, &fe.fam.ns, key)
-                                    .and_then(|existing| {
-                                        (!existing.is_family_managed()
-                                            || existing.visibility() == Visibility::Private
-                                            || existing.producer.lock().is_some()
-                                            || existing.family_ns != fe.fam.ns
-                                            || *existing.owner.lock() != self.m.scope)
-                                            .then(|| existing.label())
-                                    })
+                                self.m.sys.lookup_ns(&fam.kind, &fam.ns, key).and_then(|existing| {
+                                    (!existing.is_family_managed()
+                                        || existing.visibility() == Visibility::Private
+                                        || existing.producer.lock().is_some()
+                                        || existing.family_ns != fam.ns
+                                        || *existing.owner.lock() != self.m.scope)
+                                        .then(|| existing.label())
+                                })
                             }
                         };
                         if let Some(lbl) = bad_existing {
@@ -5578,17 +6094,23 @@ impl HostState {
                                 affected_actor: aff,
                             });
                         }
-                        let new_cost = family_entry_cost(&fe.fam, key.len(), val.len());
-                        let prev = self
-                            .m
-                            .family_charged
-                            .lock()
-                            .get(&fe.fam.id)
-                            .and_then(|b| b.get(key))
-                            .copied()
-                            .unwrap_or(0);
-                        if new_cost > prev {
-                            batch_extra_budget = batch_extra_budget.saturating_add(new_cost - prev);
+                        let new_cost = family_entry_cost(&fam, key.len(), val.len());
+                        let id: Written<'_> = (fam.id, key.into());
+                        if staged {
+                            batch_extra_budget = batch_extra_budget.saturating_add(new_cost);
+                            if follow {
+                                staged_here.entry(actor_id).or_default().push((id, new_cost));
+                            }
+                        } else {
+                            let prev = written.get(&id).copied();
+                            batch_extra_budget += new_cost - prev.unwrap_or_else(|| self.m.row_charged(fam.id, key));
+                            if follow {
+                                written.insert(id, new_cost);
+                            }
+                        }
+                        let later = Later::Family(fam.clone(), fe.write_dir());
+                        if let Some((f, _)) = found.back_mut() {
+                            *f = Found::Family(fam, later);
                         }
                     } else if let Some(pf) = planned_families.get(&fh) {
                         if !pf.writable {
@@ -5639,19 +6161,29 @@ impl HostState {
                             affected_actor: aff,
                         });
                     }
-                    if let Some(fe) = self.family_handle(fh) {
-                        if !fe.writable {
-                            return Err(BatchRefusal {
-                                err: CallError::InvalidHandle,
-                                affected_actor: aff,
-                            });
-                        }
+                    let staged = !turns.direct(actor_id);
+                    if staged && staging.insert(actor_id) {
+                        batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                    }
+                    if staged {
+                        batch_extra_budget = batch_extra_budget.saturating_add(staged_remove_cost(key.len()));
+                    }
+                    if let Some(fe) = self.family_handle(fh).filter(|_| !planned_families.contains_key(&fh)) {
+                        let fam = match self.m.ask_family_write(fe) {
+                            Ok(fam) => fam,
+                            Err(r) => {
+                                return Err(BatchRefusal {
+                                    err: CallError::Refused(r),
+                                    affected_actor: aff,
+                                });
+                            }
+                        };
                         if !is_init_ctx {
                             let is_writer = self
                                 .actor_by_idx(actor_id)
-                                .is_some_and(|ga| *fe.fam.writer_actor.lock() == Some(ga.rec.id))
+                                .is_some_and(|ga| *fam.writer_actor.lock() == Some(ga.rec.id))
                                 || (!planned_family_writers.is_empty()
-                                    && planned_family_writers.get(&(fe.fam.kind.to_string(), fe.fam.ns.clone()))
+                                    && planned_family_writers.get(&(fam.kind.to_string(), fam.ns.clone()))
                                         == Some(&actor_id));
                             if !is_writer {
                                 return Err(BatchRefusal {
@@ -5664,6 +6196,20 @@ impl HostState {
                                     affected_actor: aff,
                                 });
                             }
+                        }
+                        let id: Written<'_> = (fam.id, key.into());
+                        if staged && follow {
+                            staged_here.entry(actor_id).or_default().push((id, 0));
+                        } else if !staged {
+                            let prev = written.get(&id).copied();
+                            batch_extra_budget -= prev.unwrap_or_else(|| self.m.row_charged(fam.id, key));
+                            if follow {
+                                written.insert(id, 0);
+                            }
+                        }
+                        let later = Later::Family(fam.clone(), fe.write_dir());
+                        if let Some((f, _)) = found.back_mut() {
+                            *f = Found::Family(fam, later);
                         }
                     } else if let Some(pf) = planned_families.get(&fh) {
                         if !pf.writable {
@@ -5708,24 +6254,34 @@ impl HostState {
                             affected_actor: aff,
                         });
                     }
-                    let ok = self
-                        .handle(handle)
-                        .is_some_and(|hd| hd.own && hd.shape == "event" && !hd.core.is_gone())
-                        || planned_handles
-                            .get(&handle)
-                            .is_some_and(|ph| ph.own && ph.shape == SHAPE_EVENT);
-                    if !ok {
-                        return Err(BatchRefusal {
-                            err: CallError::InvalidHandle,
-                            affected_actor: aff,
-                        });
+                    let staged = !turns.direct(actor_id);
+                    let open = match self.handle(handle) {
+                        _ if planned_handles.contains_key(&handle) => None,
+                        Some(hd) if hd.shape == "event" && !hd.is_gone() => {
+                            let asked = self.m.ask_handle(hd, Dir::Emit);
+                            Some(asked.map_err(|r| refuse(CallError::Refused(r)))?)
+                        }
+                        _ => return Err(refuse(CallError::InvalidHandle)),
+                    };
+                    let planned = |ph: &PlannedHandle| ph.own && ph.shape == SHAPE_EVENT;
+                    if open.is_none() && !planned_handles.get(&handle).is_some_and(planned) {
+                        return Err(refuse(CallError::InvalidHandle));
                     }
-                    if let Some(hd) = self.handle(handle)
-                        && let Erased::Event(ev_er) = &hd.erased
-                        && !val.is_empty()
-                        && ev_er.subscriber_count() > 0
-                    {
+                    if staged {
+                        if staging.insert(actor_id) {
+                            batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                        }
+                        batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                    }
+                    let heard = open
+                        .as_ref()
+                        .and_then(Open::event)
+                        .is_some_and(|e| e.subscriber_count() > 0);
+                    if staged || heard {
                         batch_extra_budget = batch_extra_budget.saturating_add(val.len() as i64);
+                    }
+                    if let (Some((f, _)), Some(open)) = (found.back_mut(), open) {
+                        *f = Found::Slot(open);
                     }
                 }
                 OpRef::Send { actor_id, handle, val } => {
@@ -5761,91 +6317,59 @@ impl HostState {
                             affected_actor: aff,
                         });
                     }
+                    if !turns.direct(actor_id) && staging.insert(actor_id) {
+                        batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                    }
                     let _ = self.try_rebind_handle(handle);
-                    if let Some(hd) = self.handle(handle) {
-                        let sender_actor = if actor_id == 0 {
-                            0
-                        } else {
-                            self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
+                    if let Some(hd) = self.handle(handle).filter(|_| !planned_handles.contains_key(&handle)) {
+                        let open = self
+                            .m
+                            .may_handle(hd, Dir::Call)
+                            .map_err(|r| refuse(CallError::Refused(r)))?;
+                        let undeclared = || {
+                            refuse(CallError::Refused(Refusal::new(
+                                &hd.declared_kind,
+                                "call",
+                                RefusalReason::UndeclaredSendTarget,
+                                "target was not declared on this actor",
+                            )))
                         };
-                        if let Some(err) = self.m.sys.call_target_error(&hd.core, sender_actor) {
-                            return Err(BatchRefusal {
-                                err,
-                                affected_actor: aff,
-                            });
-                        }
-                        if !hd.own {
-                            let now_ns = self.m.sys.rt.now().0;
-                            if let Err(mut r) =
-                                self.m
-                                    .grants
-                                    .allowed_key_ns(&self.m.name, &hd.kind, &hd.core.key, Dir::Call, now_ns)
-                            {
-                                self.m.record_perm_refusal(&r);
-                                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                                r.target = hd.declared_kind.clone();
-                                return Err(BatchRefusal {
-                                    err: CallError::Refused(r),
-                                    affected_actor: aff,
-                                });
-                            }
-                        }
+                        let mut sender = 0;
                         if actor_id != 0 {
                             if let Some(ga) = self.actor_by_idx(actor_id) {
-                                let Some(win) = ga.declared_targets.get(&handle) else {
-                                    return Err(BatchRefusal {
-                                        err: CallError::Refused(Refusal::new(
-                                            &hd.declared_kind,
-                                            "call",
-                                            RefusalReason::UndeclaredSendTarget,
-                                            "target was not declared on this actor",
-                                        )),
-                                        affected_actor: aff,
-                                    });
-                                };
-                                let used = planned_send_counts.entry((actor_id, handle)).or_insert(0);
-                                *used = used.saturating_add(1);
-                                if *used > win.active_reserved {
-                                    return Err(BatchRefusal {
-                                        err: CallError::Full,
-                                        affected_actor: aff,
-                                    });
+                                sender = ga.rec.id;
+                                let win = ga.declared_targets.get(&handle).ok_or_else(undeclared)?;
+                                if win.places.as_ref().is_none_or(|p| p.left == 0) {
+                                    return Err(refuse(CallError::Full));
                                 }
                             } else if let Some(targets) = planned_actors.get(&actor_id) {
                                 if !targets.contains(&handle) {
-                                    return Err(BatchRefusal {
-                                        err: CallError::Refused(Refusal::new(
-                                            &hd.declared_kind,
-                                            "call",
-                                            RefusalReason::UndeclaredSendTarget,
-                                            "target was not declared on this actor",
-                                        )),
-                                        affected_actor: aff,
-                                    });
+                                    return Err(undeclared());
                                 }
                                 if !is_init_ctx {
-                                    return Err(BatchRefusal {
-                                        err: CallError::Full,
-                                        affected_actor: aff,
-                                    });
+                                    return Err(refuse(CallError::Full));
                                 }
                             } else {
-                                return Err(BatchRefusal {
-                                    err: CallError::InvalidHandle,
-                                    affected_actor: aff,
-                                });
+                                return Err(refuse(CallError::InvalidHandle));
                             }
+                        }
+                        if let Some(err) = self.m.sys.call_target_error(open.core(), sender) {
+                            return Err(refuse(err));
+                        }
+                        // It has its place from here on, or gives it back if the batch is refused.
+                        let staged = self.place_message(actor_id, handle, &open, val).map_err(refuse)?;
+                        used.extend(self.m.use_open(&open, Dir::Call).map_err(refuse)?);
+                        if let Some((f, _)) = found.back_mut() {
+                            *f = Found::Message(open, staged);
                         }
                         batch_extra_budget = batch_extra_budget
                             .saturating_add(cost::ENVELOPE)
                             .saturating_add(val.len() as i64);
-                    } else if planned_handles.get(&handle).is_some_and(|ph| ph.shape == SHAPE_REQUEST) {
+                    } else if let Some(ph) = planned_handles.get(&handle) {
                         if actor_id != 0 && !is_init_ctx {
-                            return Err(BatchRefusal {
-                                err: CallError::Full,
-                                affected_actor: aff,
-                            });
+                            return Err(refuse(CallError::Full));
                         }
+                        used.extend(ph.ask_call(&self.m).map_err(refuse)?);
                         batch_extra_budget = batch_extra_budget
                             .saturating_add(cost::ENVELOPE)
                             .saturating_add(val.len() as i64);
@@ -5862,7 +6386,7 @@ impl HostState {
                     timer_key,
                     handle,
                     msg,
-                    ..
+                    delay_ms,
                 } => {
                     check_write_actor(actor_id, &planned_actors)?;
                     if staged {
@@ -5880,36 +6404,19 @@ impl HostState {
                             affected_actor: aff,
                         });
                     }
-                    if let Err(e) = self.check_service_live("core/Now@1") {
-                        return Err(BatchRefusal {
-                            err: e,
-                            affected_actor: aff,
-                        });
-                    }
-                    let _ = self.try_rebind_handle(handle);
-                    if let Some(hd) = self.handle(handle) {
-                        if !hd.own {
-                            let now_ns = self.m.sys.rt.now().0;
-                            if let Err(mut r) =
-                                self.m
-                                    .grants
-                                    .allowed_key_ns(&self.m.name, &hd.kind, &hd.core.key, Dir::Call, now_ns)
-                            {
-                                self.m.record_perm_refusal(&r);
-                                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                                r.target = hd.declared_kind.clone();
-                                return Err(BatchRefusal {
-                                    err: CallError::Refused(r),
-                                    affected_actor: aff,
-                                });
-                            }
+                    self.check_delay(delay_ms).map_err(refuse)?;
+                    if !self.m.has_named_timer(timer_key) && new_timers.insert(timer_key) {
+                        let there = self.m.named_timers() + new_timers.len();
+                        if there > self.m.caps.max_named_timers {
+                            self.m.account.inc_refused();
+                            return Err(refuse(CallError::Full));
                         }
-                    } else if !planned_handles.get(&handle).is_some_and(|ph| ph.shape == SHAPE_REQUEST) {
-                        return Err(BatchRefusal {
-                            err: CallError::InvalidHandle,
-                            affected_actor: aff,
-                        });
                     }
+                    if !turns.timer_direct(actor_id, staged) && staging.insert(actor_id) {
+                        batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                    }
+                    let planned = planned_handles.get(&handle);
+                    used.extend(self.ask_timer(handle, planned).map_err(refuse)?);
                     batch_extra_budget = batch_extra_budget
                         .saturating_add(cost::TIMER)
                         .saturating_add(timer_key.len() as i64)
@@ -5936,6 +6443,14 @@ impl HostState {
                             }
                         }
                     }
+                    if !turns.timer_direct(actor_id, staged) {
+                        if staging.insert(actor_id) {
+                            batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                        }
+                        batch_extra_budget = batch_extra_budget
+                            .saturating_add(cost::ENVELOPE)
+                            .saturating_add(timer_key.len() as i64);
+                    }
                 }
                 OpRef::Call { actor_id, call_id, .. }
                 | OpRef::FamilyRead { actor_id, call_id, .. }
@@ -5953,23 +6468,27 @@ impl HostState {
                             affected_actor: default_actor,
                         });
                     }
-                    if actor_id != 0 {
-                        sim_pending.insert(actor_id);
-                        if !self.outbound.contains_key(&call_id)
-                            && !batch_call_owners.iter().any(|&(cid, _)| cid == call_id)
-                        {
-                            batch_call_owners.push((call_id, actor_id));
-                            if default_actor == Some(actor_id) {
-                                sim_outbound_for_default = sim_outbound_for_default.saturating_add(1);
-                            } else {
-                                let cnt = extra_outbound_by_actor.entry(actor_id).or_insert(0);
-                                *cnt = cnt.saturating_add(1);
-                            }
+                    if actor_id != 0
+                        && !self.outbound.contains_key(&call_id)
+                        && !batch_call_owners.iter().any(|&(cid, _)| cid == call_id)
+                    {
+                        batch_call_owners.push((call_id, actor_id));
+                        if default_actor == Some(actor_id) {
+                            sim_outbound_for_default = sim_outbound_for_default.saturating_add(1);
+                        } else {
+                            let cnt = extra_outbound_by_actor.entry(actor_id).or_insert(0);
+                            *cnt = cnt.saturating_add(1);
                         }
                     }
                 }
-                OpRef::SendAsync { actor_id, call_id, .. } => {
+                OpRef::SendAsync {
+                    actor_id, call_id, msg, ..
+                } => {
                     check_write_actor(actor_id, &planned_actors)?;
+                    if msg.len() <= MAX_PAYLOAD_LEN {
+                        // Itself, and the turn that it may have to open.
+                        asks.push((found.len() - 1, 2 * cost::ENVELOPE + msg.len() as i64));
+                    }
                     if !self.outbound.contains_key(&call_id)
                         && !batch_call_owners.iter().any(|&(cid, _)| cid == call_id)
                         && self.outbound.len().saturating_add(batch_call_owners.len()) >= self.m.caps.max_outbound_calls
@@ -5981,7 +6500,6 @@ impl HostState {
                         });
                     }
                     if actor_id != 0 {
-                        sim_pending.insert(actor_id);
                         if default_actor == Some(actor_id) {
                             default_has_uncommitted = true;
                         } else {
@@ -6053,17 +6571,32 @@ impl HostState {
                             affected_actor: default_actor,
                         });
                     }
+                    if committed && let Err(err) = self.ask_staged_writes(actor_id) {
+                        return Err(BatchRefusal {
+                            err,
+                            affected_actor: default_actor,
+                        });
+                    }
                     if default_actor == Some(actor_id) {
                         default_has_uncommitted = false;
                     } else {
                         extra_uncommitted_actors.remove(&actor_id);
                     }
-                    let was_pending = sim_pending.remove(&actor_id);
-                    let use_direct = committed && !was_pending && !has_setup_ops;
-                    if committed && !use_direct {
-                        any_staged_commit = true;
+                    any_staged_commit |= committed && !turns.direct(actor_id);
+                    if follow && !turns.direct(actor_id) {
+                        // From here on this is what its values cost, if they are committed.
+                        let here = staged_here.remove(&actor_id).unwrap_or_default();
+                        let first = ended_here.insert(actor_id);
+                        if committed {
+                            let earlier = self.pending_turns.get(&actor_id).filter(|_| first);
+                            for (id, cost) in earlier.into_iter().flat_map(PendingTurn::costs) {
+                                written.insert(id, cost);
+                            }
+                            written.extend(here);
+                        }
                     }
-                    turn_direct_queue.entry(actor_id).or_default().push_back(use_direct);
+                    turns.ended(actor_id);
+                    staging.remove(&actor_id);
                 }
                 OpRef::HaltFailed { .. } => {
                     saw_halt_failed = true;
@@ -6099,26 +6632,37 @@ impl HostState {
             }
         }
 
-        if batch_extra_budget > 0 && self.m.budget.check(&self.m, batch_extra_budget).is_err() {
+        if let Some((_, price)) = found.back_mut() {
+            *price = batch_extra_budget - before;
+        }
+        most = most.max(batch_extra_budget);
+        if self.m.budget.reserve(&self.m, most).is_err() {
             self.m.account.inc_refused();
             return Err(BatchRefusal {
                 err: CallError::OutOfMemory,
                 affected_actor: default_actor,
             });
         }
+        *self.credit.get_mut() = most;
+        // Only what the batch does not need, and before any of it is done.
+        for (op, bytes) in asks {
+            if let Some((found, _)) = found.get_mut(op) {
+                *found = Found::Memory(Charge::take(&self.m, bytes));
+            }
+        }
 
-        // Phase 2: apply validated ops, staging writes when setup ops are present so rollback is atomic.
         let need_atomic_direct = !self.in_init
             && ctx != EntryContext::Init
             && !has_setup_ops
             && !any_staged_commit
             && ((total_state_fam_ops >= 2) || (total_state_fam_ops == 1 && has_send_or_emit));
-        let mut p2 = Phase2BatchState {
+        Ok(Some(Phase2BatchState {
             default_actor,
             has_setup_ops,
             remaining_setup_ops: setup_op_count,
             need_atomic_direct,
-            turn_direct_queue,
+            turns: second,
+            found,
             ready_to_commit_turns: Vec::new(),
             touched_pending: BTreeSet::new(),
             spawned_actors: Vec::new(),
@@ -6128,9 +6672,18 @@ impl HostState {
             pass_claimed: Vec::new(),
             prev_completions_len: self.completions.len(),
             prev_completion_bytes: self.completion_bytes,
-        };
-        if let Err(mut refusal) = self.apply_outbox_phase2(outbox_bytes, ctx, &mut p2) {
-            self.rollback_outbox_phase2(&mut p2);
+        }))
+    }
+
+    fn apply_checked(
+        &mut self,
+        outbox_bytes: &[u8],
+        ctx: EntryContext,
+        p2: &mut Phase2BatchState,
+    ) -> Result<(), BatchRefusal> {
+        let default_actor = p2.default_actor;
+        if let Err(mut refusal) = self.apply_outbox_phase2(outbox_bytes, ctx, p2) {
+            self.rollback_outbox_phase2(p2);
             refusal.affected_actor = default_actor;
             return Err(refusal);
         }
@@ -6166,9 +6719,12 @@ impl HostState {
         p2: &mut Phase2BatchState,
     ) -> Result<(), BatchRefusal> {
         let default_actor = p2.default_actor;
+        let refuse = |err| BatchRefusal {
+            err,
+            affected_actor: default_actor,
+        };
         #[cfg(feature = "faults")]
         let mut committed_here = false;
-        let allow_direct = !p2.has_setup_ops;
         // While the guest's setup is applied its slots exist without their servers.
         let _building = p2.has_setup_ops.then(|| self.m.sys.note_building());
         let mut iter2 = match OutboxIter::new(outbox_bytes) {
@@ -6189,6 +6745,8 @@ impl HostState {
             },
             SendStaged {
                 staged: Box<dyn funga_stroma_core::erased::StagedSend>,
+                /// Until it is in the queue, which counts it itself.
+                held: Charge,
                 sender: u64,
                 label: String,
             },
@@ -6197,7 +6755,24 @@ impl HostState {
         let sys_for_batch = self.m.sys.clone();
         let mut batch_wg = p2.need_atomic_direct.then(|| sys_for_batch.commit_write_guard());
 
+        // Calls leave when nothing of the batch can be refused any more.
+        let mut calls: Vec<OpRef<'_>> = Vec::new();
+
+        #[cfg(debug_assertions)]
+        {
+            self.opens_in_batch = p2.has_setup_ops;
+        }
+        #[cfg(test)]
+        self.unspent.clear();
         while let Ok(Some(op)) = iter2.next_op() {
+            let (found, price) = p2.found.pop_front().unwrap_or((Found::Nothing, 0));
+            #[cfg(test)]
+            self.unspent.push((*self.price.get_mut()).max(0));
+            *self.price.get_mut() = if Found::pays_itself(&op) {
+                UNPRICED
+            } else {
+                price.max(0)
+            };
             match op {
                 OpRef::OpenSlot {
                     handle,
@@ -6214,11 +6789,7 @@ impl HostState {
                     let own = (flags & OPEN_FLAG_DECLARE) != 0 || is_priv;
                     let slot_existed_before = if own {
                         let resolved = crate::decl::resolve_kind_for_module(kind, &self.m.name);
-                        let eff_ns = if is_priv && ns.first() != Some(&0xFE) {
-                            funga_stroma_core::system::private_module_ns(self.m.id)
-                        } else {
-                            ns.to_vec()
-                        };
+                        let eff_ns = self.effective_ns(ns, is_priv);
                         self.m.sys.lookup_ns(&resolved, &eff_ns, key).is_some()
                     } else {
                         true
@@ -6282,7 +6853,10 @@ impl HostState {
                     p2.remaining_setup_ops = p2.remaining_setup_ops.saturating_sub(1);
                     let prev_had_handle = self.handle(handle).is_some();
                     let (eff_kind, ns, own) = match self.family_handle(fh) {
-                        Some(fe) => (fe.fam.kind.to_string(), fe.fam.ns.clone(), fe.own),
+                        Some(fe) => {
+                            let own = fe.writable || self.m.owns_family_of(fe);
+                            (fe.kind().to_string(), fe.ns().to_vec(), own)
+                        }
                         None => {
                             let rk = crate::decl::resolve_kind_for_module(kind, &self.m.name);
                             (self.m.resolve_imported_kind(&rk), Vec::new(), false)
@@ -6316,6 +6890,13 @@ impl HostState {
                         && pattern_id > 0
                         && pattern_id <= MAX_WIRE_ID
                     {
+                        if pattern.len() > MAX_KIND_LEN || suffix_kind.len() > MAX_KIND_LEN {
+                            self.m.account.inc_refused();
+                            return Err(BatchRefusal {
+                                err: CallError::OutOfMemory,
+                                affected_actor: default_actor,
+                            });
+                        }
                         if !self.patterns.contains_key(&pattern_id) && self.patterns.len() >= self.m.caps.max_patterns {
                             self.m.account.inc_refused();
                             return Err(BatchRefusal {
@@ -6326,7 +6907,7 @@ impl HostState {
                         let charge = cost::SUBSCRIPTION
                             .saturating_add(pattern.len() as i64)
                             .saturating_add(suffix_kind.len() as i64);
-                        if self.m.budget.reserve(&self.m, charge).is_err() {
+                        if self.reserve(charge).is_err() {
                             self.m.account.inc_refused();
                             return Err(BatchRefusal {
                                 err: CallError::OutOfMemory,
@@ -6380,19 +6961,18 @@ impl HostState {
                             });
                         }
                         let resolved_declared = crate::decl::resolve_kind_for_module(kind, &self.m.name);
-                        let (eff_kind, ns, own) = match self.family_handle(fh) {
-                            Some(fe) => (fe.fam.kind.to_string(), fe.fam.ns.clone(), fe.own),
+                        let (eff_kind, ns) = match self.family_handle(fh) {
+                            Some(fe) => (fe.kind().to_string(), fe.ns().to_vec()),
                             None => (
                                 self.m.resolve_imported_kind(&resolved_declared),
                                 vec![MANAGED_FAMILY_NS_TAG],
-                                false,
                             ),
                         };
                         let charge = cost::SUBSCRIPTION
                             .saturating_add(eff_kind.len() as i64)
                             .saturating_add(ns.len() as i64)
                             .saturating_add(range.size() as i64);
-                        if self.m.budget.reserve(&self.m, charge).is_err() {
+                        if self.reserve(charge).is_err() {
                             self.m.account.inc_refused();
                             return Err(BatchRefusal {
                                 err: CallError::OutOfMemory,
@@ -6405,7 +6985,6 @@ impl HostState {
                                 fh,
                                 kind: eff_kind,
                                 ns,
-                                own,
                                 mode,
                                 limit,
                                 spec_slot_handle,
@@ -6418,6 +6997,8 @@ impl HostState {
                                 last_fp: 0,
                                 range_sub: None,
                                 charge,
+                                again_at: None,
+                                tries: 0,
                             },
                         ) {
                             self.window_bytes = self.window_bytes.saturating_sub(prev.charge);
@@ -6456,23 +7037,27 @@ impl HostState {
                     handle_or_fh,
                     ..
                 } => {
-                    let resolved = crate::decl::resolve_kind_for_module(name, &self.m.name);
-                    if shape == "family" {
-                        if let Some(fe) = self.family_handle(handle_or_fh) {
-                            self.opened_exports.insert((
-                                resolved,
-                                if fe.is_msg_family {
-                                    "request".into()
-                                } else {
-                                    "state".into()
-                                },
-                                Vec::new(),
-                            ));
-                        }
-                    } else if let Some(hd) = self.handle(handle_or_fh) {
-                        self.opened_exports
-                            .insert((resolved, shape.to_string(), hd.core.key.clone()));
+                    // Compared with the declaration at the end of the setup, so of no use after it.
+                    if !self.in_init
+                        || name.len() > MAX_KIND_LEN
+                        || self.opened_exports.len() >= self.m.caps.max_handles
+                    {
+                        continue;
                     }
+                    let resolved = crate::decl::resolve_kind_for_module(name, &self.m.name);
+                    let shape = match shape {
+                        "family" => match self.family_handle(handle_or_fh) {
+                            Some(fe) if fe.is_msg_family => "request",
+                            Some(_) => "state",
+                            None => continue,
+                        },
+                        other => other,
+                    };
+                    let key = match self.handle(handle_or_fh) {
+                        Some(hd) if shape == hd.shape => hd.key().to_vec(),
+                        _ => Vec::new(),
+                    };
+                    self.opened_exports.insert((resolved, shape.to_string(), key));
                 }
                 OpRef::StopActor { actor_id } => {
                     self.stop_actor_subtree(actor_id);
@@ -6484,23 +7069,9 @@ impl HostState {
                         self.handle_bytes -= hd.charge;
                         self.m.budget.release(&self.m, hd.charge);
                         self.m.health.live_handles.fetch_sub(1, Ordering::Relaxed);
-                        let preserve_on_stop =
-                            self.in_stop && (hd.core.visibility() == Visibility::Exported || hd.shape == "state");
-                        if hd.own && !preserve_on_stop {
-                            self.m.sys.remove_slot(&hd.core, "slot removed by module");
-                            {
-                                let mut ex = self.m.exports.lock();
-                                ex.retain(|x| !Arc::ptr_eq(x, &hd.core));
-                            }
-                            if let Some(sc) = self.inst_slot_charged.remove(&hd.core.id) {
-                                self.m.budget.release(&self.m, sc);
-                            }
-                            if let Some(sc) = self.m.slot_charged.lock().remove(&hd.core.id) {
-                                self.m.budget.release(&self.m, sc);
-                            }
-                            if let Some(pc) = self.m.published_charged.lock().remove(&hd.core.id) {
-                                self.m.budget.release(&self.m, pc);
-                            }
+                        let preserve_on_stop = self.in_stop && (hd.exported() || hd.shape == "state");
+                        if !preserve_on_stop {
+                            self.remove_own_slot(&hd, "slot removed by module");
                         }
                     }
                 }
@@ -6551,7 +7122,7 @@ impl HostState {
                         false
                     };
                     if needs_insert {
-                        if self.m.budget.reserve(&self.m, cost::EVENT_ITEM).is_err() {
+                        if self.reserve(cost::EVENT_ITEM).is_err() {
                             self.m.account.inc_refused();
                             return Err(BatchRefusal {
                                 err: CallError::OutOfMemory,
@@ -6574,7 +7145,7 @@ impl HostState {
                     msg,
                 } => {
                     p2.remaining_setup_ops = p2.remaining_setup_ops.saturating_sub(1);
-                    if let Err(e) = self.spawn_host_timer_actor(actor_id, periodic, delay_ms, handle, msg, true) {
+                    if let Err(e) = self.spawn_host_timer_actor(actor_id, periodic, delay_ms, handle, msg) {
                         if ctx == EntryContext::Init {
                             self.setup_error = Some(e.to_string());
                         }
@@ -6587,20 +7158,27 @@ impl HostState {
                 }
                 OpRef::PassWatchers { raw_u32_le } => {
                     self.pass_watchers.clear();
+                    if raw_u32_le.len() / 4 > self.m.caps.max_handles {
+                        self.m.account.inc_refused();
+                        return Err(BatchRefusal {
+                            err: CallError::Full,
+                            affected_actor: default_actor,
+                        });
+                    }
                     for chunk in raw_u32_le.as_chunks::<4>().0 {
                         let wid = u32::from_le_bytes(*chunk);
                         if wid != 0 {
                             self.pass_watchers.push(wid);
-                            if let Some(hd) = self.handle(wid).cloned()
-                                && hd.own
-                                && hd.shape == "state"
-                                && !self.pass_claimed.contains(&hd.core.id)
-                                && hd.core.producer.lock().is_none()
-                                && self.m.sys.claim(&hd.core, self.pass_actor.id).is_ok()
+                            if let Some(open) = self.look_wid(wid, Dir::Publish)
+                                && open.state().is_some()
+                                && !self.pass_claimed.contains(&open.core().id)
+                                && open.core().producer.lock().is_none()
+                                && self.m.sys.claim(open.core(), self.pass_actor.id).is_ok()
                             {
-                                let cid = hd.core.id;
-                                p2.pass_claimed.push((hd.core.clone(), cid));
-                                self.pass_actor.produces.lock().push(hd.core);
+                                let core = open.core().clone();
+                                let cid = core.id;
+                                p2.pass_claimed.push((core.clone(), cid));
+                                self.pass_actor.produces.lock().push(core);
                                 self.pass_claimed.insert(cid);
                             }
                         }
@@ -6612,23 +7190,21 @@ impl HostState {
                     init_only,
                     val,
                 } => {
-                    let direct = allow_direct
-                        && ((actor_id == 0 && ctx != EntryContext::Init && !self.in_init)
-                            || (actor_id != 0
-                                && p2
-                                    .turn_direct_queue
-                                    .get(&actor_id)
-                                    .and_then(VecDeque::front)
-                                    .copied()
-                                    .unwrap_or(false)));
+                    let direct = p2.turns.direct(actor_id);
+                    let Some(open) = self.found_slot(found, handle, Dir::Publish).map_err(refuse)? else {
+                        continue;
+                    };
+                    let Some(st_er) = open.state() else { continue };
                     if direct {
-                        if let Some((core, st_er)) = self.handle(handle).and_then(|hd| match &hd.erased {
-                            Erased::State(s) => Some((hd.core.clone(), s.clone())),
-                            _ => None,
-                        }) {
-                            let new_cost = cost::STATE_VALUE.saturating_add(val.len() as i64);
+                        {
+                            let core = open.core();
                             let prev_cost = self.m.published_charged.lock().get(&core.id).copied().unwrap_or(0);
-                            if new_cost > prev_cost && self.m.budget.reserve(&self.m, new_cost - prev_cost).is_err() {
+                            let new_cost = if init_only && st_er.latest().is_some() {
+                                prev_cost
+                            } else {
+                                cost::STATE_VALUE.saturating_add(val.len() as i64)
+                            };
+                            if new_cost > prev_cost && self.reserve(new_cost - prev_cost).is_err() {
                                 self.m.account.inc_refused();
                                 return Err(BatchRefusal {
                                     err: CallError::OutOfMemory,
@@ -6636,7 +7212,7 @@ impl HostState {
                                 });
                             }
                             if new_cost < prev_cost {
-                                self.m.budget.release(&self.m, prev_cost - new_cost);
+                                self.give_back(prev_cost - new_cost);
                             }
                             self.m.published_charged.lock().insert(core.id, new_cost);
                             let writer_aid = if init_only {
@@ -6657,24 +7233,24 @@ impl HostState {
                             if init_only {
                                 let _ = st_er.init_once(val);
                             } else if let Ok(false) = st_er.publish_if_changed(val, None) {
-                                self.m.sys.record_noop_publish(&core);
+                                self.m.sys.record_noop_publish(core);
                             }
                             if matches!(core.status(), Status::Empty | Status::Starting) {
                                 core.set_status(Status::Ready);
                             }
                         }
-                    } else if let Some(hd) = self.handle(handle).cloned()
-                        && let Erased::State(st_er) = &hd.erased
-                    {
+                    } else {
+                        let core = open.core();
                         let already_staged = self
                             .pending_turns
                             .get(&actor_id)
-                            .is_some_and(|pt| pt.state_ops.contains_key(&hd.core.id));
+                            .is_some_and(|pt| pt.state_ops.contains_key(&core.id));
                         if init_only && (already_staged || st_er.latest().is_some()) {
                             // `init_once` is a no-op when the slot already holds a committed or staged value.
                         } else {
+                            self.pending_turn(actor_id).map_err(refuse)?;
                             let new_cost = cost::STATE_VALUE.saturating_add(val.len() as i64);
-                            if self.m.budget.reserve(&self.m, new_cost).is_err() {
+                            if self.reserve(new_cost).is_err() {
                                 self.m.account.inc_refused();
                                 return Err(BatchRefusal {
                                     err: CallError::OutOfMemory,
@@ -6683,7 +7259,7 @@ impl HostState {
                             }
                             let writer_aid = if init_only || actor_id == 0 {
                                 0
-                            } else if self.pass_claimed.contains(&hd.core.id) {
+                            } else if self.pass_claimed.contains(&core.id) {
                                 self.pass_actor.id
                             } else {
                                 self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
@@ -6696,8 +7272,9 @@ impl HostState {
                             let m_rel = self.m.clone();
                             let sys = m_rel.sys.clone();
                             p2.touched_pending.insert(actor_id);
-                            let pt = self.ensure_pending_turn(actor_id);
-                            if let Some(prev) = pt.state_ops.insert(hd.core.id, new_cost) {
+                            let pt = self.pending_turn(actor_id).map_err(refuse)?;
+                            let staged = (new_cost, open.later(Dir::Publish));
+                            if let Some((prev, _)) = pt.state_ops.insert(core.id, staged) {
                                 pt.staged_bytes -= prev;
                                 m_rel.budget.release(&m_rel, prev);
                             }
@@ -6707,7 +7284,7 @@ impl HostState {
                             }
                             let _sg = setup_sc.map(funga_stroma_core::seam::enter_setup_scope);
                             let _ag = funga_stroma_core::seam::enter_actor(writer_aid);
-                            sys.stage_state_erased(&mut pt.txn, hd.core, st_er.clone(), val.to_vec(), None);
+                            sys.stage_state_erased(&mut pt.txn, core.clone(), st_er.clone(), val.to_vec(), None);
                         }
                     }
                 }
@@ -6716,32 +7293,20 @@ impl HostState {
                         let _extra_decode_copy: Vec<u8> = std::hint::black_box(val.to_vec());
                     }
                     self.m.boundary.family_abi_calls.fetch_add(1, Ordering::Relaxed);
-                    let direct = allow_direct
-                        && ((actor_id == 0 && ctx != EntryContext::Init && !self.in_init)
-                            || (actor_id != 0
-                                && p2
-                                    .turn_direct_queue
-                                    .get(&actor_id)
-                                    .and_then(VecDeque::front)
-                                    .copied()
-                                    .unwrap_or(false)));
+                    let direct = p2.turns.direct(actor_id);
+                    let Some((fam, later)) = self.found_family(found, fh).map_err(refuse)? else {
+                        continue;
+                    };
                     if direct {
-                        if let Some(fam) = self.family_handle(fh).map(|fe| fe.fam.clone()) {
+                        {
                             let host_aid = if actor_id == 0 {
                                 0
                             } else {
                                 self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
                             };
                             let new_cost = family_entry_cost(&fam, key.len(), val.len());
-                            let prev_cost = self
-                                .m
-                                .family_charged
-                                .lock()
-                                .get(&fam.id)
-                                .and_then(|b| b.get(key))
-                                .copied()
-                                .unwrap_or(0);
-                            if new_cost > prev_cost && self.m.budget.reserve(&self.m, new_cost - prev_cost).is_err() {
+                            let prev_cost = self.m.row_charged(fam.id, key);
+                            if new_cost > prev_cost && self.reserve(new_cost - prev_cost).is_err() {
                                 self.m.account.inc_refused();
                                 return Err(BatchRefusal {
                                     err: CallError::OutOfMemory,
@@ -6749,7 +7314,7 @@ impl HostState {
                                 });
                             }
                             if new_cost < prev_cost {
-                                self.m.budget.release(&self.m, prev_cost - new_cost);
+                                self.give_back(prev_cost - new_cost);
                             }
                             if prev_cost == 0 || new_cost != prev_cost {
                                 let mut fc = self.m.family_charged.lock();
@@ -6772,44 +7337,43 @@ impl HostState {
                                 });
                             }
                         }
-                    } else if let Some(fe) = self.family_handle(fh).cloned() {
-                        let new_cost = family_entry_cost(&fe.fam, key.len(), val.len());
-                        if self.m.budget.reserve(&self.m, new_cost).is_err() {
+                    } else {
+                        self.pending_turn(actor_id).map_err(refuse)?;
+                        let new_cost = family_entry_cost(&fam, key.len(), val.len());
+                        if self.reserve(new_cost).is_err() {
                             self.m.account.inc_refused();
                             return Err(BatchRefusal {
                                 err: CallError::OutOfMemory,
                                 affected_actor: default_actor,
                             });
                         }
-                        let kb = Bytes::from_slice(key);
-                        let vb = Bytes::from_slice(val);
+                        let (kb, vb) = (Bytes::from_slice(key), Bytes::from_slice(val));
                         let m_rel = self.m.clone();
                         let sys = m_rel.sys.clone();
                         let mod_scope = m_rel.scope;
                         p2.touched_pending.insert(actor_id);
-                        let pt = self.ensure_pending_turn(actor_id);
-                        let bucket = pt.family_ops.entry(fe.fam.id).or_default();
-                        if let Some(Some((_, prev))) = bucket.insert(kb, Some((vb, new_cost))) {
-                            pt.staged_bytes -= prev;
-                            m_rel.budget.release(&m_rel, prev);
+                        let pt = self.pending_turn(actor_id).map_err(refuse)?;
+                        let (_, bucket) = pt.family_ops.entry(fam.id).or_insert_with(|| (later, HashMap::new()));
+                        let op = FamilyOp {
+                            row: Some((vb.clone(), new_cost)),
+                            staged: new_cost,
+                        };
+                        if let Some(prev) = bucket.insert(kb, op) {
+                            pt.staged_bytes -= prev.staged;
+                            m_rel.budget.release(&m_rel, prev.staged);
                         }
                         pt.staged_bytes += new_cost;
-                        sys.stage_family_put_raw(&mut pt.txn, fe.fam, mod_scope, key.to_vec(), val.to_vec());
+                        sys.stage_family_put_raw(&mut pt.txn, fam, mod_scope, key.to_vec(), vb);
                     }
                 }
                 OpRef::FamilyRemove { actor_id, fh, key } => {
                     self.m.boundary.family_abi_calls.fetch_add(1, Ordering::Relaxed);
-                    let direct = allow_direct
-                        && ((actor_id == 0 && ctx != EntryContext::Init && !self.in_init)
-                            || (actor_id != 0
-                                && p2
-                                    .turn_direct_queue
-                                    .get(&actor_id)
-                                    .and_then(VecDeque::front)
-                                    .copied()
-                                    .unwrap_or(false)));
+                    let direct = p2.turns.direct(actor_id);
+                    let Some((fam, later)) = self.found_family(found, fh).map_err(refuse)? else {
+                        continue;
+                    };
                     if direct {
-                        if let Some(fam) = self.family_handle(fh).map(|fe| fe.fam.clone()) {
+                        {
                             let host_aid = if actor_id == 0 {
                                 0
                             } else {
@@ -6823,7 +7387,7 @@ impl HostState {
                                 .and_then(|b| b.remove(key))
                                 .unwrap_or(0);
                             if prev_cost > 0 {
-                                self.m.budget.release(&self.m, prev_cost);
+                                self.give_back(prev_cost);
                             }
                             let _sg = if actor_id == 0 {
                                 Some(funga_stroma_core::seam::enter_setup_scope(self.m.scope))
@@ -6832,150 +7396,120 @@ impl HostState {
                             };
                             let _ = self.m.sys.family_remove_raw(&fam, host_aid, key);
                         }
-                    } else if let Some(fam) = self.family_handle(fh).map(|fe| fe.fam.clone()) {
+                    } else {
                         let kb = Bytes::from_slice(key);
                         let m_rel = self.m.clone();
                         let sys = m_rel.sys.clone();
                         let mod_scope = m_rel.scope;
-                        p2.touched_pending.insert(actor_id);
-                        let pt = self.ensure_pending_turn(actor_id);
-                        let bucket = pt.family_ops.entry(fam.id).or_default();
-                        if let Some(Some((_, prev))) = bucket.insert(kb, None) {
-                            pt.staged_bytes -= prev;
-                            m_rel.budget.release(&m_rel, prev);
+                        self.pending_turn(actor_id).map_err(refuse)?;
+                        let staged = staged_remove_cost(key.len());
+                        if self.reserve(staged).is_err() {
+                            self.m.account.inc_refused();
+                            return Err(refuse(CallError::OutOfMemory));
                         }
+                        p2.touched_pending.insert(actor_id);
+                        let pt = self.pending_turn(actor_id).map_err(refuse)?;
+                        let (_, bucket) = pt.family_ops.entry(fam.id).or_insert_with(|| (later, HashMap::new()));
+                        if let Some(prev) = bucket.insert(kb, FamilyOp { row: None, staged }) {
+                            pt.staged_bytes -= prev.staged;
+                            m_rel.budget.release(&m_rel, prev.staged);
+                        }
+                        pt.staged_bytes += staged;
                         sys.stage_family_remove(&mut pt.txn, fam, mod_scope, key.to_vec());
                     }
                 }
                 OpRef::Emit { actor_id, handle, val } => {
-                    let direct = allow_direct
-                        && ((actor_id == 0 && ctx != EntryContext::Init && !self.in_init)
-                            || (actor_id != 0
-                                && p2
-                                    .turn_direct_queue
-                                    .get(&actor_id)
-                                    .and_then(VecDeque::front)
-                                    .copied()
-                                    .unwrap_or(false)));
-                    if let Some((core, ev_er)) = self.handle(handle).and_then(|hd| match &hd.erased {
-                        Erased::Event(ev) => Some((hd.core.clone(), ev.clone())),
-                        _ => None,
-                    }) {
-                        let pcharge = if !val.is_empty() && ev_er.subscriber_count() > 0 {
-                            let n = val.len() as i64;
-                            if self.m.budget.reserve(&self.m, n).is_ok() {
-                                let m_rel = self.m.clone();
-                                Some(EventPayloadCharge::new(n, move |rel| {
-                                    m_rel.budget.release(&m_rel, rel);
-                                }))
-                            } else {
-                                self.m.account.inc_refused();
-                                return Err(BatchRefusal {
-                                    err: CallError::OutOfMemory,
-                                    affected_actor: default_actor,
-                                });
-                            }
-                        } else {
-                            None
-                        };
-                        if direct {
-                            if batch_wg.is_some() {
-                                deferred_direct.push(DeferredDirect::Emit {
-                                    ev: ev_er,
-                                    val,
-                                    pcharge,
-                                });
-                            } else {
-                                let _ = ev_er.emit_charged(val, None, pcharge);
-                            }
-                        } else {
-                            let sender = self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id);
-                            let mid = self.m.id;
-                            let ev_c = ev_er;
-                            let vb = Bytes::from_slice(val);
-                            let label = core.label();
-                            p2.touched_pending.insert(actor_id);
-                            let pt = self.ensure_pending_turn(actor_id);
-                            pt.txn.stage_send(
-                                label,
-                                sender,
-                                mid,
-                                Box::new(move || {
-                                    let _ = ev_c.emit_charged(&vb, None, pcharge);
-                                    Ok(())
-                                }),
-                            );
-                        }
+                    let direct = p2.turns.direct(actor_id);
+                    let Some(open) = self.found_slot(found, handle, Dir::Emit).map_err(refuse)? else {
+                        continue;
+                    };
+                    let Some(ev) = open.event().cloned() else { continue };
+                    if !direct {
+                        self.pending_turn(actor_id).map_err(refuse)?;
+                    }
+                    // Whoever hears it holds it from then on. Until it is staged no more somebody may come to listen.
+                    let n = val.len() as i64;
+                    let held = if n == 0 {
+                        None
+                    } else if !direct || *self.price.get_mut() > 0 {
+                        Some(self.hold(n).map_err(refuse)?)
+                    } else if ev.subscriber_count() > 0 {
+                        // Somebody came to listen since the batch was looked at.
+                        self.m.budget.charge_unbounded(&self.m, n);
+                        Some(Charge::of(&self.m, n))
+                    } else {
+                        None
+                    };
+                    let pcharge = held.map(|held| EventPayloadCharge::new(n, move |_| drop(held)));
+                    if !direct {
+                        let sender = self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id);
+                        let (mid, m, later) = (self.m.id, self.m.clone(), open.later(Dir::Emit));
+                        let (held, val) = (self.hold(cost::ENVELOPE).map_err(refuse)?, Bytes::from_slice(val));
+                        p2.touched_pending.insert(actor_id);
+                        let pt = self.pending_turn(actor_id).map_err(refuse)?;
+                        pt.txn.stage_send_at(
+                            open.core().clone(),
+                            sender,
+                            mid,
+                            Box::new(move |_| {
+                                m.still(&later)?;
+                                drop(held);
+                                let _ = ev.emit_charged(&val, None, pcharge);
+                                Ok(())
+                            }),
+                        );
+                    } else if batch_wg.is_some() {
+                        deferred_direct.push(DeferredDirect::Emit { ev, val, pcharge });
+                    } else {
+                        let _ = ev.emit_charged(val, None, pcharge);
                     }
                 }
                 OpRef::Send { actor_id, handle, val } => {
-                    let direct = allow_direct
-                        && ((actor_id == 0 && ctx != EntryContext::Init && !self.in_init)
-                            || (actor_id != 0
-                                && p2
-                                    .turn_direct_queue
-                                    .get(&actor_id)
-                                    .and_then(VecDeque::front)
-                                    .copied()
-                                    .unwrap_or(false)));
-                    if let Some((core, req)) = self.handle(handle).and_then(|hd| match &hd.erased {
-                        Erased::Req(r) => Some((hd.core.clone(), r.clone())),
-                        _ => None,
-                    }) {
-                        let env_charge = cost::ENVELOPE.saturating_add(val.len() as i64);
-                        let _mg = funga_stroma_core::seam::enter_sender_mod_name(Some(self.m.name_arc.clone()));
-                        if actor_id == 0 {
-                            let staged = req
-                                .reserve_send(0, 0, self.m.id, Bytes::from_slice(val), None, None, env_charge)
-                                .map_err(|e| BatchRefusal {
-                                    err: e,
-                                    affected_actor: default_actor,
-                                })?;
-                            let mid = self.m.id;
-                            p2.touched_pending.insert(0);
-                            let pt = self.ensure_pending_turn(0);
-                            pt.txn
-                                .stage_send_at(core, 0, mid, Box::new(move |rt| staged.commit(rt.now())));
-                        } else {
-                            let sender = self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id);
-                            if let Some(ga) = self.actor_by_idx_mut(actor_id)
-                                && let Some(win) = ga.declared_targets.get_mut(&handle)
-                            {
-                                win.used_this_entry = win.used_this_entry.saturating_add(1);
-                            }
-                            let _ag = funga_stroma_core::seam::enter_actor(sender);
-                            let staged = req
-                                .stage_from_place(sender, sender, self.m.id, val, None, None, env_charge)
-                                .map_err(|e| BatchRefusal {
-                                    err: e,
-                                    affected_actor: default_actor,
-                                })?;
-                            if direct {
-                                if batch_wg.is_some() {
-                                    deferred_direct.push(DeferredDirect::SendStaged {
-                                        staged,
-                                        sender,
-                                        label: core.label(),
-                                    });
-                                } else if let Err(err) = staged.commit(self.m.sys.rt.now()) {
-                                    self.m
-                                        .sys
-                                        .record_commit_send_failure(sender, self.m.id, &core.label(), &err);
-                                }
-                            } else {
-                                let mid = self.m.id;
-                                p2.touched_pending.insert(actor_id);
-                                let pt = self.ensure_pending_turn(actor_id);
-                                pt.txn
-                                    .stage_send_at(core, sender, mid, Box::new(move |rt| staged.commit(rt.now())));
-                            }
+                    let direct = p2.turns.direct(actor_id);
+                    let (open, staged) = match found {
+                        Found::Message(open, staged) => (open, staged),
+                        found => {
+                            let Some(open) = self.found_slot(found, handle, Dir::Call).map_err(refuse)? else {
+                                continue;
+                            };
+                            let staged = self.place_message(actor_id, handle, &open, val).map_err(refuse)?;
+                            (open, staged)
                         }
+                    };
+                    let core = open.core().clone();
+                    let sender = self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id);
+                    let held = cost::ENVELOPE.saturating_add(val.len() as i64);
+                    if direct && actor_id != 0 {
+                        let held = self.hold(held).map_err(refuse)?;
+                        if batch_wg.is_some() {
+                            deferred_direct.push(DeferredDirect::SendStaged {
+                                staged,
+                                held,
+                                sender,
+                                label: core.label(),
+                            });
+                            continue;
+                        }
+                        drop(held);
+                        if let Err(err) = staged.commit(self.m.sys.rt.now()) {
+                            self.m
+                                .sys
+                                .record_commit_send_failure(sender, self.m.id, &core.label(), &err);
+                        }
+                    } else {
+                        self.pending_turn(actor_id).map_err(refuse)?;
+                        let held = self.hold(held).map_err(refuse)?;
+                        let commit = if_still(self.m.clone(), open.later(Dir::Call), staged, held);
+                        p2.touched_pending.insert(actor_id);
+                        let mid = self.m.id;
+                        let pt = self.pending_turn(actor_id).map_err(refuse)?;
+                        pt.txn.stage_send_at(core, sender, mid, commit);
                     }
                 }
                 OpRef::Reply { token, status, payload } => {
                     if token != 0 || (status != STATUS_OK && status != STATUS_ONEWAY_OK) {
                         let n = payload.len() as i64;
-                        if n > 0 && self.m.budget.reserve(&self.m, n).is_err() {
+                        if n > 0 && self.reserve(n).is_err() {
                             self.m.account.inc_refused();
                             return Err(BatchRefusal {
                                 err: CallError::OutOfMemory,
@@ -7002,9 +7536,7 @@ impl HostState {
                             }
                         }
                     }
-                    if let Some(q) = p2.turn_direct_queue.get_mut(&actor_id) {
-                        let _ = q.pop_front();
-                    }
+                    p2.turns.ended(actor_id);
                     if committed {
                         if p2.remaining_setup_ops > 0 {
                             if let Some(pt) = self.pending_turns.remove(&actor_id) {
@@ -7017,6 +7549,7 @@ impl HostState {
                         self.abort_pending_turn(actor_id);
                     }
                 }
+                OpRef::Call { .. } if p2.has_setup_ops => calls.push(op),
                 OpRef::Call {
                     actor_id,
                     call_id,
@@ -7031,6 +7564,7 @@ impl HostState {
                     self.handle_async_call(actor_id, call_id, handle, limit, req);
                 }
                 OpRef::CancelCall { call_id } => {
+                    calls.retain(|c| !matches!(c, OpRef::Call { call_id: c, .. } if *c == call_id));
                     let _ = self.remove_outbound(call_id);
                 }
                 OpRef::SendAsync {
@@ -7043,7 +7577,11 @@ impl HostState {
                         p2.new_outbound.push(call_id);
                     }
                     p2.touched_pending.insert(actor_id);
-                    self.handle_send_async(actor_id, call_id, target, msg);
+                    let held = match found {
+                        Found::Memory(held) => held,
+                        _ => None,
+                    };
+                    self.handle_send_async(actor_id, call_id, target, msg, held);
                 }
                 OpRef::FamilyRead {
                     actor_id,
@@ -7086,54 +7624,29 @@ impl HostState {
                     handle,
                     msg,
                 } => {
-                    if delay_ms < self.m.caps.min_timer_delay_ms {
-                        self.m.account.inc_refused();
-                        return Err(BatchRefusal {
-                            err: CallError::Refused(Refusal::new(
-                                "core/Now@1",
-                                "timer",
-                                RefusalReason::RateLimited,
-                                format!(
-                                    "named timer delay_ms {delay_ms} is below minimum {}",
-                                    self.m.caps.min_timer_delay_ms
-                                ),
-                            )),
-                            affected_actor: default_actor,
-                        });
-                    }
-                    if let Some(hd) = self.handle(handle).cloned() {
+                    if let Some(open) = self.look_wid(handle, Dir::Call) {
                         let sender_actor = if actor_id == 0 {
                             0
                         } else {
                             self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
                         };
+                        let timer_direct = p2.turns.timer_direct(actor_id, staged);
+                        if !timer_direct {
+                            self.pending_turn(actor_id).map_err(refuse)?;
+                        }
                         let charge = cost::TIMER
                             .saturating_add(timer_key.len() as i64)
                             .saturating_add(msg.len() as i64);
-                        if self.m.budget.reserve(&self.m, charge).is_err() {
+                        if self.reserve(charge).is_err() {
                             self.m.account.inc_refused();
-                            return Err(BatchRefusal {
-                                err: CallError::OutOfMemory,
-                                affected_actor: default_actor,
-                            });
+                            return Err(refuse(CallError::OutOfMemory));
                         }
-                        let is_direct_turn = actor_id != 0
-                            && p2
-                                .turn_direct_queue
-                                .get(&actor_id)
-                                .and_then(VecDeque::front)
-                                .copied()
-                                .unwrap_or(false);
-                        let timer_direct = allow_direct
-                            && ((!staged && ctx != EntryContext::Init && !self.in_init)
-                                || (actor_id == 0 && ctx != EntryContext::Init && !self.in_init)
-                                || is_direct_turn);
                         if timer_direct {
                             let deadline = self.m.sys.rt.now().add(Duration::from_millis(delay_ms));
                             if let Err(err) = self.m.arm_host_named_timer(
                                 timer_key.to_string(),
                                 deadline,
-                                hd.core,
+                                open.later(Dir::Call),
                                 sender_actor,
                                 msg.to_vec(),
                                 charge,
@@ -7145,11 +7658,11 @@ impl HostState {
                             }
                         } else {
                             p2.touched_pending.insert(actor_id);
-                            let pt = self.ensure_pending_turn(actor_id);
+                            let pt = self.pending_turn(actor_id).map_err(refuse)?;
                             pt.named_timer_ops.push(PendingNamedTimerOp::Arm {
                                 key: timer_key.to_string(),
                                 delay_ms,
-                                target_core: hd.core,
+                                target: open.later(Dir::Call),
                                 sender_actor,
                                 msg: msg.to_vec(),
                                 charge,
@@ -7162,24 +7675,21 @@ impl HostState {
                     staged,
                     timer_key,
                 } => {
-                    let is_direct_turn = actor_id != 0
-                        && p2
-                            .turn_direct_queue
-                            .get(&actor_id)
-                            .and_then(VecDeque::front)
-                            .copied()
-                            .unwrap_or(false);
-                    let timer_direct = allow_direct
-                        && ((!staged && ctx != EntryContext::Init && !self.in_init)
-                            || (actor_id == 0 && ctx != EntryContext::Init && !self.in_init)
-                            || is_direct_turn);
+                    let timer_direct = p2.turns.timer_direct(actor_id, staged);
                     if timer_direct {
                         let _ = self.m.cancel_host_named_timer(timer_key);
                     } else {
+                        self.pending_turn(actor_id).map_err(refuse)?;
+                        let charge = cost::ENVELOPE.saturating_add(timer_key.len() as i64);
+                        if self.reserve(charge).is_err() {
+                            self.m.account.inc_refused();
+                            return Err(refuse(CallError::OutOfMemory));
+                        }
                         p2.touched_pending.insert(actor_id);
-                        let pt = self.ensure_pending_turn(actor_id);
+                        let pt = self.pending_turn(actor_id).map_err(refuse)?;
                         pt.named_timer_ops.push(PendingNamedTimerOp::Cancel {
                             key: timer_key.to_string(),
+                            charge,
                         });
                     }
                 }
@@ -7204,15 +7714,7 @@ impl HostState {
                     self.record_decode_fail(handle_or_fh, is_family, detail);
                 }
                 OpRef::HaltFailed { reason } => {
-                    let clamped = if reason.len() <= MAX_LOG_LEN {
-                        reason
-                    } else {
-                        let mut end = MAX_LOG_LEN;
-                        while end > 0 && !reason.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        reason.get(..end).unwrap_or("")
-                    };
+                    let clamped = cut(reason, MAX_TEXT_LEN);
                     self.halted_failed = Some(clamped.to_string());
                 }
                 OpRef::NoteSendFull { handle, count } => {
@@ -7225,16 +7727,14 @@ impl HostState {
                     {
                         c.record(
                             funga_stroma::faults::Issue::PassedFull,
-                            &hd.core.kind,
+                            &hd.kind,
                             self.m.name.to_string(),
                         );
                     }
                     if self.m.caps.trust_guest_telemetry {
-                        if let Some(hd) = self.handle(handle)
-                            && let Erased::Req(req) = &hd.erased
-                        {
+                        if let Some(hd) = self.handle(handle) {
                             for _ in 0..count.min(64) {
-                                req.note_refused_full();
+                                hd.note_refused_full();
                             }
                         }
                         if let Some(aid) = default_actor
@@ -7280,15 +7780,19 @@ impl HostState {
                         self.m.record_dropped_logs(clamped_lines, clamped_bytes);
                     }
                 }
-                OpRef::NoteClockUsed { count } => {
+                OpRef::NoteClockUsed { count } if self.m.caps.trust_guest_telemetry => {
                     let now_ns = self.m.sys.rt.now().0;
                     for _ in 0..count.min(64) {
                         let _ = self.m.grants.check_clock_for_entry(&self.m.name, now_ns);
                     }
                 }
+                OpRef::NoteClockUsed { .. } => {}
             }
         }
 
+        #[cfg(test)]
+        self.unspent.push((*self.price.get_mut()).max(0));
+        *self.price.get_mut() = UNPRICED;
         drop(batch_wg.take());
         let ready = std::mem::take(&mut p2.ready_to_commit_turns);
         for (aid, pt) in ready {
@@ -7301,7 +7805,13 @@ impl HostState {
                     DeferredDirect::Emit { ev, val, pcharge } => {
                         let _ = ev.emit_charged(val, None, pcharge);
                     }
-                    DeferredDirect::SendStaged { staged, sender, label } => {
+                    DeferredDirect::SendStaged {
+                        staged,
+                        held,
+                        sender,
+                        label,
+                    } => {
+                        drop(held);
                         if let Err(err) = staged.commit(self.m.sys.rt.now()) {
                             self.m.sys.record_commit_send_failure(sender, self.m.id, &label, &err);
                         }
@@ -7309,31 +7819,89 @@ impl HostState {
                 }
             }
         }
+        for op in calls {
+            if let OpRef::Call {
+                actor_id,
+                call_id,
+                handle,
+                limit,
+                req,
+            } = op
+                && (actor_id == 0 || self.actor_by_idx(actor_id).is_some_and(|ga| ga.alive))
+            {
+                self.m.boundary.calls_out.fetch_add(1, Ordering::Relaxed);
+                self.handle_async_call(actor_id, call_id, handle, limit, req);
+            }
+        }
         Ok(())
     }
 
-    fn ensure_pending_turn(&mut self, actor_id: u32) -> &mut PendingTurn {
+    /// The slot that the first look at the batch found, or the one that was opened in it. `None` if the module let go of it.
+    fn found_slot(&self, found: Found, handle: u32, dir: Dir) -> Result<Option<Open>, CallError> {
+        if let Found::Slot(open) = found {
+            return Ok(Some(open).filter(|o| !o.core().is_gone()));
+        }
+        let Some(hd) = self.handle(handle) else {
+            return Ok(None);
+        };
+        let open = self.m.may_handle(hd, dir).map_err(CallError::Refused)?;
+        Ok(Some(open))
+    }
+
+    /// The same for a family to write to, with what to ask when the handler ends.
+    fn found_family(
+        &self,
+        found: Found,
+        fh: u32,
+    ) -> Result<Option<(Arc<funga_stroma_core::system::FamilyIdx>, Later)>, CallError> {
+        if let Found::Family(fam, later) = found {
+            return Ok(Some((fam, later)));
+        }
+        let Some(fe) = self.family_handle(fh) else {
+            return Ok(None);
+        };
+        let fam = self.m.ask_family_write(fe).map_err(CallError::Refused)?;
+        Ok(Some((fam.clone(), Later::Family(fam, fe.write_dir()))))
+    }
+
+    /// What a handler wrote before it waited becomes real now: whether the module may still write there.
+    fn ask_staged_writes(&self, actor_id: u32) -> Result<(), CallError> {
+        let Some(pt) = self.pending_turns.get(&actor_id) else {
+            return Ok(());
+        };
+        let states = pt.state_ops.values().map(|(_, later)| later);
+        let mut all = states.chain(pt.family_ops.values().map(|(later, _)| later));
+        all.try_for_each(|later| self.m.still(later))
+    }
+
+    /// The turn that `actor_id` has open. It is opened if there is room for it.
+    fn pending_turn(&mut self, actor_id: u32) -> Result<&mut PendingTurn, CallError> {
+        if !self.pending_turns.contains_key(&actor_id) && self.reserve(cost::ENVELOPE).is_err() {
+            self.m.account.inc_refused();
+            return Err(CallError::OutOfMemory);
+        }
+        Ok(self.open_turn(actor_id))
+    }
+
+    /// The same; a new one has its memory already.
+    fn open_turn(&mut self, actor_id: u32) -> &mut PendingTurn {
         let (host_aid, is_group) = self
             .actor_by_idx(actor_id)
             .map(|ga| (ga.rec.id, matches!(ga.trig, Trig::Group { .. })))
             .unwrap_or((0, false));
-        let m = self.m.clone();
-        self.pending_turns.entry(actor_id).or_insert_with(|| {
-            let _ = m.budget.reserve(&m, cost::ENVELOPE);
-            PendingTurn {
-                txn: if is_group {
-                    funga_stroma_core::WriteTxn::new_group(host_aid)
-                } else {
-                    funga_stroma_core::WriteTxn::new(host_aid)
-                },
-                base_charge: cost::ENVELOPE,
-                staged_bytes: 0,
-                state_ops: HashMap::new(),
-                state_handles_touched: Vec::new(),
-                family_ops: HashMap::new(),
-                named_timer_ops: Vec::new(),
-                suspended_count: 0,
-            }
+        self.pending_turns.entry(actor_id).or_insert_with(|| PendingTurn {
+            txn: if is_group {
+                funga_stroma_core::WriteTxn::new_group(host_aid)
+            } else {
+                funga_stroma_core::WriteTxn::new(host_aid)
+            },
+            base_charge: cost::ENVELOPE,
+            staged_bytes: 0,
+            state_ops: HashMap::new(),
+            state_handles_touched: Vec::new(),
+            family_ops: HashMap::new(),
+            named_timer_ops: Vec::new(),
+            suspended_count: 0,
         })
     }
 
@@ -7347,47 +7915,29 @@ impl HostState {
     ) {
         let owner = (actor_id != 0).then_some(actor_id);
         let _ = self.try_rebind_handle(handle);
-        let Some(hd) = self.handle(handle).cloned() else {
-            self.insert_immediate_reply(
-                call_id,
-                owner,
-                AsyncReply::Call {
-                    call_id,
-                    status: REPLY_STATUS_CALL_ERR,
-                    payload: CallError::InvalidHandle.to_bytes(),
-                },
-            );
-            return;
+        let asked = match self.handle(handle) {
+            Some(hd) => self.m.may_handle(hd, Dir::Call).map_err(CallError::Refused),
+            None => Err(CallError::InvalidHandle),
         };
-        if !hd.own {
-            let now_ns = self.m.sys.rt.now().0;
-            if let Err(mut r) = self
-                .m
-                .grants
-                .allowed_key_ns(&self.m.name, &hd.kind, &hd.core.key, Dir::Call, now_ns)
-            {
-                self.m
-                    .sys
-                    .enrich_refusal_with_exports(&self.m.name, &mut r, &hd.kind, Some(&hd.core.key));
-                self.m.record_perm_refusal(&r);
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                r.target = hd.declared_kind.clone();
+        let target = match asked {
+            Ok(target) => target,
+            Err(e) => {
                 self.insert_immediate_reply(
                     call_id,
                     owner,
                     AsyncReply::Call {
                         call_id,
                         status: REPLY_STATUS_CALL_ERR,
-                        payload: CallError::Refused(r).to_bytes(),
+                        payload: e.to_bytes(),
                     },
                 );
                 return;
             }
-        }
+        };
         let sender_actor = owner
             .and_then(|aid| self.actor_by_idx(aid).map(|ga| ga.rec.id))
             .unwrap_or(0);
-        if let Some(err) = self.m.sys.call_target_error(&hd.core, sender_actor) {
+        if let Some(err) = self.m.sys.call_target_error(target.core(), sender_actor) {
             self.insert_immediate_reply(
                 call_id,
                 owner,
@@ -7399,7 +7949,7 @@ impl HostState {
             );
             return;
         }
-        let Erased::Req(req_er) = &hd.erased else {
+        let Some(req_er) = target.req() else {
             self.insert_immediate_reply(
                 call_id,
                 owner,
@@ -7425,6 +7975,26 @@ impl HostState {
             );
             return;
         }
+        // Everything else is asked first, so that only what goes out counts against the limit.
+        let checked = req_er
+            .check_size(req_bytes.len())
+            .and_then(|()| self.m.use_open(&target, Dir::Call));
+        let used = match checked {
+            Ok(used) => used,
+            Err(e) => {
+                self.m.budget.release(&self.m, charge);
+                self.insert_immediate_reply(
+                    call_id,
+                    owner,
+                    AsyncReply::Call {
+                        call_id,
+                        status: REPLY_STATUS_CALL_ERR,
+                        payload: e.to_bytes(),
+                    },
+                );
+                return;
+            }
+        };
         let now = self.m.sys.rt.now();
         let _ag = funga_stroma_core::seam::enter_actor(sender_actor);
         let _mg = funga_stroma_core::seam::enter_sender_mod_name(Some(self.m.name_arc.clone()));
@@ -7436,7 +8006,8 @@ impl HostState {
         match req_er.send_for(req_bytes, self.m.id, want, None, None, now, cost::ENVELOPE) {
             Ok(Some(rx)) => {
                 let deadline = limit.map(|l| {
-                    let dl = now.add(Duration::from_millis(l.ms));
+                    // An answer is not waited for shorter than for a timer.
+                    let dl = now.add(Duration::from_millis(l.ms.max(self.m.caps.min_timer_delay_ms)));
                     self.m.sys.rt.sleep_until_classed(dl, TimerClass::OneShot)
                 });
                 self.outbound.insert(
@@ -7447,7 +8018,8 @@ impl HostState {
                         owner_actor: owner,
                         charge,
                         started_ns: now.0.max(1),
-                        target_kind: hd.kind,
+                        target_kind: target.core().kind.to_string(),
+                        target: Some(target.later(Dir::Call)),
                     },
                 );
                 self.refresh_waiting_call_state();
@@ -7471,8 +8043,9 @@ impl HostState {
                     self.full_targets
                         .entry(actor_id)
                         .or_default()
-                        .insert(hd.core.kind.to_string());
+                        .insert(target.core().kind.to_string());
                 }
+                self.m.grants.take_back(&self.m.name, used.into_iter().collect());
                 self.m.budget.release(&self.m, charge);
                 self.insert_immediate_reply(
                     call_id,
@@ -7492,7 +8065,16 @@ impl HostState {
     /// `.await` (under the `25%`/`50%` sender-share limits, returning `Err(CallError::Full)`
     /// immediately if full) and stages delivery in `PendingTurn` so it delivers at handler commit
     /// with the rest of the handler's writes.
-    fn handle_send_async(&mut self, actor_id: u32, call_id: u64, target: SendAsyncTargetRef<'_>, msg: &[u8]) {
+    ///
+    /// `held`: memory for the message and for a turn, `None` if there was none.
+    fn handle_send_async(
+        &mut self,
+        actor_id: u32,
+        call_id: u64,
+        target: SendAsyncTargetRef<'_>,
+        msg: &[u8],
+        held: Option<Charge>,
+    ) {
         let owner = (actor_id != 0).then_some(actor_id);
         let reply_err = |this: &mut Self, err: CallError| {
             this.insert_immediate_reply(
@@ -7510,101 +8092,58 @@ impl HostState {
             reply_err(self, CallError::OutOfMemory);
             return;
         }
-        let resolved_core: Result<(Arc<SlotCore>, String, bool), CallError> = match target {
+        // Asked before anything is looked up: whether there is such a slot is for those to know who may use it.
+        let asked = match target {
             SendAsyncTargetRef::Handle(wid) => {
                 let _ = self.try_rebind_handle(wid);
                 match self.handle(wid) {
-                    Some(hd) => Ok((hd.core.clone(), hd.declared_kind.clone(), hd.own)),
+                    Some(hd) => self.m.may_handle(hd, Dir::Call).map_err(CallError::Refused),
                     None => Err(CallError::InvalidHandle),
                 }
             }
             SendAsyncTargetRef::FamilyKey { fh, kind, key } => {
-                let (eff_kind, ns, declared, own) = match self.family_handle(fh) {
-                    Some(fe) => (
-                        fe.fam.kind.to_string(),
-                        fe.fam.ns.clone(),
-                        fe.declared_kind.clone(),
-                        fe.own,
-                    ),
+                let (eff_kind, ns, declared) = match self.family_handle(fh) {
+                    Some(fe) => (fe.kind().to_string(), fe.ns().to_vec(), fe.declared_kind.clone()),
                     None => {
                         let rk = crate::decl::resolve_kind_for_module(kind, &self.m.name);
-                        let ek = self.m.resolve_imported_kind(&rk);
-                        let own = ek.split_once('/').is_some_and(|(p, _)| p == self.m.name);
-                        (ek, Vec::new(), rk, own)
+                        (self.m.resolve_imported_kind(&rk), Vec::new(), rk)
                     }
                 };
-                match self.m.sys.lookup_ns(&eff_kind, &ns, key).filter(|c| !c.is_gone()) {
-                    Some(c) => {
-                        let is_own = own || (c.module() == Some(self.m.id) && !c.placeholder.load(Ordering::SeqCst));
-                        Ok((c, declared, is_own))
-                    }
-                    None => Err(CallError::Gone(format!(
-                        "keyed message target `{declared}` has no live listener for this key"
-                    ))),
-                }
+                self.may_target(&eff_kind, &ns, key, &declared, "has no live listener for this key")
             }
             SendAsyncTargetRef::DynamicSlot { kind, key } => {
                 let rk = crate::decl::resolve_kind_for_module(kind, &self.m.name);
                 let eff_kind = self.m.resolve_imported_kind(&rk);
-                let own = eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                    && !crate::module::RESERVED_SHARED_PREFIXES
+                let covered = self.m.name_is_own(&eff_kind) || {
+                    let decl = self.m.decl.read();
+                    decl.derived_needs()
                         .iter()
-                        .any(|&rp| eff_kind.starts_with(&format!("{rp}/")));
-                if !own {
-                    let covered = {
-                        let decl = self.m.decl.read();
-                        decl.derived_needs()
-                            .iter()
-                            .any(|n| n.covers_kind(&rk) && n.dir() == "call")
-                    };
-                    if !covered {
-                        let r = Refusal::new(
-                            rk.clone(),
-                            "call",
-                            RefusalReason::NoGrant,
-                            format!("dynamic send target `{rk}` is not covered by any declared need or pattern"),
-                        );
-                        self.m.record_perm_refusal(&r);
-                        self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                        reply_err(self, CallError::Refused(r));
-                        return;
-                    }
-                }
-                match self.m.sys.lookup(&eff_kind, key).filter(|c| !c.is_gone()) {
-                    Some(c) => {
-                        let is_own = own || (c.module() == Some(self.m.id) && !c.placeholder.load(Ordering::SeqCst));
-                        Ok((c, rk, is_own))
-                    }
-                    None => Err(CallError::Gone(format!("dynamic send target `{rk}` not found"))),
+                        .any(|n| n.covers_kind(&rk) && n.dir() == "call")
+                };
+                if covered {
+                    self.may_target(&eff_kind, &[], key, &rk, "not found")
+                } else {
+                    let rk = cut(&rk, MAX_KIND_LEN);
+                    let r = Refusal::new(
+                        rk,
+                        "call",
+                        RefusalReason::NoGrant,
+                        format!("dynamic send target `{rk}` is not covered by any declared need or pattern"),
+                    );
+                    self.m.record_perm_refusal(&r);
+                    self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
+                    Err(CallError::Refused(r))
                 }
             }
         };
-
-        let (core, declared_kind, own) = match resolved_core {
-            Ok(t) => t,
+        let open = match asked {
+            Ok(open) => open,
             Err(e) => {
                 reply_err(self, e);
                 return;
             }
         };
-
-        if !own {
-            let now_ns = self.m.sys.rt.now().0;
-            if let Err(mut r) = self
-                .m
-                .grants
-                .allowed_key_ns(&self.m.name, &core.kind, &core.key, Dir::Call, now_ns)
-            {
-                self.m
-                    .sys
-                    .enrich_refusal_with_exports(&self.m.name, &mut r, &core.kind, Some(&core.key));
-                self.m.record_perm_refusal(&r);
-                self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
-                r.target = declared_kind;
-                reply_err(self, CallError::Refused(r));
-                return;
-            }
-        }
+        let core = open.core().clone();
         let sender_actor = owner
             .and_then(|aid| self.actor_by_idx(aid).map(|ga| ga.rec.id))
             .unwrap_or(0);
@@ -7612,63 +8151,30 @@ impl HostState {
             reply_err(self, err);
             return;
         }
-        let Some(Erased::Req(req)) = self.m.sys.erased(&core) else {
+        let Some(req) = open.req().cloned() else {
             reply_err(self, CallError::InvalidHandle);
             return;
         };
-        let env_charge = cost::ENVELOPE.saturating_add(msg.len() as i64);
-        if self.m.budget.check(&self.m, env_charge).is_err() {
+        // The size first: it is wrong whatever is free, and nothing is used up for it.
+        if let Err(e) = req.check_size(msg.len()) {
+            reply_err(self, e);
+            return;
+        }
+        let Some(held) = held else {
             self.m.account.inc_refused();
             reply_err(self, CallError::OutOfMemory);
             return;
-        }
-        let _ag = funga_stroma_core::seam::enter_actor(sender_actor);
-        let _mg = funga_stroma_core::seam::enter_sender_mod_name(Some(self.m.name_arc.clone()));
-        // If `target` is a declared `To<M>` handle on `actor_id` with an unused active-turn
-        // reserved place, release one reserved place first so `to.send_async` can use the actor's
-        // full 25% share.
-        let consumed_declared_place = if actor_id != 0
-            && let SendAsyncTargetRef::Handle(wid) = target
-        {
-            if let Some(ga) = self.actor_by_idx_mut(actor_id)
-                && let Some(win) = ga.declared_targets.get_mut(&wid)
-                && win.active_reserved > win.used_this_entry
-            {
-                win.active_reserved -= 1;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
         };
-        if consumed_declared_place {
-            req.release_places(sender_actor, 1);
-        }
-        match req.reserve_send(
-            sender_actor,
-            sender_actor,
-            self.m.id,
-            Bytes::from_slice(msg),
-            None,
-            None,
-            env_charge,
-        ) {
-            Ok(staged) => {
-                let mid = self.m.id;
-                let pt = self.ensure_pending_turn(actor_id);
-                pt.txn
-                    .stage_send_at(core, sender_actor, mid, Box::new(move |rt| staged.commit(rt.now())));
-                self.insert_immediate_reply(
+        match self.stage_async(actor_id, &target, &open, req.as_ref(), sender_actor, msg, held) {
+            Ok(()) => self.insert_immediate_reply(
+                call_id,
+                owner,
+                AsyncReply::Call {
                     call_id,
-                    owner,
-                    AsyncReply::Call {
-                        call_id,
-                        status: REPLY_STATUS_ONEWAY_OK,
-                        payload: Vec::new(),
-                    },
-                );
-            }
+                    status: REPLY_STATUS_ONEWAY_OK,
+                    payload: Vec::new(),
+                },
+            ),
             Err(e) => {
                 #[cfg(feature = "faults")]
                 if e == CallError::Full && actor_id != 0 && self.m.sys.ledger.faults.get().is_some() {
@@ -7682,6 +8188,78 @@ impl HostState {
         }
     }
 
+    /// Stage a message for the end of the handler. If it is refused, for whatever reason, everything is as before, also whether
+    /// the handler has anything staged.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_async(
+        &mut self,
+        actor_id: u32,
+        target: &SendAsyncTargetRef<'_>,
+        open: &Open,
+        req: &dyn ErasedReq,
+        sender: u64,
+        msg: &[u8],
+        mut held: Charge,
+    ) -> Result<(), CallError> {
+        let env_charge = cost::ENVELOPE.saturating_add(msg.len() as i64);
+        let for_turn = held.split(cost::ENVELOPE);
+        let (from, payload) = (self.m.id, Bytes::from_slice(msg));
+        let _ag = funga_stroma_core::seam::enter_actor(sender);
+        let _mg = funga_stroma_core::seam::enter_sender_mod_name(Some(self.m.name_arc.clone()));
+        // If the target is a declared `To<M>` of the actor that has a place left for this entry, that one is given back first, so
+        // that the sender can use its whole share.
+        let mut declared = match target {
+            SendAsyncTargetRef::Handle(wid) => self
+                .actor_by_idx_mut(actor_id)
+                .and_then(|ga| ga.declared_targets.get_mut(wid))
+                .and_then(|win| win.places.as_mut())
+                .filter(|p| p.slot == open.core().id && p.left > 0),
+            _ => None,
+        };
+        if let Some(places) = &mut declared {
+            places.left -= 1;
+            req.release_places(sender, 1);
+        }
+        let staged = req
+            .reserve_send(sender, sender, from, payload, None, None, env_charge)
+            .inspect_err(|_| {
+                if let Some(places) = declared {
+                    places.left += req.reserve_places(sender, 1).unwrap_or(0) as u32;
+                }
+            })?;
+        let used = self.m.use_open(open, Dir::Call)?;
+        self.batch_uses.extend(used);
+        // Nothing can fail from here on.
+        let commit = if_still(self.m.clone(), open.later(Dir::Call), staged, held);
+        let mid = self.m.id;
+        if !self.pending_turns.contains_key(&actor_id) {
+            for_turn.keep();
+        }
+        let pt = self.open_turn(actor_id);
+        pt.txn.stage_send_at(open.core().clone(), sender, mid, commit);
+        Ok(())
+    }
+
+    /// The request slot of that name, to send to. Not counted yet.
+    fn may_target(&self, kind: &str, ns: &[u8], key: &[u8], declared: &str, absent: &str) -> Result<Open, CallError> {
+        match self.m.may_named(kind, ns, key, Dir::Call) {
+            Ok(Some(open)) => Ok(open),
+            // To ask for what is not there is a use too: how often a module may do that has the same limit.
+            Ok(None) => match self.m.ask_named(kind, ns, key, Dir::Call) {
+                Err(CallError::Refused(mut r)) => {
+                    r.target = cut(declared, MAX_KIND_LEN).to_string();
+                    Err(CallError::Refused(r))
+                }
+                _ => Err(CallError::Gone(format!("send target `{declared}` {absent}"))),
+            },
+            Err(CallError::Refused(mut r)) => {
+                r.target = cut(declared, MAX_KIND_LEN).to_string();
+                Err(CallError::Refused(r))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn handle_sleep_op(&mut self, actor_id: u32, call_id: u64, ms: u64, flags: u8) {
         let owner = (actor_id != 0).then_some(actor_id);
         let periodic = (flags & SLEEP_FLAG_PERIODIC) != 0;
@@ -7691,7 +8269,8 @@ impl HostState {
         } else {
             TimerClass::OneShot
         };
-        if let Err(e) = self.check_service_live("core/Now@1") {
+        let asked = self.check_delay(ms).and_then(|()| self.m.ask_service("core/Now@1"));
+        if let Err(e) = asked.map(|used| self.batch_uses.extend(used)) {
             self.insert_immediate_reply(
                 call_id,
                 owner,
@@ -7744,7 +8323,7 @@ impl HostState {
                 }
                 self.logs.push(msg.clone());
                 self.m.health.errors.fetch_add(1, Ordering::Relaxed);
-                *self.m.health.last_error.lock() = Some(msg.clone());
+                self.m.note_error(&msg);
                 self.m.note_failure_now();
                 if let Some((_, _, rec)) = actor_info {
                     rec.health.errors.fetch_add(1, Ordering::Relaxed);
@@ -7792,7 +8371,8 @@ impl HostState {
     fn handle_random_bytes_op(&mut self, actor_id: u32, call_id: u64, len: u32) {
         self.record_opened_need("core/RandomBytes@1", "service", "service");
         let owner = (actor_id != 0).then_some(actor_id);
-        if let Err(e) = self.check_service_live("core/RandomBytes@1") {
+        let asked = self.m.ask_service("core/RandomBytes@1");
+        if let Err(e) = asked.map(|used| self.batch_uses.extend(used)) {
             self.insert_immediate_reply(
                 call_id,
                 owner,
@@ -7935,6 +8515,7 @@ impl HostState {
                         charge,
                         started_ns: now.0.max(1),
                         target_kind: "core/RandomBytes@1".into(),
+                        target: None,
                     },
                 );
                 self.refresh_waiting_call_state();
@@ -8148,18 +8729,7 @@ impl HostState {
                     self.handle_bytes -= hd.charge;
                     self.m.budget.release(&self.m, hd.charge);
                     self.m.health.live_handles.fetch_sub(1, Ordering::Relaxed);
-                    if hd.own {
-                        self.m.sys.remove_slot(&hd.core, "slot removed by module");
-                        if let Some(sc) = self.inst_slot_charged.remove(&hd.core.id) {
-                            self.m.budget.release(&self.m, sc);
-                        }
-                        if let Some(sc) = self.m.slot_charged.lock().remove(&hd.core.id) {
-                            self.m.budget.release(&self.m, sc);
-                        }
-                        if let Some(pc) = self.m.published_charged.lock().remove(&hd.core.id) {
-                            self.m.budget.release(&self.m, pc);
-                        }
-                    }
+                    self.remove_own_slot(&hd, "slot removed by module");
                 }
                 let slot_g = self.handle_gens.entry(wid).or_insert(1);
                 *slot_g = Self::bump_host_gen(*slot_g);
@@ -8199,17 +8769,11 @@ impl HostState {
                 let Some(hd) = self.handle(wid).cloned() else {
                     return Err(CallError::InvalidHandle);
                 };
-                if !hd.own {
-                    return Err(CallError::Refused(Refusal::new(
-                        &hd.declared_kind,
-                        "publish",
-                        RefusalReason::NotOwner,
-                        "handle does not own state slot",
-                    )));
-                }
+                let open = self.m.ask_handle(&hd, Dir::Publish).map_err(CallError::Refused)?;
+                let core = open.core();
                 let _sg = funga_stroma_core::seam::enter_setup_scope(self.m.scope);
-                self.m.sys.check_state_init(&hd.core)?;
-                let Erased::State(st_er) = &hd.erased else {
+                self.m.sys.check_state_init(core)?;
+                let Some(st_er) = open.state() else {
                     return Err(CallError::InvalidHandle);
                 };
                 if st_er.latest().is_some() {
@@ -8220,18 +8784,13 @@ impl HostState {
                     self.m.account.inc_refused();
                     return Err(CallError::OutOfMemory);
                 }
-                let prev = self
-                    .m
-                    .published_charged
-                    .lock()
-                    .insert(hd.core.id, new_cost)
-                    .unwrap_or(0);
+                let prev = self.m.published_charged.lock().insert(core.id, new_cost).unwrap_or(0);
                 if prev > 0 {
                     self.m.budget.release(&self.m, prev);
                 }
                 let seeded = st_er.init_once(&val).map_err(|e| CallError::Decode(e.0))?;
-                if matches!(hd.core.status(), Status::Empty | Status::Starting) {
-                    hd.core.set_status(Status::Ready);
+                if matches!(core.status(), Status::Empty | Status::Starting) {
+                    core.set_status(Status::Ready);
                 }
                 Ok(RawProbeResp::Bool(seeded))
             }
@@ -8246,25 +8805,19 @@ impl HostState {
                 let Some(hd) = self.handle(wid).cloned() else {
                     return Err(CallError::InvalidHandle);
                 };
-                if !hd.own {
-                    return Err(CallError::Refused(Refusal::new(
-                        &hd.declared_kind,
-                        "publish",
-                        RefusalReason::NotOwner,
-                        "handle does not own state slot",
-                    )));
-                }
+                let open = self.m.ask_handle(&hd, Dir::Publish).map_err(CallError::Refused)?;
+                let core = open.core();
                 let host_aid = if actor_id == 0 {
                     0
                 } else {
                     self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
                 };
-                self.m.sys.check_state_writer(&hd.core, host_aid)?;
-                let Erased::State(st_er) = &hd.erased else {
+                self.m.sys.check_state_writer(core, host_aid)?;
+                let Some(st_er) = open.state() else {
                     return Err(CallError::InvalidHandle);
                 };
                 let new_cost = cost::STATE_VALUE.saturating_add(val.len() as i64);
-                let prev = self.m.published_charged.lock().get(&hd.core.id).copied().unwrap_or(0);
+                let prev = self.m.published_charged.lock().get(&core.id).copied().unwrap_or(0);
                 if new_cost > prev && self.m.budget.reserve(&self.m, new_cost - prev).is_err() {
                     self.m.account.inc_refused();
                     return Err(CallError::OutOfMemory);
@@ -8272,29 +8825,25 @@ impl HostState {
                 if new_cost < prev {
                     self.m.budget.release(&self.m, prev - new_cost);
                 }
-                self.m.published_charged.lock().insert(hd.core.id, new_cost);
+                self.m.published_charged.lock().insert(core.id, new_cost);
                 if let Ok(false) = st_er.publish_if_changed(&val, None) {
-                    self.m.sys.record_noop_publish(&hd.core);
+                    self.m.sys.record_noop_publish(core);
                 }
-                if matches!(hd.core.status(), Status::Empty | Status::Starting) {
-                    hd.core.set_status(Status::Ready);
+                if matches!(core.status(), Status::Empty | Status::Starting) {
+                    core.set_status(Status::Ready);
                 }
                 Ok(RawProbeResp::Unit)
             }
             RawProbeReq::ReadSlot { raw } => {
                 let wid = self.check_raw_handle(raw)?;
-                self.check_handle(wid, Dir::Read).map_err(CallError::Refused)?;
-                let Some(hd) = self.handle(wid) else {
-                    return Err(CallError::InvalidHandle);
-                };
-                if hd.core.is_gone() {
+                let open = self.ask_wid(wid, Dir::Read)?;
+                if open.core().is_gone() {
                     return Err(CallError::Gone("slot removed".into()));
                 }
-                let bytes = match (&hd.conn, &hd.erased) {
-                    (Some(c), _) => c.latest().map(|(_, b)| b.to_vec()),
-                    (None, Erased::State(s)) => s.latest().map(|(_, b)| b.to_vec()),
-                    _ => return Err(CallError::InvalidHandle),
+                let Some(state) = open.state() else {
+                    return Err(CallError::InvalidHandle);
                 };
+                let bytes = state.latest().map(|(_, b)| b.to_vec());
                 Ok(RawProbeResp::OptBytes(bytes))
             }
             RawProbeReq::TellRaw { raw, val, claimed_len } => {
@@ -8305,31 +8854,29 @@ impl HostState {
                     return Err(CallError::OutOfMemory);
                 }
                 let wid = self.check_raw_handle(raw)?;
-                self.check_handle(wid, Dir::Call).map_err(CallError::Refused)?;
-                let Some(hd) = self.handle(wid).cloned() else {
-                    return Err(CallError::InvalidHandle);
-                };
+                let open = self.ask_wid(wid, Dir::Call)?;
+                let core = open.core();
+                let declared_kind = self.handle(wid).map(|hd| hd.declared_kind.clone()).unwrap_or_default();
                 let sender_actor = if actor_id == 0 {
                     0
                 } else {
                     self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
                 };
-                if let Some(err) = self.m.sys.call_target_error(&hd.core, sender_actor) {
+                if let Some(err) = self.m.sys.call_target_error(core, sender_actor) {
                     return Err(err);
                 }
-                if hd.core.is_gone() || (hd.core.shape == "request" && hd.core.producer.lock().is_none()) {
+                if core.is_gone() || (core.shape == "request" && core.producer.lock().is_none()) {
                     let hint = self
                         .m
                         .sys
-                        .existing_exports_hint_for_module(Some(&self.m.name), &hd.kind, "call")
+                        .existing_exports_hint_for_module(Some(&self.m.name), &core.kind, "call")
                         .map(|h| format!(" ({h})"))
                         .unwrap_or_default();
                     return Err(CallError::Gone(format!(
-                        "target `{}` has no live listener{hint}",
-                        hd.declared_kind
+                        "target `{declared_kind}` has no live listener{hint}"
                     )));
                 }
-                let Erased::Req(req_er) = &hd.erased else {
+                let Some(req_er) = open.req() else {
                     return Err(CallError::InvalidHandle);
                 };
                 let env_charge = cost::ENVELOPE.saturating_add(val.len() as i64);
@@ -8375,37 +8922,21 @@ impl HostState {
                     SHAPE_EVENT => Dir::Subscribe,
                     _ => Dir::Call,
                 };
-                if !fe.own {
-                    let now_ns = self.m.sys.rt.now().0;
-                    if let Err(mut r) = self
-                        .m
-                        .grants
-                        .allowed_key_ns(&self.m.name, &fe.fam.kind, &key, dir, now_ns)
-                    {
-                        self.m.record_perm_refusal(&r);
-                        r.target = fe.declared_kind;
-                        return Err(CallError::Refused(r));
+                self.m.ask_named(fe.kind(), fe.ns(), &key, dir).map_err(|e| match e {
+                    CallError::Refused(mut r) => {
+                        r.target.clone_from(&fe.declared_kind);
+                        CallError::Refused(r)
                     }
-                }
-                if let Some(existing) = self.m.sys.lookup_ns(&fe.fam.kind, &fe.fam.ns, &key)
-                    && existing.visibility() == Visibility::Private
-                    && existing.module() != Some(self.m.id)
-                {
-                    return Err(CallError::Refused(Refusal::new(
-                        &fe.declared_kind,
-                        dir.name(),
-                        RefusalReason::PrivateSlot,
-                        "cannot open another module's private slot via family handle",
-                    )));
-                }
+                    e => e,
+                })?;
                 let (wid, g) = self.alloc_probe_handle_wid();
                 // Opening a member slot through a family handle never grants `StateSlot` ownership,
                 // so `own` is forced to `false`.
                 if let Err(e) = self.open_slot_live(SlotOpenArgs {
                     handle: wid,
-                    declared_kind: &fe.fam.kind,
+                    declared_kind: fe.kind(),
                     shape,
-                    ns: &fe.fam.ns,
+                    ns: fe.ns(),
                     key: &key,
                     flags: OPEN_FLAG_OPTIONAL,
                     shape_fp: 0,
@@ -8416,7 +8947,7 @@ impl HostState {
                     return Err(e);
                 }
                 if let Some(hd) = self.handle_mut(wid) {
-                    hd.own = false;
+                    hd.disown();
                 }
                 let _ = kind;
                 Ok(RawProbeResp::Handle(Self::pack_host_raw(wid, g)))
@@ -8430,20 +8961,13 @@ impl HostState {
                 let Some(fe) = self.family_handle(fh).cloned() else {
                     return Err(CallError::InvalidHandle);
                 };
-                if !fe.writable {
-                    return Err(CallError::Refused(Refusal::new(
-                        &fe.declared_kind,
-                        "publish",
-                        RefusalReason::NotOwner,
-                        "family handle is read-only",
-                    )));
-                }
+                let fam = self.m.ask_family_write(&fe).map_err(CallError::Refused)?;
                 let host_aid = if actor_id == 0 {
                     0
                 } else {
                     self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
                 };
-                self.m.sys.family_put_raw_slice(&fe.fam, host_aid, &key, &val)?;
+                self.m.sys.family_put_raw_slice(&fam, host_aid, &key, &val)?;
                 Ok(RawProbeResp::Unit)
             }
             RawProbeReq::FamilyRemove { fh_raw, key } => {
@@ -8455,20 +8979,13 @@ impl HostState {
                 let Some(fe) = self.family_handle(fh).cloned() else {
                     return Err(CallError::InvalidHandle);
                 };
-                if !fe.writable {
-                    return Err(CallError::Refused(Refusal::new(
-                        &fe.declared_kind,
-                        "publish",
-                        RefusalReason::NotOwner,
-                        "family handle is read-only",
-                    )));
-                }
+                let fam = self.m.ask_family_write(&fe).map_err(CallError::Refused)?;
                 let host_aid = if actor_id == 0 {
                     0
                 } else {
                     self.actor_by_idx(actor_id).map_or(0, |ga| ga.rec.id)
                 };
-                let removed = self.m.sys.family_remove_raw(&fe.fam, host_aid, &key)?;
+                let removed = self.m.sys.family_remove_raw(&fam, host_aid, &key)?;
                 Ok(RawProbeResp::Bool(removed))
             }
             RawProbeReq::FamilyKeysUnscoped { kind } => {
@@ -8478,29 +8995,24 @@ impl HostState {
                 }
                 let resolved_declared = crate::decl::resolve_kind_for_module(&kind, &self.m.name);
                 let eff_kind = self.m.resolve_imported_kind(&resolved_declared);
-                let is_own = eff_kind.split_once('/').is_some_and(|(p, _)| p == self.m.name)
-                    && !crate::module::RESERVED_SHARED_PREFIXES
-                        .iter()
-                        .any(|&rp| eff_kind.starts_with(&format!("{rp}/")));
-                if !is_own && let Err(mut r) = self.m.grants.check_any_key_grant(&self.m.name, &eff_kind, &[Dir::Read])
-                {
-                    self.m.record_perm_refusal(&r);
+                self.m.ask_any_row(&eff_kind, &[], &[Dir::Read]).map_err(|mut r| {
                     r.target = resolved_declared;
-                    return Err(CallError::Refused(r));
+                    CallError::Refused(r)
+                })?;
+                if self.m.sys.lookup_family_scoped(&eff_kind, &[]).is_none() {
+                    return Ok(RawProbeResp::Keys(Vec::new()));
                 }
-                let Some(fam) = self.m.sys.lookup_family_scoped(&eff_kind, &[]) else {
+                let Some(held) = self.m.hold_named_family(&eff_kind, &[], Dir::Read) else {
+                    return Ok(RawProbeResp::Keys(Vec::new()));
+                };
+                let Some((fam, rows)) = self.m.look_watched(&held, Dir::Read) else {
                     return Ok(RawProbeResp::Keys(Vec::new()));
                 };
                 let idx = fam.keys.lock();
                 let mut out = Vec::new();
                 for (kb, core) in idx.iter() {
-                    if core.is_gone() {
-                        continue;
-                    }
-                    if core.visibility() == Visibility::Private && core.module() != Some(self.m.id) {
-                        continue;
-                    }
-                    if is_own || self.m.grants.is_granted_key(&self.m.name, &eff_kind, kb, Dir::Read) {
+                    let hidden = core.visibility() == Visibility::Private && core.module() != Some(self.m.id);
+                    if !core.is_gone() && !hidden && rows.sees(kb, Some(core)) {
                         out.push(kb.clone());
                     }
                 }
@@ -8719,7 +9231,7 @@ impl<'a> EngineState<'a> {
         self.0.update_guest_memory(new_bytes)
     }
     pub fn is_killed(&self) -> bool {
-        self.0.m.ctl.kill.load(Ordering::SeqCst)
+        self.0.m.ctl.must_end()
     }
     pub fn is_preempted(&self) -> bool {
         !self.0.in_stop && self.0.m.ctl.preempt.load(Ordering::SeqCst)

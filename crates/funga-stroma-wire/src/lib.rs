@@ -33,6 +33,20 @@ pub const MAX_UNTRUSTED_DECL_BYTES: usize = 64 * 1024;
 /// Maximum number of JSON-line records accepted in `"stroma-decl"` in untrusted mode.
 pub const MAX_UNTRUSTED_DECL_RECORDS: usize = 512;
 
+/// Longest name of a module in a declaration.
+pub const MAX_DECL_NAME_LEN: usize = 128;
+/// Longest name of a kind in a declaration, with its prefix and version.
+pub const MAX_DECL_KIND_LEN: usize = 256;
+/// Longest other text in a declaration: the description, a type, an actor.
+pub const MAX_DECL_TEXT_LEN: usize = 1024;
+/// Longest key in a declaration, in hexadecimal.
+pub const MAX_DECL_KEY_LEN: usize = 8192;
+/// What the declaration of a module may take for which the program itself vouches.
+#[cfg(feature = "reader")]
+const MAX_DECL_BYTES: usize = 4 << 20;
+#[cfg(feature = "reader")]
+const MAX_DECL_RECORDS: usize = 32_768;
+
 /// Structural pre-compile limits enforced by [`validate_wasm_gate`] before handing bytes to Wasmtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WasmGateLimits {
@@ -67,7 +81,16 @@ impl WasmGateLimits {
             max_data_segments: 512,
             max_element_segments: 512,
             max_expanded_data_bytes: 8 << 20,
-            max_custom_section_bytes: 128 * 1024,
+            // Rust `cdylib` modules emit a `name` custom section (~130–250 KiB even for small
+            // modules with `strip = "debuginfo"`, since `strip = true` would drop `stroma-decl`).
+            // `scan_core_wasm` copies only `stroma-decl` (separately capped at `max_decl_bytes` =
+            // 64 KiB) and skips all other custom sections without retaining them; `Host::load`
+            // drops the input bytes after Wasmtime compiles them (only `StagedModule` keeps raw
+            // bytes while held, and Wasmtime may keep the `name` section in compiled metadata for
+            // backtraces). This limit is per-module during validation (within `max_module_bytes` =
+            // 16 MiB); custom sections are not charged to the module memory budget or capped in
+            // total across multiple modules.
+            max_custom_section_bytes: 2 << 20,
             max_decl_bytes: MAX_UNTRUSTED_DECL_BYTES,
             max_decl_records: MAX_UNTRUSTED_DECL_RECORDS,
         }
@@ -2237,6 +2260,94 @@ mod reader_impl {
         }
     }
 
+    /// A declared text is shown to a person who decides by it. So it is one line, says what it is in the order in which it is
+    /// read, and has nothing in it that cannot be seen.
+    fn check_text(what: &str, text: &str, max: usize) -> Result<(), String> {
+        if text.len() > max {
+            return Err(format!(
+                "{what} in `stroma-decl` is {} bytes long, more than {max}",
+                text.len()
+            ));
+        }
+        // Joiners and the choice between text and picture (U+200C, U+200D, U+FE0E, U+FE0F) belong to writing; in a name they are
+        // refused too ([`check_kind`]).
+        let unseen = |c: char| {
+            c.is_control()
+                || matches!(
+                    c as u32,
+                    0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x200B | 0x200E | 0x200F
+                        | 0x2028..=0x202E | 0x2060..=0x206F | 0x2800 | 0x3164 | 0xFE00..=0xFE0D | 0xFEFF | 0xFFA0
+                        | 0xFFF0..=0xFFFB | 0xE0000..=0xE0FFF
+                )
+        };
+        match text.chars().find(|&c| unseen(c)) {
+            Some(c) => Err(format!(
+                "{what} in `stroma-decl` must be a single line without control or direction characters (found U+{:04X})",
+                c as u32
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn check_kind(what: &str, kind: &str) -> Result<(), String> {
+        check_text(what, kind, MAX_DECL_KIND_LEN)?;
+        let joins = |c: char| matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}');
+        if kind.chars().any(|c| c.is_whitespace() || joins(c)) {
+            return Err(format!(
+                "{what} `{kind}` in `stroma-decl` must not contain spaces or joiners"
+            ));
+        }
+        Ok(())
+    }
+
+    fn one_of(what: &str, word: &str, known: &[&str]) -> Result<(), String> {
+        if known.contains(&word) {
+            return Ok(());
+        }
+        let shown: String = word.chars().take(32).flat_map(char::escape_default).collect();
+        Err(format!("{what} `{shown}` in `stroma-decl` is none of {known:?}"))
+    }
+
+    fn check_declared_texts(d: &ModuleDecl) -> Result<(), String> {
+        const SHAPES: &[&str] = &["state", "event", "request", "family", "service"];
+        const DIRS: &[&str] = &["read", "subscribe", "call", "serve", "publish", "emit", "service"];
+        check_text("the module name", &d.module, MAX_DECL_NAME_LEN)?;
+        check_text("the version", &d.version, MAX_DECL_NAME_LEN)?;
+        check_text("the description", &d.description, MAX_DECL_TEXT_LEN)?;
+        check_text("the entry", &d.entry, MAX_DECL_NAME_LEN)?;
+        for e in &d.exports {
+            check_kind("an export", &e.export)?;
+            one_of("the shape", &e.shape, SHAPES)?;
+            check_text("a key", &e.key, MAX_DECL_KEY_LEN)?;
+            check_text("a fingerprint", e.fp.as_deref().unwrap_or_default(), MAX_DECL_NAME_LEN)?;
+            for ty in [&e.payload_type, &e.key_type, &e.reply_type] {
+                check_text("a type", ty, MAX_DECL_TEXT_LEN)?;
+            }
+        }
+        for n in &d.needs {
+            check_kind("a need", &n.need)?;
+            check_kind("a pattern", n.pattern.as_deref().unwrap_or_default())?;
+            one_of("the shape", &n.shape, SHAPES)?;
+            one_of("the direction", &n.dir, DIRS)?;
+            check_text("a fingerprint", n.fp.as_deref().unwrap_or_default(), MAX_DECL_NAME_LEN)?;
+            for ty in [&n.payload_type, &n.key_type, &n.reply_type] {
+                check_text("a type", ty, MAX_DECL_TEXT_LEN)?;
+            }
+        }
+        for a in &d.actors {
+            check_text("an actor", &a.actor, MAX_DECL_TEXT_LEN)?;
+            let output = a.output.iter().map(|o| (&o.kind, &o.shape));
+            for (kind, shape) in a.params.iter().map(|p| (&p.kind, &p.shape)).chain(output) {
+                check_kind("an input or output", kind)?;
+                check_text("the shape", shape, MAX_DECL_NAME_LEN)?;
+            }
+            for p in &a.params {
+                check_text("a role", &p.role, MAX_DECL_NAME_LEN)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate_need_record(need: &mut Need) -> Result<(), String> {
         // Logging is never a permission or declared service need.
         if need.shape == "service" && (need.need == "core/Log@1" || need.need.starts_with("core/Log@")) {
@@ -2283,16 +2394,53 @@ mod reader_impl {
         Ok(())
     }
 
-    fn parse_impl(text: &str, strict: bool, max_bytes: usize, max_records: usize) -> Result<ModuleDecl, String> {
+    fn bad_line(n: usize, line: &str, why: &str) -> String {
+        let shown: String = line.chars().take(200).collect();
+        format!(
+            "declaration line {}: {why}: {}",
+            n.saturating_add(1),
+            shown.escape_debug()
+        )
+    }
+
+    /// Structured failure returned when validating or parsing a WebAssembly module binary.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ModuleBinaryError {
+        /// Bytes are not a valid Stroma core WebAssembly module (bad magic, component model,
+        /// missing `stroma-decl` or required exports, forbidden imports, malformed declaration,
+        /// or exceeds the untrusted structural gate).
+        NotAModule(String),
+        /// Declaration targets an incompatible Stroma interface format version.
+        WrongVersion { found: u32, supported: u32, detail: String },
+    }
+
+    impl std::fmt::Display for ModuleBinaryError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ModuleBinaryError::NotAModule(detail) => f.write_str(detail),
+                ModuleBinaryError::WrongVersion { detail, .. } => f.write_str(detail),
+            }
+        }
+    }
+
+    impl std::error::Error for ModuleBinaryError {}
+
+    fn parse_impl(
+        text: &str,
+        strict: bool,
+        max_bytes: usize,
+        max_records: usize,
+    ) -> Result<ModuleDecl, ModuleBinaryError> {
+        let not_mod = ModuleBinaryError::NotAModule;
         if strict {
             if text.len() > max_bytes {
-                return Err(format!(
+                return Err(not_mod(format!(
                     "stroma-decl length {} bytes exceeds strict cap {max_bytes}",
                     text.len()
-                ));
+                )));
             }
             if text.as_bytes().contains(&0) {
-                return Err("stroma-decl contains forbidden embedded NUL byte".into());
+                return Err(not_mod("stroma-decl contains forbidden embedded NUL byte".into()));
             }
         }
         let mut d = ModuleDecl {
@@ -2316,33 +2464,36 @@ mod reader_impl {
             if strict {
                 record_count = record_count.saturating_add(1);
                 if record_count > max_records {
-                    return Err(format!("stroma-decl record count exceeds strict cap {max_records}"));
+                    return Err(not_mod(format!(
+                        "stroma-decl record count exceeds strict cap {max_records}"
+                    )));
                 }
             }
             let v: serde_json::Value = if strict {
                 serde_json::from_str::<UniqueJsonValue>(line)
                     .map(|u| u.0)
-                    .map_err(|e| format!("declaration line {}: {e}: {line}", n.saturating_add(1)))?
+                    .map_err(|e| not_mod(bad_line(n, line, &e.to_string())))?
             } else {
-                serde_json::from_str(line)
-                    .map_err(|e| format!("declaration line {}: {e}: {line}", n.saturating_add(1)))?
+                serde_json::from_str(line).map_err(|e| not_mod(bad_line(n, line, &e.to_string())))?
             };
             if v.get("module").is_some() {
                 if strict && saw_head {
-                    return Err("duplicate module header record in strict stroma-decl".into());
+                    return Err(not_mod("duplicate module header record in strict stroma-decl".into()));
                 }
-                let h: Head = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                let h: Head = serde_json::from_value(v).map_err(|e| not_mod(e.to_string()))?;
                 if let Some(fmt) = h.format
                     && fmt != INTERFACE_V2_FORMAT
                 {
-                    return Err(format!(
+                    let detail = format!(
                         "stroma-decl format {fmt} is incompatible; this host supports interface {INTERFACE_V2_FORMAT} (`format = {INTERFACE_V2_FORMAT}`) only"
-                    ));
+                    );
+                    return Err(ModuleBinaryError::WrongVersion {
+                        found: fmt,
+                        supported: INTERFACE_V2_FORMAT,
+                        detail,
+                    });
                 }
                 if let Some(desc) = h.description {
-                    if desc.contains('\n') || desc.contains('\r') {
-                        return Err("module description in `stroma-decl` must be a single line (no newlines)".into());
-                    }
                     d.description = desc;
                 }
                 saw_head = true;
@@ -2359,17 +2510,17 @@ mod reader_impl {
                     d.cpu_share = c;
                 }
             } else if v.get("export").is_some() {
-                let exp: Export = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                let exp: Export = serde_json::from_value(v).map_err(|e| not_mod(e.to_string()))?;
                 if let Some(prev) = d
                     .exports
                     .iter_mut()
                     .find(|e| e.export == exp.export && e.shape == exp.shape && e.key == exp.key)
                 {
                     if strict {
-                        return Err(format!(
+                        return Err(not_mod(format!(
                             "duplicate export record `{}` (shape `{}`, key `{}`) in strict stroma-decl",
                             exp.export, exp.shape, exp.key
-                        ));
+                        )));
                     }
                     prev.open |= exp.open;
                     prev.table |= exp.table;
@@ -2391,18 +2542,18 @@ mod reader_impl {
                     d.exports.push(exp);
                 }
             } else if v.get("need").is_some() {
-                let mut need: Need = serde_json::from_value(v).map_err(|e| e.to_string())?;
-                validate_need_record(&mut need)?;
+                let mut need: Need = serde_json::from_value(v).map_err(|e| not_mod(e.to_string()))?;
+                validate_need_record(&mut need).map_err(not_mod)?;
                 if let Some(prev) = d
                     .needs
                     .iter_mut()
                     .find(|existing| existing.need == need.need && existing.dir == need.dir)
                 {
                     if strict {
-                        return Err(format!(
+                        return Err(not_mod(format!(
                             "duplicate need record `{}` (dir `{}`) in strict stroma-decl",
                             need.need, need.dir
-                        ));
+                        )));
                     }
                     let need_has_ceiling = need.ceiling().is_some();
                     prev.required &= need.required;
@@ -2429,24 +2580,23 @@ mod reader_impl {
                     d.needs.push(need);
                 }
             } else if v.get("actor").is_some() {
-                d.actors.push(serde_json::from_value(v).map_err(|e| e.to_string())?);
+                d.actors
+                    .push(serde_json::from_value(v).map_err(|e| not_mod(e.to_string()))?);
             } else {
-                return Err(format!(
-                    "declaration line {}: unknown record {line}",
-                    n.saturating_add(1)
-                ));
+                return Err(not_mod(bad_line(n, line, "unknown record")));
             }
         }
         if !saw_head || d.module.is_empty() {
-            return Err("declaration has no module record".into());
+            return Err(not_mod("declaration has no module record".into()));
         }
+        check_declared_texts(&d).map_err(not_mod)?;
         Ok(d)
     }
 
     /// Parse `"stroma-decl"` JSON-lines text into [`ModuleDecl`], enforcing interface 2 format, single-line
     /// description, no `core/Log` service need, `<prefix>*` patterns, and valid rate ceilings.
     pub fn parse(text: &str) -> Result<ModuleDecl, String> {
-        parse_impl(text, false, usize::MAX, usize::MAX)
+        parse_impl(text, false, usize::MAX, usize::MAX).map_err(|e| e.to_string())
     }
 
     /// Strictly parse `"stroma-decl"` JSON-lines text for untrusted modules:
@@ -2456,7 +2606,7 @@ mod reader_impl {
     /// - rejects duplicate `module`, `export`, and `need` records (no `open |=`, `required &=`,
     ///   or silent dropping of a second tighter `ceiling`).
     pub fn parse_strict(text: &str, max_bytes: usize, max_records: usize) -> Result<ModuleDecl, String> {
-        parse_impl(text, true, max_bytes, max_records)
+        parse_impl(text, true, max_bytes, max_records).map_err(|e| e.to_string())
     }
 
     impl ModuleDecl {
@@ -2592,6 +2742,17 @@ mod reader_impl {
         }
     }
 
+    /// The one way from a module's file to its declaration, for loading it as for showing what it asks for: so what is shown is
+    /// what is loaded. A record that comes twice is refused, never merged, since the two may say different things.
+    fn read_declaration(
+        binary: &ValidatedV2Binary,
+        max_bytes: usize,
+        max_records: usize,
+    ) -> Result<ModuleDecl, ModuleBinaryError> {
+        let text = binary.declaration.strip_suffix('\n').unwrap_or(&binary.declaration);
+        parse_impl(text, true, max_bytes, max_records)
+    }
+
     /// Validated module binary and parsed [`ModuleDecl`].
     #[derive(Debug, Clone)]
     pub struct ParsedV2Module {
@@ -2599,14 +2760,19 @@ mod reader_impl {
         pub binary: ValidatedV2Binary,
     }
 
+    /// Typed counterpart to [`read_v2_module_for_host`].
+    pub fn read_v2_module_for_host_typed(wasm_bytes: &[u8]) -> Result<ParsedV2Module, ModuleBinaryError> {
+        let binary = validate_v2_wasm(wasm_bytes).map_err(ModuleBinaryError::NotAModule)?;
+        let decl = read_declaration(&binary, MAX_DECL_BYTES, MAX_DECL_RECORDS)?;
+        Ok(ParsedV2Module { decl, binary })
+    }
+
     /// Binary reader for host loading and staging: validates zero imports, no `i64` exports,
     /// and `"stroma-decl"` records before compilation or running the guest, returning
     /// `binary.uses_plain_clock` so the host can check plain-clock usage (`NeverStarted` on load,
     /// `Err` on swap).
     pub fn read_v2_module_for_host(wasm_bytes: &[u8]) -> Result<ParsedV2Module, String> {
-        let binary = validate_v2_wasm(wasm_bytes)?;
-        let decl = parse(&binary.declaration)?;
-        Ok(ParsedV2Module { decl, binary })
+        read_v2_module_for_host_typed(wasm_bytes).map_err(|e| e.to_string())
     }
 
     /// Pre-compile structural gate powered by `wasmparser` for untrusted core WASM v1 modules.
@@ -2876,27 +3042,36 @@ mod reader_impl {
         validate_v2_wasm(wasm_bytes)
     }
 
-    /// Strict reader for untrusted modules: enforces [`validate_v2_wasm_untrusted`],
-    /// [`parse_strict`] (no dup JSON keys, no dup export/need records, no embedded NULs, size/record
-    /// caps), and the plain-clock sentinel check.
-    pub fn read_v2_module_untrusted(wasm_bytes: &[u8], limits: &WasmGateLimits) -> Result<ParsedV2Module, String> {
-        let binary = validate_v2_wasm_untrusted(wasm_bytes, limits)?;
-        let decl_text = binary.declaration.strip_suffix('\n').unwrap_or(&binary.declaration);
-        let decl = parse_strict(decl_text, limits.max_decl_bytes, limits.max_decl_records)?;
+    /// Typed counterpart to [`read_v2_module_untrusted`].
+    pub fn read_v2_module_untrusted_typed(
+        wasm_bytes: &[u8],
+        limits: &WasmGateLimits,
+    ) -> Result<ParsedV2Module, ModuleBinaryError> {
+        let binary = validate_v2_wasm_untrusted(wasm_bytes, limits).map_err(ModuleBinaryError::NotAModule)?;
+        let decl = read_declaration(&binary, limits.max_decl_bytes, limits.max_decl_records)?;
         if binary.uses_plain_clock {
             let has_required_clock = decl
                 .derived_needs()
                 .iter()
                 .any(|n| n.need == "core/Now@1" && n.required);
             if !has_required_clock {
-                return Err(DeclDiff::PlainClockOnOptionalNeed {
-                    import: "stroma2_uses_plain_clock".into(),
-                    kind: "core/Now@1".into(),
-                }
-                .to_string());
+                return Err(ModuleBinaryError::NotAModule(
+                    DeclDiff::PlainClockOnOptionalNeed {
+                        import: "stroma2_uses_plain_clock".into(),
+                        kind: "core/Now@1".into(),
+                    }
+                    .to_string(),
+                ));
             }
         }
         Ok(ParsedV2Module { decl, binary })
+    }
+
+    /// Strict reader for untrusted modules: enforces [`validate_v2_wasm_untrusted`],
+    /// [`parse_strict`] (no dup JSON keys, no dup export/need records, no embedded NULs, size/record
+    /// caps), and the plain-clock sentinel check.
+    pub fn read_v2_module_untrusted(wasm_bytes: &[u8], limits: &WasmGateLimits) -> Result<ParsedV2Module, String> {
+        read_v2_module_untrusted_typed(wasm_bytes, limits).map_err(|e| e.to_string())
     }
 
     /// Binary reader shared by all hosts: validates zero imports, no `i64` exports,
@@ -3087,8 +3262,11 @@ mod reader_impl {
                 let vis = if exp.open { "open" } else { "gated" };
                 let _ = writeln!(
                     &mut out,
-                    "Export: {} ({}, {vis}, type `{}`)",
-                    exp.kind, exp.shape, exp.payload_type
+                    "Export: {} ({}, {vis}{}, type `{}`)",
+                    exp.kind,
+                    exp.shape,
+                    if exp.optional { ", optional" } else { "" },
+                    exp.payload_type
                 );
             }
             out

@@ -2074,7 +2074,8 @@ impl System {
         cause: Option<Cause>,
     ) {
         let slot_id = core.id;
-        let bytes = Bytes::new(bytes_vec.clone());
+        let bytes = Bytes::new(bytes_vec);
+        let written = bytes.clone();
         let setup_scope = crate::seam::current_setup_scope();
         let actor_id = {
             let cur = crate::seam::current_actor();
@@ -2097,7 +2098,7 @@ impl System {
                 setup_scope,
                 value: StagedValue::Bytes(bytes),
                 apply: Box::new(move |_sys| {
-                    st.publish_quiet_committed(&bytes_vec, cause)
+                    st.publish_quiet_committed(&written, cause)
                         .unwrap_or((false, None, None, None))
                 }),
             },
@@ -2148,9 +2149,8 @@ impl System {
         fam: Arc<FamilyIdx>,
         owner: ScopeId,
         key: Vec<u8>,
-        val: Vec<u8>,
+        bytes: Bytes,
     ) {
-        let bytes = Bytes::new(val);
         let bytes_for_apply = bytes.clone();
         let typed_key: Arc<dyn Any + Send + Sync> = Arc::new(key.clone());
         let fam_id = fam.id;
@@ -4077,6 +4077,32 @@ impl System {
     }
 
     pub fn claim_family_owner(&self, fam: &FamilyIdx, owner: ScopeId) -> Result<(), String> {
+        self.check_family_namespace(fam)?;
+        let claimed = {
+            let mut g = fam.owner_scope.lock();
+            let claimed = self.may_own_family(fam, *g, owner)?;
+            if claimed && *g != Some(owner) {
+                if g.is_some() {
+                    *fam.writer_actor.lock() = None;
+                }
+                *g = Some(owner);
+            }
+            claimed
+        };
+        if claimed && let Some(sc_rec) = self.scopes.lock().get_mut(&owner) {
+            sc_rec.owned_families.insert(fam.id);
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::claim_family_owner`] would succeed now. Changes nothing.
+    pub fn check_family_owner(&self, fam: &FamilyIdx, owner: ScopeId) -> Result<(), String> {
+        self.check_family_namespace(fam)?;
+        let now = *fam.owner_scope.lock();
+        self.may_own_family(fam, now, owner).map(|_| ())
+    }
+
+    fn check_family_namespace(&self, fam: &FamilyIdx) -> Result<(), String> {
         if fam.ns.first() != Some(&MANAGED_FAMILY_NS_TAG) {
             return Err(format!(
                 "family `{}` cannot claim writable ownership on an unmanaged/ordinary slot namespace",
@@ -4089,35 +4115,24 @@ impl System {
                 fam.kind
             ));
         }
-        let claimed = {
-            let mut g = fam.owner_scope.lock();
-            match *g {
-                None => {
-                    *g = Some(owner);
-                    true
-                }
-                Some(existing) if existing == owner => true,
-                Some(existing) => {
-                    let stopped = self.scopes.lock().get(&existing).is_none_or(|s| s.stopped);
-                    if stopped {
-                        *g = Some(owner);
-                        *fam.writer_actor.lock() = None;
-                        true
-                    } else if self.is_scope_descendant(owner, existing) {
-                        false
-                    } else {
-                        return Err(format!(
-                            "family `{}` already has a declaring writer plugin (scope {existing})",
-                            fam.kind
-                        ));
-                    }
-                }
-            }
-        };
-        if claimed && let Some(sc_rec) = self.scopes.lock().get_mut(&owner) {
-            sc_rec.owned_families.insert(fam.id);
-        }
         Ok(())
+    }
+
+    /// Whether the family becomes `owner`'s: not if a scope around that has it, which is as good.
+    fn may_own_family(&self, fam: &FamilyIdx, now: Option<ScopeId>, owner: ScopeId) -> Result<bool, String> {
+        let Some(existing) = now.filter(|s| *s != owner) else {
+            return Ok(true);
+        };
+        if self.scopes.lock().get(&existing).is_none_or(|s| s.stopped) {
+            return Ok(true);
+        }
+        if self.is_scope_descendant(owner, existing) {
+            return Ok(false);
+        }
+        Err(format!(
+            "family `{}` already has a declaring writer plugin (scope {existing})",
+            fam.kind
+        ))
     }
 
     /// Claim exclusive single-writer actor ownership over a managed family.
@@ -5312,7 +5327,7 @@ impl System {
         Ok(core)
     }
 
-    /// Declare the receiver's limits. Only a vacant import may adopt different limits.
+    /// Declare a request slot with the receiver's limits. A slot that an import made takes them, whatever waits there already.
     pub fn declare_request_core<T: RequestKind + Codec>(
         &self,
         owner: ScopeId,
@@ -5371,7 +5386,7 @@ impl System {
         // Decide under the same queue lock used by senders, before transferring ownership.
         core.mail()
             .ok_or_else(|| format!("missing request queue for {}", T::NAME))?
-            .declare(queue, core.placeholder.load(Ordering::Acquire))?;
+            .declare(queue, core.placeholder.load(Ordering::Acquire), self.rt.now())?;
         if !created && core.placeholder.swap(false, Ordering::AcqRel) {
             self.adopt(&core, owner, vis);
             if matches!(core.status(), Status::Failed(_)) {
@@ -6607,6 +6622,9 @@ impl System {
             {
                 let _ = fam.check_or_set_shape_fp(shape_fp);
             }
+            if !placeholder {
+                self.served_through_bytes(&c)?;
+            }
             return Ok((c, false));
         }
         let rt = self.rt.clone();
@@ -6669,7 +6687,98 @@ impl System {
         if let Some(ch) = core.chan.downcast_ref::<Arc<EventChan<Bytes>>>() {
             core.call_stats.attach_event(ch);
         }
+        if !placeholder {
+            self.served_through_bytes(&core)?;
+        }
         Ok((core, created))
+    }
+
+    /// Whoever serves a slot without its type (a module) cannot say what it takes: the usual limits hold, also if an import of
+    /// that slot came first and assumed others.
+    fn served_through_bytes(&self, core: &SlotCore) -> Result<(), String> {
+        match core.mail() {
+            Some(mail) if core.placeholder.load(Ordering::Acquire) => {
+                mail.declare(funga_stroma_wire::Queue::DEFAULT, true, self.rt.now())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A slot that stands for one which somebody named but may not reach: it is `Gone`, holds nothing, and no name, family or
+    /// scope knows of it, so that asking for it leaves no trace of the kind, the key or the shape.
+    pub fn inert_slot(&self, kind: &str, ns: &[u8], shape: &str, key: &[u8]) -> Result<Arc<SlotCore>, String> {
+        let shape = shape_tag(shape)?;
+        let id = self.next_id();
+        let chan: Box<dyn Any + Send + Sync> = match shape {
+            "state" => Box::new(Arc::new(ByteSnapCell::new(self.rt.clone(), id))),
+            "event" => Box::new(EventChan::<Bytes>::new()),
+            _ => Box::new(Mailbox::<Bytes, Bytes>::new(
+                1,
+                Overload::TellSender,
+                self.ledger.clone(),
+            )),
+        };
+        let core = Arc::new(SlotCore {
+            id,
+            kind: kind.into(),
+            family_ns: ns.to_vec(),
+            key: key.to_vec(),
+            shape,
+            shape_fp: AtomicU64::new(0),
+            typed_key: Arc::new(key.to_vec()),
+            sys: Arc::downgrade(&self.0),
+            status: crate::slot::StatusCell::new(Status::Empty),
+            status_notify: Notify::new(),
+            transitions: Mutex::new(vec![Status::Empty]),
+            owner: Mutex::new(0),
+            module: Mutex::new(None),
+            visibility: Mutex::new(Visibility::Exported),
+            chan,
+            erased: Mutex::new(None),
+            producer: Mutex::new(None),
+            account: Mutex::new(None),
+            created_at: self.rt.now(),
+            placeholder: std::sync::atomic::AtomicBool::new(true),
+            family_managed: std::sync::atomic::AtomicBool::new(false),
+            noop_publishes: AtomicU64::new(0),
+            decode_failures: AtomicU64::new(0),
+            call_stats: Default::default(),
+            fail_waiting: Mutex::new(None),
+            mail: std::sync::OnceLock::new(),
+        });
+        core.set_status(Status::Gone("not permitted".into()));
+        Ok(core)
+    }
+
+    /// The same for a family: empty, and known to nobody.
+    pub fn inert_family(&self, kind: &str, ns: &[u8]) -> Arc<FamilyIdx> {
+        FamilyIdx::new(self.next_id(), kind.into(), ns.to_vec())
+    }
+
+    /// Who owns what is exported under `kind` now: modules by their number, `None` for the program itself. Empty if nothing is
+    /// there but places that wait for an owner.
+    pub fn owners_of_kind(&self, kind: &str) -> HashSet<Option<u32>> {
+        let fams: Vec<Arc<FamilyIdx>> = self
+            .families
+            .lock()
+            .iter()
+            .filter(|((k, ns), _)| k.as_ref() == kind && ns.first() != Some(&PRIVATE_SLOT_NS_TAG))
+            .map(|(_, f)| f.clone())
+            .collect();
+        let mut out = HashSet::new();
+        for fam in fams {
+            let owner = *fam.owner_scope.lock();
+            if let Some(scope) = owner {
+                out.insert(self.scope_module(scope));
+                continue;
+            }
+            for core in fam.keys.lock().values() {
+                if !core.is_gone() && !core.placeholder.load(Ordering::SeqCst) {
+                    out.insert(core.module());
+                }
+            }
+        }
+        out
     }
 
     // Actors
@@ -7269,6 +7378,9 @@ impl System {
                     // fail any queued requests immediately with `CallError::Failed(reason)`.
                     *s.owner.lock() = self.root;
                     *s.module.lock() = None;
+                    if let Some(mail) = s.mail() {
+                        mail.receiver_left();
+                    }
                     s.placeholder.store(true, Ordering::Release);
                     s.set_status(Status::Failed(reason.into()));
                     if let Some(sc_root) = self.scopes.lock().get_mut(&self.root) {

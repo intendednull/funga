@@ -2687,6 +2687,11 @@ where
     }
 
     /// Awaited delta scan returning `(latest_seq, overflowed, changes)` with sequence `> since_seq`.
+    ///
+    /// `overflowed`: the family has had more changes since then than it keeps (4,096), so that `changes` is not all of them, and
+    /// the reader starts afresh. A module that may read only some rows has numbers of its own, by the changes of those, and hears
+    /// nothing of the others, with one exception: it is also told to look again after about a thousand changes anywhere in the
+    /// family. So it does learn that so many were made. Where even that must not be known, give each reader a family of its own.
     pub fn changes_since(self, since_seq: u64, limit: usize) -> FamFut<Result<FamilyDelta<S>, CallError>> {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
@@ -2927,6 +2932,12 @@ where
     pub fn try_range_values_before(self, before: &S::Key, limit: usize) -> FamFut<FamilyRangeResult<S>> {
         self.read_only().try_range_values_before(before, limit)
     }
+    /// Awaited delta scan returning `(latest_seq, overflowed, changes)` with sequence `> since_seq`.
+    ///
+    /// `overflowed`: the family has had more changes since then than it keeps (4,096), so that `changes` is not all of them, and
+    /// the reader starts afresh. A module that may read only some rows has numbers of its own, by the changes of those, and hears
+    /// nothing of the others, with one exception: it is also told to look again after about a thousand changes anywhere in the
+    /// family. So it does learn that so many were made. Where even that must not be known, give each reader a family of its own.
     pub fn changes_since(self, since_seq: u64, limit: usize) -> FamFut<Result<FamilyDelta<S>, CallError>> {
         self.read_only().changes_since(since_seq, limit)
     }

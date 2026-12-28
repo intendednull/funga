@@ -165,6 +165,9 @@ pub(crate) struct WtStoreData {
     pub(crate) call_wall: u64,
     pub(crate) tick_wall: u64,
     pub(crate) in_sync_leaf: bool,
+    /// How often the engine has ticked, and how often it had when this guest looked last.
+    ticks: Arc<AtomicU64>,
+    seen_ticks: u64,
 }
 
 impl WtStoreData {
@@ -174,6 +177,7 @@ impl WtStoreData {
         limiter_refused: Arc<AtomicU64>,
         max_table_elements: usize,
         max_tables: usize,
+        ticks: Arc<AtomicU64>,
     ) -> Self {
         Self {
             m: Some(m),
@@ -188,6 +192,8 @@ impl WtStoreData {
             call_wall: 0,
             tick_wall: 0,
             in_sync_leaf: false,
+            seen_ticks: ticks.load(Ordering::Relaxed),
+            ticks,
         }
     }
 
@@ -205,6 +211,8 @@ impl WtStoreData {
             call_wall: 0,
             tick_wall: 0,
             in_sync_leaf: false,
+            ticks: Arc::default(),
+            seen_ticks: 0,
         }
     }
 
@@ -220,6 +228,7 @@ impl WtStoreData {
             let _ = m;
             funga_stroma_core::sched::note_guest_call();
         }
+        self.seen_ticks = self.ticks.load(Ordering::Relaxed);
         self.call_ticks = 0;
         self.last_cpu = 0;
         self.call_wall = crate::opt::clock_ns().max(1);
@@ -360,6 +369,8 @@ pub(crate) struct EngineShard {
 }
 
 pub struct WtEngine {
+    /// How often [`Self::tick_all`] was called.
+    ticks: Arc<AtomicU64>,
     pub(crate) engine: Engine,
     pub cfg: WtConfig,
     pub(crate) linker: Linker<WtStoreData>,
@@ -553,6 +564,8 @@ impl WtEngine {
     }
 
     pub fn tick_all(&self) {
+        // Before the guests look.
+        self.ticks.fetch_add(1, Ordering::Relaxed);
         self.engine.increment_epoch();
         for slot in self.shards.iter() {
             if let Some(sh) = slot.get() {
@@ -585,6 +598,7 @@ impl WtEngine {
             stack_pool: _,
             shards,
             ticker,
+            ticks: _,
             compile_count,
         } = self;
         let initialized_shards = shards.iter().filter(|s| s.get().is_some()).count() as u64;
@@ -626,6 +640,7 @@ pub fn try_engine(cfg: WtConfig) -> Result<Arc<WtEngine>, String> {
         stack_pool,
         shards,
         ticker: ticker.clone(),
+        ticks: Arc::default(),
         compile_count: AtomicU64::new(0),
     });
     if let (Some(period), Some(ticker)) = (cfg.epoch_tick, ticker) {
@@ -757,15 +772,18 @@ pub(crate) fn on_tick(data: &mut WtStoreData, async_: bool, tpc: u64) -> Result<
         return Ok(UpdateDeadline::Continue(tpc));
     };
     if data.in_sync_leaf {
-        if m.ctl.kill.load(Ordering::SeqCst) {
+        if m.ctl.must_end() {
             return Err(Error::msg("killed by host"));
         }
         check_wall(data)?;
         return Ok(UpdateDeadline::Continue(tpc));
     }
-    m.health.ticks.fetch_add(1, Ordering::Relaxed);
+    // An interrupt that somebody asked for, perhaps of another module on this engine, is no tick.
+    let ticks = data.ticks.load(Ordering::Relaxed);
+    let ticked = std::mem::replace(&mut data.seen_ticks, ticks) != ticks;
+    m.health.ticks.fetch_add(u64::from(ticked), Ordering::Relaxed);
     data.tick_cpu();
-    if m.ctl.kill.load(Ordering::SeqCst) {
+    if m.ctl.must_end() {
         return Err(Error::msg("killed by host"));
     }
     if !data.in_stop.load(Ordering::Acquire) && m.ctl.preempt.load(Ordering::SeqCst) {
@@ -782,7 +800,7 @@ pub(crate) fn on_tick(data: &mut WtStoreData, async_: bool, tpc: u64) -> Result<
             return Ok(UpdateDeadline::YieldCustom(
                 tpc,
                 Box::pin(async move {
-                    while m2.ctl.pause.load(Ordering::SeqCst) && !m2.ctl.kill.load(Ordering::SeqCst) {
+                    while m2.ctl.pause.load(Ordering::SeqCst) && !m2.ctl.must_end() {
                         m2.sys.rt.sleep(Duration::from_millis(1)).await;
                     }
                     let elapsed = crate::opt::clock_ns().saturating_sub(pause_start);
@@ -792,19 +810,19 @@ pub(crate) fn on_tick(data: &mut WtStoreData, async_: bool, tpc: u64) -> Result<
             ));
         }
         let mut g = m.ctl.pause_mx.lock();
-        while m.ctl.pause.load(Ordering::SeqCst) && !m.ctl.kill.load(Ordering::SeqCst) {
-            m.ctl.pause_cv.wait_for(&mut g, Duration::from_millis(5));
+        while m.ctl.pause.load(Ordering::SeqCst) && !m.ctl.must_end() {
+            m.ctl.pause_cv.wait_for(g.inner(), Duration::from_millis(5));
         }
         let elapsed = crate::opt::clock_ns().saturating_sub(pause_start);
         data.paused_accum_ns.fetch_add(elapsed, Ordering::Relaxed);
         m.health.paused_now.store(false, Ordering::SeqCst);
         data.tick_reset();
-        if m.ctl.kill.load(Ordering::SeqCst) {
+        if m.ctl.must_end() {
             return Err(Error::msg("killed by host"));
         }
     }
     let th = m.ctl.throttle_pct.load(Ordering::Relaxed).min(95) as u64;
-    if th > 0 {
+    if th > 0 && ticked {
         let sleep = Duration::from_micros(1000 * th / (100 - th));
         let sleep_ns = sleep.as_nanos().min(u64::MAX as u128) as u64;
         m.health.throttled_ns.fetch_add(sleep_ns, Ordering::Relaxed);
@@ -885,6 +903,7 @@ impl WtFactory {
             st.limiter_refused.clone(),
             max_table_elements,
             cfg.max_tables,
+            self.e.ticks.clone(),
         );
         let mut store = Store::new(engine, store_data);
         store.limiter(|s| s as &mut dyn ResourceLimiter);
@@ -972,6 +991,13 @@ impl WtFactory {
 impl GuestFactory for WtFactory {
     fn engine(&self) -> &'static str {
         "wasmtime"
+    }
+    fn can_interrupt(&self) -> bool {
+        let cfg = &self.e.cfg;
+        // By fuel it stops now and then and is asked, or it runs out. Without either it has all that there is.
+        let yields = cfg.async_yield && cfg.fuel_yield_interval > 0;
+        let runs_out = cfg.max_fuel_per_turn.is_some() || cfg.max_fuel_per_window.is_some();
+        cfg.uses_epoch() || (cfg.uses_fuel() && (yields || runs_out))
     }
     fn preempt_hook(&self) -> Option<(usize, Arc<dyn Fn() + Send + Sync>)> {
         if !self.e.cfg.uses_epoch() {
@@ -1081,7 +1107,7 @@ async fn poll_killable<T>(
     let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         if let Some(ms) = &m
-            && ms.ctl.kill.load(Ordering::SeqCst)
+            && ms.ctl.must_end()
         {
             return std::task::Poll::Ready(Err(Error::msg("killed by host")));
         }
@@ -1260,7 +1286,7 @@ impl WtGuest {
         P: WasmParams + Send + Sync + 'static,
         R: WasmResults + Send + Sync + 'static,
     {
-        if self.st.m.ctl.kill.load(Ordering::SeqCst) {
+        if self.st.m.ctl.must_end() {
             return Err(GuestErr::Interrupted("killed by host".into()));
         }
         if !self.st.in_stop && self.st.m.ctl.preempt.load(Ordering::SeqCst) {
@@ -1298,9 +1324,11 @@ impl WtGuest {
             return None;
         }
         let start = ptr as usize;
-        let end = start.checked_add(len as usize)?;
+        start.checked_add(len as usize)?;
+        // Cut before it is copied: how long it is, the guest says.
+        let end = start.checked_add((len as usize).min(crate::guest::MAX_TEXT_LEN))?;
         let bytes = self.mem.data(&self.store).get(start..end)?;
-        Some(String::from_utf8_lossy(bytes).into_owned())
+        Some(crate::module::cut_bytes(bytes))
     }
 }
 

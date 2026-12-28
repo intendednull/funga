@@ -84,17 +84,17 @@ note: the struct `WtFactory` is defined here
     | pub(crate) struct WtFactory {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[E0599]: no method named `native_system` found for mutable reference `&mut Setup` in the current scope
+error[E0599]: no method named `native_system` found for mutable reference `&mut funga_stroma::Setup` in the current scope
   --> tests/ui/no_internal_reachin.rs:48:22
    |
 48 |         let _sys = s.native_system();
-   |                      ^^^^^^^^^^^^^ method not found in `&mut Setup`
+   |                      ^^^^^^^^^^^^^ method not found in `&mut funga_stroma::Setup`
 
-error[E0599]: no method named `native_scope` found for mutable reference `&mut Setup` in the current scope
+error[E0599]: no method named `native_scope` found for mutable reference `&mut funga_stroma::Setup` in the current scope
   --> tests/ui/no_internal_reachin.rs:49:24
    |
 49 |         let _scope = s.native_scope();
-   |                        ^^^^^^^^^^^^ method not found in `&mut Setup`
+   |                        ^^^^^^^^^^^^ method not found in `&mut funga_stroma::Setup`
 
 error[E0609]: no field `core` on type `StateSlot<Counter>`
   --> tests/ui/no_internal_reachin.rs:59:20
@@ -208,19 +208,19 @@ error[E0599]: no method named `policy` found for struct `RuntimeBuilder` in the 
 80 |     let _ = b.policy(());
    |               ^^^^^^ method not found in `RuntimeBuilder`
 
-error[E0616]: field `sys` of struct `Host` is private
+error[E0616]: field `sys` of struct `funga_stroma_host::module::Host` is private
   --> tests/ui/no_internal_reachin.rs:81:19
    |
 81 |     let _ = &host.sys;
    |                   ^^^ private field
 
-error[E0616]: field `broker` of struct `Host` is private
+error[E0616]: field `broker` of struct `funga_stroma_host::module::Host` is private
   --> tests/ui/no_internal_reachin.rs:82:19
    |
 82 |     let _ = &host.broker;
    |                   ^^^^^^ private field
 
-error[E0616]: field `grants` of struct `Host` is private
+error[E0616]: field `grants` of struct `funga_stroma_host::module::Host` is private
   --> tests/ui/no_internal_reachin.rs:83:19
    |
 83 |     let _ = &host.grants;
@@ -231,7 +231,7 @@ help: a method `grants` also exists, call it with parentheses
 83 |     let _ = &host.grants();
    |                         ++
 
-error[E0616]: field `budget` of struct `Host` is private
+error[E0616]: field `budget` of struct `funga_stroma_host::module::Host` is private
   --> tests/ui/no_internal_reachin.rs:84:19
    |
 84 |     let _ = &host.budget;
@@ -242,7 +242,7 @@ help: a method `budget` also exists, call it with parentheses
 84 |     let _ = &host.budget();
    |                         ++
 
-error[E0616]: field `registry` of struct `Host` is private
+error[E0616]: field `registry` of struct `funga_stroma_host::module::Host` is private
   --> tests/ui/no_internal_reachin.rs:85:19
    |
 85 |     let _ = &host.registry;
@@ -253,25 +253,25 @@ help: a method `registry` also exists, call it with parentheses
 85 |     let _ = &host.registry();
    |                           ++
 
-error[E0616]: field `notify` of struct `Grants` is private
+error[E0616]: field `notify` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:86:28
    |
 86 |     let _ = &host.grants().notify;
    |                            ^^^^^^ private field
 
-error[E0616]: field `policy` of struct `Grants` is private
+error[E0616]: field `policy` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:87:28
    |
 87 |     let _ = &host.grants().policy;
    |                            ^^^^^^ private field
 
-error[E0616]: field `user` of struct `Grants` is private
+error[E0616]: field `user` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:88:28
    |
 88 |     let _ = &host.grants().user;
    |                            ^^^^ private field
 
-error[E0616]: field `prompts` of struct `Grants` is private
+error[E0616]: field `prompts` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:89:28
    |
 89 |     let _ = &host.grants().prompts;
@@ -282,7 +282,7 @@ help: a method `prompts` also exists, call it with parentheses
 89 |     let _ = &host.grants().prompts();
    |                                   ++
 
-error[E0616]: field `version` of struct `Grants` is private
+error[E0616]: field `version` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:90:28
    |
 90 |     let _ = &host.grants().version;
@@ -293,7 +293,7 @@ help: a method `version` also exists, call it with parentheses
 90 |     let _ = &host.grants().version();
    |                                   ++
 
-error[E0616]: field `checks` of struct `Grants` is private
+error[E0616]: field `checks` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:91:28
    |
 91 |     let _ = &host.grants().checks;
@@ -304,7 +304,7 @@ help: a method `checks` also exists, call it with parentheses
 91 |     let _ = &host.grants().checks();
    |                                  ++
 
-error[E0616]: field `denials` of struct `Grants` is private
+error[E0616]: field `denials` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:92:28
    |
 92 |     let _ = &host.grants().denials;
@@ -315,13 +315,13 @@ help: a method `denials` also exists, call it with parentheses
 92 |     let _ = &host.grants().denials();
    |                                   ++
 
-error[E0616]: field `enforce` of struct `Grants` is private
+error[E0616]: field `enforce` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:93:28
    |
 93 |     let _ = &host.grants().enforce;
    |                            ^^^^^^^ private field
 
-error[E0616]: field `honour_open` of struct `Grants` is private
+error[E0616]: field `honour_open` of struct `funga_stroma_host::perm::Grants` is private
   --> tests/ui/no_internal_reachin.rs:94:28
    |
 94 |     let _ = &host.grants().honour_open;

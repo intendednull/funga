@@ -31,11 +31,56 @@ Use `s.message::<Line>(())` for that default or `s.message_with::<Line>((), limi
 
 For a manual codec used in a message, implement `encoded_len` or `encode_bounded`. This also applies to nested values. A send fails if the size is unknown.
 
-An imported slot can change limits when the receiver first declares it only if it has no queued or reserved messages. Conflicting declarations fail setup. Modules retain the existing interface. They cannot declare custom limits or wait for space. A dynamic send may await the host's admission decision. Synchronous guest sends still spend pre-reserved credits, so the host can reject the payload later. The current error format carries an oversize error as `Failed` with the size and limit.
+The receiver's limits hold, in whatever order receiver and senders come. A slot that was imported first takes them when the receiver declares it: what waits there stays, except messages that are too large, which are answered with `TooLarge` and counted, and a place that is held stays valid. Setup fails only if two receivers declare different limits. Modules cannot declare limits or wait for space: a slot that a module serves has the usual 64 places of 8 MiB, also if a sender with other limits in its type came first. A dynamic send may await the host's admission decision. A synchronous send of a module spends a place that it was given beforehand and learns of nothing later: if the message is too large, its whole handler fails, and nothing that it did becomes real. Modules get `TooLarge` with its numbers.
 
 A field marked `#[moved]` needs only `MovedData`. Such messages stay in typed native slots and cannot be replayed by decline. They are charged for their inline size plus ordinary fields' encoded sizes. Bound any allocations behind moved fields separately.
 
 `LogSlot::append` returns 1 for the first entry.
+
+## Loading a module
+
+`funga_stroma_host::Host::attach` gives a short way to load a WebAssembly module with strict defaults (`WtConfig::untrusted_plugin`, `LoadOpts::untrusted`, `UserOnlyPolicy`, `honour_open = false`, nothing granted). All lower-level types in `module`, `wt`, `manager`, and `perm` remain available.
+
+| Intent | Old | New |
+|---|---|---|
+| Attach a host to a runtime | `rt.add(CorePlugins::default(), ())?`, `engine(WtConfig::for_runtime(&rt))?`, `Arrangement::for_runtime(&rt)` | `let host = Host::attach(&rt)?;` (or `Host::builder(&rt)`) |
+| Grant reading a host state | `grant_kind::<S>(m, Dir::Read, None, by)?` and `Dir::Subscribe` | `host.grants().allow_state::<S>(m, by)?` |
+| Grant calling a host request | `grant_kind::<M>(m, Dir::Call, None, by)?` | `host.grants().allow_call::<M>(m, by)?` |
+| Grant a module kind, key, rate, clock, or random | `grant_module*` / `grant_kind_key` / `try_grant` | `host.grants().to(m).from_module(exp).key(&k).rate(r).state::<S>()?` / `.call::<M>()?` / `.clock()?` / `.random()?` |
+| Revoke a grant | `revoke_kind` (both `Read` and `Subscribe`) / `revoke_module` | `host.grants().revoke_from(m).state::<S>()?` |
+| Load and wait for start | `std::fs::read`, `host.load(&bytes, &eng, &arr, opts)?`, `host.wait_status(&loaded.m, ..)` | `let m = host.load_file(path).name(n).start(timeout)?;` (`.start_async` in async code, `.spawn()` without waiting) |
+| Call, send, or read from outside | Add a caller plugin with `s.import_message_from` / `s.import_state_from` | `m.ask(msg).await?`, `m.try_send(msg)?`, `m.read::<S>()?` (or `m.at(&k).ask(..)` / `.try_send(..)` / `.read::<S>()`) |
+| Restart, swap, or unload | `host.restart(&loaded.m, why)`, `host.swap(&loaded.m, &bytes, &eng)?`, `host.unload(&loaded.m, timeout)?` | `m.restart(why, timeout)?`, `m.swap(path_or_bytes_or_staged)?` (`.swap_async`), `m.unload(timeout)?` |
+
+Holding `Host` or `Loaded` does not keep the `Runtime` open. `start()` returns an error naming missing required grants (and unloads the unstarted module so the name can be retried after granting); pass `.wait_for_grants(true)` to wait instead. `WasmGateLimits::untrusted().max_custom_section_bytes` is raised to 2 MiB so ordinary Rust `cdylib` modules (whose `name` custom section exceeds 128 KiB) load under the untrusted profile, while `stroma-decl` remains capped at 64 KiB.
+
+## Modules
+
+Permissions and limits are looked at in one place, whenever a module does something and again when it takes effect. Programs that load
+modules should use this version and not 0.1.0-alpha.1. Most need no change. What they may notice:
+
+- A slot whose name begins with the name of a module (`<module>/..`) belongs to that module, or takes a grant like any other.
+- `open` is said of a key: an export for all keys opens those that have no declaration of their own.
+- A module that needs a permission it doesn't have waits for it, with a prompt, and starts when it comes.
+- When a permission is taken back, what the module has begun with it ends too, and an answer that it waits for comes back as refused.
+- What a handler asks for in one step is done whole or not at all.
+- A reader of single rows has numbers of its own in `changes_since`; a number from before a restart means starting afresh.
+- `LoadOpts::untrusted` takes only an engine that can interrupt a guest (`LoadOpts::must_interrupt`). An engine of your own says so with
+  `GuestFactory::can_interrupt`, or by having a `preempt_hook`.
+- Limits: `ModuleCaps::max_window_rows` for windows (65,536; untrusted 4,096), 512 bytes for the name of an actor. Texts in a
+  declaration are printable, on one line, and each thing is declared once.
+
+### Kill and restart
+
+`Host::kill` means the same whatever the module is doing: from then on nothing that it does becomes real, and it starts again if it
+has a restart left, or is `Stopped`. Each kill takes one restart. The table is at `Host::kill`.
+
+- A kill during the setup restarts a module that has a restart left, and a kill too many leaves it `Stopped` instead of `Failed`.
+- A swap that is under way when the module is killed is refused, and the version before it goes on.
+- Of a kill and a restart or a swap, the later one counts.
+- A module that does not heed a restart, a reclaim or an unload within `ModuleCaps::max_unheeded_ms` (one second) is ended as by a
+  kill, and what was asked for follows. Its last turn has the same time.
+- A swap that is refused changes nothing. The error says what is missing; there are no prompts for it.
 
 ## Storage (`funga-trametes`)
 

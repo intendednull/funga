@@ -816,30 +816,52 @@ impl Plugin for Import {
 }
 
 #[test]
-fn the_kind_supplies_the_default_and_only_an_empty_import_can_change_limits() {
+fn an_import_assumes_the_limits_of_the_kind_until_a_receiver_says_its_own() {
     let rt = Runtime::stepped(21);
     let (_, to) = rt.add(Import, "client").unwrap();
     assert_eq!(to.queue_limits().unwrap().queue, SMALL);
     let (_, declared) = rt.add(Declared(Some(Queue::DEFAULT)), "receiver").unwrap();
     assert_eq!(declared, to);
     assert_eq!(to.queue_limits().unwrap().queue, Queue::DEFAULT);
-    assert!(rt.add(Declared(None), "conflict").is_err());
+    let conflict = rt.add(Declared(None), "conflict").map(|_| ()).unwrap_err().to_string();
+    assert!(conflict.contains("conflicting queue limits"), "{conflict}");
 
     let rt = Runtime::stepped(22);
     let (_, to) = rt.add(Import, "client").unwrap();
-    to.try_send(Small(vec![1; 12])).unwrap();
-    assert!(rt.add(Declared(Some(Queue::DEFAULT)), "busy").is_err());
-    assert_eq!(to.queue_limits().unwrap().queue, SMALL);
     let (_, declared) = rt.add(Declared(None), "receiver").unwrap();
     assert_eq!(to, declared);
     assert_eq!(
         to.try_send(Small(vec![0; 13])),
         Err(CallError::TooLarge { size: 17, limit: 16 })
     );
-    for _ in 0..2 {
+    for _ in 0..SMALL.places {
         to.try_send(Small(vec![])).unwrap();
     }
     assert_eq!(to.try_send(Small(vec![])), Err(CallError::Full));
+}
+
+#[test]
+fn what_waits_when_the_receiver_comes_stays_unless_it_is_too_large() {
+    use funga_stroma_core::seam::RuntimeHostAccess;
+    let rt = Runtime::stepped(23);
+    let (_, to) = rt.add(Import, "client").unwrap();
+    for _ in 0..2 {
+        to.try_send(Small(vec![1; 12])).unwrap();
+    }
+    to.try_send(Small(vec![])).unwrap();
+    let before = rt.host_system().ledger.snapshot();
+    // One place of 8 bytes: two of these messages have 16, and are more than fit in besides.
+    let tight = Queue { places: 1, bytes: 8 };
+    let (_, declared) = rt.add(Declared(Some(tight)), "receiver").unwrap();
+    assert_eq!(to, declared);
+    assert_eq!(to.queue_limits().unwrap().queue, tight);
+    let after = rt.host_system().ledger.snapshot();
+    assert_eq!(after.dropped - before.dropped, 2, "each is counted");
+    assert_eq!(
+        to.try_send(Small(vec![])),
+        Err(CallError::Full),
+        "the other one is there"
+    );
 }
 
 #[test]
@@ -930,33 +952,53 @@ fn limits_show_the_individual_and_total_reservation_caps() {
 }
 
 #[test]
-fn stored_size_errors_round_trip_but_old_guests_receive_the_numbers_as_text() {
+fn a_size_error_crosses_the_boundary_as_its_two_numbers() {
     use funga_stroma::Codec;
-    use funga_stroma::v2_wire::{AsyncReply, REPLY_STATUS_CALL_ERR};
-    let error = CallError::TooLarge { size: 1234, limit: 567 };
-    let stored = error.to_bytes();
-    assert_eq!(
-        stored,
-        [vec![14], 1234u64.to_le_bytes().to_vec(), 567u64.to_le_bytes().to_vec()].concat()
-    );
-    assert_eq!(error.encoded_len(), Some(stored.len()));
-    assert_eq!(CallError::from_bytes(&stored), Ok(error.clone()));
-    for status in [0, REPLY_STATUS_CALL_ERR] {
-        let wire = AsyncReply::Call {
-            call_id: 1,
-            status,
-            payload: stored.clone(),
+    use funga_stroma::v2_wire::{AsyncReply, REPLY_STATUS_CALL_ERR, REPLY_STATUS_TOO_LARGE};
+    for (size, limit) in [(0, 0), (usize::MAX, usize::MAX), (1234, 567)] {
+        let error = CallError::TooLarge { size, limit };
+        let stored = error.to_bytes();
+        assert_eq!(
+            stored,
+            [
+                vec![14],
+                (size as u64).to_le_bytes().to_vec(),
+                (limit as u64).to_le_bytes().to_vec()
+            ]
+            .concat()
+        );
+        assert_eq!(error.encoded_len(), Some(stored.len()));
+        assert_eq!(CallError::from_bytes(&stored), Ok(error.clone()));
+        for status in [0, REPLY_STATUS_CALL_ERR] {
+            let reply = AsyncReply::Call {
+                call_id: 1,
+                status,
+                payload: stored.clone(),
+            };
+            let wire = reply.to_bytes();
+            assert_eq!(AsyncReply::from_bytes(&wire), Ok(reply));
+            // Tag (1), call_id (8), status (1), payload length (4), payload bytes.
+            let (status_there, payload_there) = (wire[9], &wire[14..]);
+            if status == REPLY_STATUS_CALL_ERR {
+                assert_eq!(status_there, REPLY_STATUS_TOO_LARGE);
+                assert_eq!(payload_there, (size, limit).to_bytes());
+            } else {
+                assert_eq!((status_there, payload_there), (0, &stored[..]));
+            }
         }
-        .to_bytes();
-        let AsyncReply::Call { payload, .. } = AsyncReply::from_bytes(&wire).unwrap() else {
-            panic!("wrong reply")
-        };
-        let expected = if status == REPLY_STATUS_CALL_ERR {
-            CallError::Failed(error.to_string())
-        } else {
-            error.clone()
-        };
-        assert_eq!(CallError::from_bytes(&payload), Ok(expected));
+    }
+    // A truncated REPLY_STATUS_TOO_LARGE payload fails decoding instead of silently falling through.
+    for short in [vec![], vec![0; 8], vec![0; 15]] {
+        let mut wire = Vec::new();
+        0u8.encode(&mut wire);
+        1u64.encode(&mut wire);
+        REPLY_STATUS_TOO_LARGE.encode(&mut wire);
+        short.encode(&mut wire);
+        assert!(
+            AsyncReply::from_bytes(&wire).is_err(),
+            "short payload len {} must fail",
+            short.len()
+        );
     }
 }
 
@@ -1033,7 +1075,7 @@ fn native_family_admission_waits_for_the_mount_then_returns_before_the_answer() 
 }
 
 #[test]
-fn an_uncommitted_send_also_prevents_resizing_an_import() {
+fn a_place_that_is_held_stays_valid_when_the_receiver_comes_with_fewer() {
     struct Client;
     impl Plugin for Client {
         type Face = Out;
@@ -1041,23 +1083,41 @@ fn an_uncommitted_send_also_prevents_resizing_an_import() {
             Ok(s.import_message(1))
         }
     }
-    let rt = Runtime::stepped(8);
-    let (_, to) = rt.add(Client, "client").unwrap();
-    let gate = Gate::default();
-    let face = sender(&rt, to, Action::Disappear(gate.clone()));
-    let done = face.0.ask(Work(0));
-    until(&rt, || gate.lock().unwrap().1.is_some());
-    assert!(rt.add(Slot(1, true, Frame::QUEUE), "busy").is_err());
-    let wake = {
-        let mut state = gate.lock().unwrap();
-        state.0 = true;
-        state.1.take().unwrap()
+    let one = Queue {
+        places: 1,
+        bytes: 65536,
     };
-    wake.wake();
-    rt.block_on(done).unwrap().unwrap();
-    let (_, adopted) = rt.add(Slot(1, false, Frame::QUEUE), "same").unwrap();
-    assert_eq!(to, adopted);
-    check(&rt, &read(&rt, to), [0]);
+    let none_fits = Queue { places: 1, bytes: 1 };
+    for (limits, arrives) in [(Frame::QUEUE, true), (one, true), (none_fits, false)] {
+        let rt = Runtime::stepped(8);
+        let (_, to) = rt.add(Client, "client").unwrap();
+        // One waits, and a handler that has not ended holds a place for another.
+        let first = to.start_ask(frame(7));
+        let first = rt.block_on(first).unwrap().unwrap();
+        let gate = Gate::default();
+        let face = sender(&rt, to, Action::Disappear(gate.clone()));
+        let done = face.0.ask(Work(0));
+        until(&rt, || gate.lock().unwrap().1.is_some());
+        let (_, adopted) = rt.add(Slot(1, true, limits), "receiver").unwrap();
+        assert_eq!(to, adopted);
+        let wake = {
+            let mut state = gate.lock().unwrap();
+            state.0 = true;
+            state.1.take().unwrap()
+        };
+        wake.wake();
+        rt.block_on(done).unwrap().unwrap();
+        if arrives {
+            check(&rt, &read(&rt, to), [7, 0]);
+        } else {
+            check(&rt, &read(&rt, to), []);
+            let answer = rt.block_on(first).unwrap();
+            assert!(
+                matches!(answer, Err(CallError::TooLarge { limit: 1, .. })),
+                "{answer:?}"
+            );
+        }
+    }
 }
 
 #[test]

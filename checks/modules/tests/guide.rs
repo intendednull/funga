@@ -3,12 +3,9 @@
 
 // guide:host:start
 use example_counter::{Bonus, Step};
-use funga_stroma::{Key, Plugin, Runtime, Setup, SetupError, To};
-use funga_stroma_host::core_plugins::CorePlugins;
-use funga_stroma_host::manager::Arrangement;
-use funga_stroma_host::module::{LoadOpts, ModStatus};
-use funga_stroma_host::perm::Dir;
-use funga_stroma_host::wt::{WtConfig, engine};
+use funga_stroma::{Key, Plugin, Runtime, Setup, SetupError};
+use funga_stroma_host::Host;
+use std::path::Path;
 use std::time::Duration;
 
 struct BonusSource;
@@ -20,43 +17,20 @@ impl Plugin for BonusSource {
     }
 }
 
-struct Caller;
-impl Plugin for Caller {
-    type Face = To<Step>;
-    fn build(self, _: Key, s: &mut Setup) -> Result<To<Step>, SetupError> {
-        // `$module/Step@1` resolves to `"counter/Step@1"`.
-        Ok(s.import_message_from::<Step>("counter", ()))
-    }
-}
-
-fn run_counter(wasm: &[u8]) -> Result<u64, Box<dyn std::error::Error>> {
+fn run_counter(wasm_path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
     let rt = Runtime::builder().native_workers(2).module_workers(1).build();
-    let (_h_core, core) = rt.add(CorePlugins::default(), ())?;
-    let host = core.loader.ok_or("loader missing")?.host;
-
     let (_h_bonus, ()) = rt.add(BonusSource, ())?;
-    host.grants().grant_kind::<Bonus>("counter", Dir::Read, None, "host")?;
-    host.grants()
-        .grant_kind::<Bonus>("counter", Dir::Subscribe, None, "host")?;
 
-    let eng = engine(WtConfig::for_runtime(&rt))?;
-    let loaded = host.load(
-        wasm,
-        &eng,
-        &Arrangement::for_runtime(&rt),
-        LoadOpts {
-            name: Some("counter".into()),
-            ..Default::default()
-        },
-    )?;
-    host.wait_status(&loaded.m, |s| matches!(s, ModStatus::Running), Duration::from_secs(10))
-        .map_err(|s| format!("module did not start: {s:?}"))?;
-
-    let (_h_call, step) = rt.add(Caller, ())?;
-    let total = rt.block_on(step.ask(Step(5)))??;
+    let host = Host::attach(&rt)?;
+    host.grants().allow_state::<Bonus>("counter", "host")?;
+    let counter = host
+        .load_file(wasm_path)
+        .name("counter")
+        .start(Duration::from_secs(10))?;
+    let total = rt.block_on(counter.ask(Step(5)))??;
     println!("{total}");
 
-    host.unload(&loaded.m, Duration::from_secs(5))?;
+    counter.unload(Duration::from_secs(5))?;
     let end = rt.end_watch();
     drop(rt);
     end.wait(Duration::from_secs(5));
@@ -64,84 +38,46 @@ fn run_counter(wasm: &[u8]) -> Result<u64, Box<dyn std::error::Error>> {
 }
 // guide:host:end
 
+fn counter_wasm_path() -> std::path::PathBuf {
+    module_tests::wasm_dir().join("example_counter.wasm")
+}
+
 #[test]
 fn guide_host_runs_counter_module_with_bonus_granted() {
-    let wasm = module_tests::wasm("counter");
-    let total = run_counter(&wasm).expect("run_counter");
+    let total = run_counter(&counter_wasm_path()).expect("run_counter");
     assert_eq!(total, 15);
 }
 
 #[test]
 fn counter_module_without_grant_and_after_revoke() {
-    let wasm = module_tests::wasm("counter");
+    let path = counter_wasm_path();
 
     // 1. Without the bonus grant, Step(5) adds 5.
-    let rig = module_tests::Rig::new(11);
-    rig.rt.add(BonusSource, ()).unwrap();
-    let loaded = rig
-        .host
-        .load(
-            &wasm,
-            &engine(WtConfig::for_runtime(&rig.rt)).unwrap(),
-            &Arrangement::for_runtime(&rig.rt),
-            LoadOpts {
-                name: Some("counter".into()),
-                ..Default::default()
-            },
-        )
+    let rt1 = Runtime::stepped(11);
+    rt1.add(BonusSource, ()).unwrap();
+    let host1 = Host::attach(&rt1).unwrap();
+    let counter1 = host1
+        .load_file(&path)
+        .name("counter")
+        .start(Duration::from_secs(10))
         .unwrap();
-    for _ in 0..30 {
-        rig.settle();
-        if matches!(rig.host.status(&loaded.m), ModStatus::Running) {
-            break;
-        }
-        rig.pass(Duration::from_millis(1));
-    }
-    assert_eq!(rig.host.status(&loaded.m), ModStatus::Running);
-    let (_h_call, step) = rig.rt.add(Caller, ()).unwrap();
-    assert_eq!(rig.ask(&step, Step(5)), 5);
+    assert_eq!(rt1.block_on(counter1.ask(Step(5))).unwrap().unwrap(), 5);
 
     // 2. With the bonus granted, Step(5) adds 15; after revoke, Step(5) adds 5, not 15.
-    let rig2 = module_tests::Rig::new(12);
-    rig2.rt.add(BonusSource, ()).unwrap();
-    rig2.host
-        .grants()
-        .grant_kind::<Bonus>("counter", Dir::Read, None, "test")
+    let rt2 = Runtime::stepped(12);
+    rt2.add(BonusSource, ()).unwrap();
+    let host2 = Host::attach(&rt2).unwrap();
+    host2.grants().allow_state::<Bonus>("counter", "test").unwrap();
+    let counter2 = host2
+        .load_file(&path)
+        .name("counter")
+        .start(Duration::from_secs(10))
         .unwrap();
-    rig2.host
-        .grants()
-        .grant_kind::<Bonus>("counter", Dir::Subscribe, None, "test")
-        .unwrap();
-    let loaded2 = rig2
-        .host
-        .load(
-            &wasm,
-            &engine(WtConfig::for_runtime(&rig2.rt)).unwrap(),
-            &Arrangement::for_runtime(&rig2.rt),
-            LoadOpts {
-                name: Some("counter".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    for _ in 0..30 {
-        rig2.settle();
-        if matches!(rig2.host.status(&loaded2.m), ModStatus::Running) {
-            break;
-        }
-        rig2.pass(Duration::from_millis(1));
-    }
-    assert_eq!(rig2.host.status(&loaded2.m), ModStatus::Running);
-    let (_h_call2, step2) = rig2.rt.add(Caller, ()).unwrap();
-    assert_eq!(rig2.ask(&step2, Step(5)), 15);
+    assert_eq!(rt2.block_on(counter2.ask(Step(5))).unwrap().unwrap(), 15);
 
-    rig2.host.grants().revoke_kind::<Bonus>("counter", Dir::Read).unwrap();
-    rig2.host
-        .grants()
-        .revoke_kind::<Bonus>("counter", Dir::Subscribe)
-        .unwrap();
-    rig2.settle();
-    assert_eq!(rig2.ask(&step2, Step(5)), 20);
+    host2.grants().revoke_from("counter").state::<Bonus>().unwrap();
+    rt2.run_until_settled(10_000);
+    assert_eq!(rt2.block_on(counter2.ask(Step(5))).unwrap().unwrap(), 20);
 }
 
 fn extract_between(text: &str, start: &str, end: &str, strip_doc_prefix: bool) -> String {

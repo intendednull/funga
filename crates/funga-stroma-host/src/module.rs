@@ -4,17 +4,20 @@
 //! calls & timers), and preserves structured `CallError` / `Refusal` across the boundary.
 use crate::decl::{self, DeclDiff, ModuleDecl};
 pub use crate::decl::{resolve_decl_for_module, resolve_kind_for_module};
+use crate::gate::{HeardItem, Later, Look, Open, Sealed, WatchedFamily, cut};
 pub use crate::guest::Boundary;
 use crate::guest::*;
-use crate::perm::{Ask, Dir, Grants};
+use crate::locks::{Mutex, RwLock, rank};
+use crate::perm::{Ask, Dir, Grants, OpenKeys};
 use crate::proxy::Broker;
 pub use funga_stroma::facts::ModuleFacts;
 use funga_stroma_core::account::{Account, AccountRef};
-use funga_stroma_core::erased::{Erased, ErasedEnvelope, ErasedRecv, ErasedReq, ReplyBody};
+use funga_stroma_core::erased::{Erased, ErasedEnvelope, ErasedReq, ReplyBody};
 use funga_stroma_core::notify::Notify;
 use funga_stroma_core::slot::{ScopeId, SlotCore, Status, Visibility};
+use funga_stroma_core::system::MANAGED_FAMILY_NS_TAG;
 use funga_stroma_core::{CallError, Codec, Refusal, RefusalReason, System};
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::Condvar;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -41,7 +44,7 @@ pub struct BudgetSnapshot {
 pub struct Budget {
     pub(crate) hard: i64,
     pub(crate) used: AtomicI64,
-    pub(crate) gate: Mutex<()>,
+    pub(crate) gate: Mutex<(), { rank::BUDGET }>,
     pub(crate) pressure_at: i64,
     pub(crate) refusals: AtomicU64,
     pub(crate) peak: AtomicI64,
@@ -153,6 +156,18 @@ impl Budget {
         m.account.charge(n);
         Ok(())
     }
+    /// What `m` may still take.
+    pub(crate) fn room(&self, m: &ModShared) -> i64 {
+        let hard = self.hard.saturating_sub(self.used.load(Ordering::Relaxed));
+        let d = m.decl.read();
+        let soft = if d.memory_strict() {
+            (d.memory_soft() as i64).saturating_sub(m.account.total())
+        } else {
+            i64::MAX
+        };
+        hard.min(soft).max(0)
+    }
+
     pub(crate) fn release(&self, m: &ModShared, n: i64) {
         if n <= 0 {
             return;
@@ -368,15 +383,32 @@ fn clamp_seen_ver(v: u64) -> u64 {
 #[derive(Default)]
 pub struct Ctl {
     pub(crate) pause: AtomicBool,
+    /// Asked for and not carried out yet. Whoever carries it out takes it back ([`ModShared::take_kill`]); a restart that is
+    /// asked for later overtakes it.
     pub(crate) kill: AtomicBool,
     pub(crate) throttle_pct: AtomicU32,
     pub(crate) stop: AtomicBool,
     pub(crate) preempt: AtomicBool,
+    /// The last turn of an instance runs.
+    pub(crate) stopping: AtomicBool,
+    /// The number of the instance that runs, or of the last one: whatever is ordered of an instance carries it, so that the next
+    /// one, which may start at any moment, is not meant.
+    instance: AtomicU64,
+    /// The instance, by its number, that did not heed in time what was asked for: its guest is ended as by a kill, and what was
+    /// asked for follows.
+    unheeded: AtomicU64,
+    /// How often something was asked for: each has its own time to be heeded.
+    asked: AtomicU64,
     pub(crate) pause_mx: Mutex<()>,
     pub(crate) pause_cv: Condvar,
     pub(crate) no_handoff: AtomicBool,
 }
 impl Ctl {
+    /// Whether the guest may not go on, whatever it is doing.
+    pub(crate) fn must_end(&self) -> bool {
+        let unheeded = self.unheeded.load(Ordering::SeqCst);
+        self.kill.load(Ordering::SeqCst) || (unheeded != 0 && unheeded == self.instance.load(Ordering::SeqCst))
+    }
     pub(crate) fn resume(&self) {
         self.pause.store(false, Ordering::SeqCst);
         let _g = self.pause_mx.lock();
@@ -500,6 +532,8 @@ impl ModHealth {
             }
             None => (0, 0, 0),
         };
+        let last_error = self.last_error.lock().clone();
+        let empty_exports_after_ready = self.empty_exports_after_ready.lock().clone();
         ModHealthSnapshot {
             runs: self.runs.load(Ordering::Relaxed),
             traps: self.traps.load(Ordering::Relaxed),
@@ -518,8 +552,8 @@ impl ModHealth {
             ticks: self.ticks.load(Ordering::Relaxed),
             throttled_ns: self.throttled_ns.load(Ordering::Relaxed),
             paused_now: self.paused_now.load(Ordering::Relaxed),
-            last_error: self.last_error.lock().clone(),
-            empty_exports_after_ready: self.empty_exports_after_ready.lock().clone(),
+            last_error,
+            empty_exports_after_ready,
             live_handles: self.live_handles.load(Ordering::Relaxed),
             staged_suspensions: self.staged_suspensions.load(Ordering::Relaxed),
             max_staged_suspensions: self.max_staged_suspensions.load(Ordering::Relaxed),
@@ -651,10 +685,15 @@ pub struct ModuleCaps {
     pub max_family_handles: usize,
     pub max_patterns: usize,
     pub max_windows: usize,
+    /// The most rows that one window may hold. Registering a larger one is refused.
+    pub max_window_rows: u32,
     pub max_declared_targets_per_actor: usize,
     pub max_named_timers: usize,
     pub max_outbound_calls: usize,
     pub min_timer_delay_ms: u64,
+    /// How long the module may take to heed a restart, a reclaim or an unload, and how long its last turn may take. After that
+    /// its guest is ended as by a kill, and what was asked for follows.
+    pub max_unheeded_ms: u64,
     pub max_random_calls_per_sec: u32,
     pub max_random_bytes_per_sec: u64,
     pub max_fuel_per_turn: Option<u64>,
@@ -676,10 +715,12 @@ impl Default for ModuleCaps {
             max_family_handles: 4_096,
             max_patterns: 1_024,
             max_windows: 1_024,
+            max_window_rows: 65_536,
             max_declared_targets_per_actor: 1_024,
             max_named_timers: 4_096,
             max_outbound_calls: 4_096,
             min_timer_delay_ms: 0,
+            max_unheeded_ms: 1_000,
             max_random_calls_per_sec: u32::MAX,
             max_random_bytes_per_sec: u64::MAX,
             max_fuel_per_turn: None,
@@ -702,10 +743,12 @@ impl ModuleCaps {
             max_family_handles: 64,
             max_patterns: 32,
             max_windows: 32,
+            max_window_rows: 4_096,
             max_declared_targets_per_actor: 64,
             max_named_timers: 64,
             max_outbound_calls: 64,
             min_timer_delay_ms: 100,
+            max_unheeded_ms: 1_000,
             max_random_calls_per_sec: 64,
             max_random_bytes_per_sec: 65_536,
             max_fuel_per_turn: Some(10_000_000),
@@ -751,7 +794,9 @@ impl DirtyQ {
                 g.0.push_back(a);
             }
         }
-        if let Some(w) = self.waker.lock().clone() {
+        // Not under the lock: whoever is woken may mark something itself.
+        let waker = self.waker.lock().clone();
+        if let Some(w) = waker {
             w.wake();
         }
     }
@@ -765,7 +810,8 @@ impl DirtyQ {
         if let Some(a) = self.pop() {
             return Poll::Ready(a);
         }
-        *self.waker.lock() = Some(cx.waker().clone());
+        let before = self.waker.lock().replace(cx.waker().clone());
+        drop(before);
         if let Some(a) = self.pop() {
             return Poll::Ready(a);
         }
@@ -815,10 +861,10 @@ impl Attention {
 }
 
 pub struct ModRegistry {
-    pub(crate) mods: RwLock<HashMap<u32, Arc<ModShared>>>,
+    pub(crate) mods: RwLock<HashMap<u32, Arc<ModShared>>, { rank::MODULES }>,
     next: AtomicU32,
     pub(crate) native: OnceAcct,
-    pub(crate) names: RwLock<HashMap<String, u32>>,
+    pub(crate) names: RwLock<HashMap<String, u32>, { rank::MODULE_NAMES }>,
     pub(crate) binding_notify: Arc<Notify>,
     pub(crate) attention: Attention,
 }
@@ -836,6 +882,7 @@ impl Default for ModRegistry {
 }
 #[derive(Default)]
 pub(crate) struct OnceAcct(pub(crate) std::sync::OnceLock<AccountRef>);
+
 impl ModRegistry {
     pub(crate) fn new_with_totals(totals: Arc<funga_stroma_core::account::AccountTotals>) -> Arc<ModRegistry> {
         let r = ModRegistry {
@@ -858,16 +905,45 @@ impl ModRegistry {
         }
         self.mods.read().values().find(|m| m.name == n).cloned()
     }
+    /// Which keys of `kind` the module `id` exports openly: a key that its declaration names as that says, any other as the
+    /// declaration for all keys says, and if there is none, not. Whatever is open, here is where it is said.
+    pub(crate) fn open_keys(&self, id: u32, kind: &str) -> OpenKeys {
+        let Some(m) = self.get(id) else {
+            return OpenKeys::default();
+        };
+        let decl = m.decl.read();
+        let of_kind = decl.exports().iter().filter(|e| e.export() == kind);
+        OpenKeys::declared(of_kind.map(|e| {
+            let every = e.dynamic() || e.key() == "*" || e.shape() == "family";
+            ((!every).then(|| resolve_export_key(e.key(), &m.name)), e.open())
+        }))
+    }
+    /// Take the name for the module `id` that is about to be made: `false` if another has it. Of two that are loaded at once under
+    /// one name only one gets it.
+    pub(crate) fn claim_name(&self, name: &str, id: u32) -> bool {
+        match self.names.write().entry(name.to_string()) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(id);
+                true
+            }
+        }
+    }
+    /// It is not made after all.
+    fn give_name_back(&self, name: &str) {
+        self.names.write().remove(name);
+    }
+    /// A module whose name was claimed.
     pub(crate) fn insert(&self, m: Arc<ModShared>) {
         let has_bindings = !m.import_bindings.is_empty();
-        self.names.write().insert(m.name.clone(), m.id);
         self.mods.write().insert(m.id, m);
         if has_bindings {
             self.binding_notify.notify();
         }
     }
     pub(crate) fn remove(&self, id: u32) {
-        if let Some(m) = self.mods.write().remove(&id) {
+        let removed = self.mods.write().remove(&id);
+        if let Some(m) = removed {
             let has_bindings = !m.import_bindings.is_empty();
             let mut n = self.names.write();
             if n.get(&m.name) == Some(&id) {
@@ -903,6 +979,39 @@ pub(crate) fn install_charge(reg: &Arc<ModRegistry>, r: &Arc<dyn ErasedReq>) {
     }));
 }
 
+/// Memory that the host takes for a module for a while: given back when this is dropped.
+pub(crate) struct Charge {
+    m: Arc<ModShared>,
+    bytes: i64,
+}
+
+impl Charge {
+    pub(crate) fn take(m: &Arc<ModShared>, bytes: i64) -> Option<Self> {
+        let bytes = bytes.max(0);
+        m.budget.reserve(m, bytes).is_ok().then(|| Self::of(m, bytes))
+    }
+    /// For memory that is reserved already.
+    pub(crate) fn of(m: &Arc<ModShared>, bytes: i64) -> Self {
+        Self { m: m.clone(), bytes }
+    }
+    /// `bytes` of it by themselves.
+    pub(crate) fn split(&mut self, bytes: i64) -> Self {
+        let bytes = bytes.clamp(0, self.bytes);
+        self.bytes -= bytes;
+        Self::of(&self.m, bytes)
+    }
+    /// Whoever has it now gives it back otherwise.
+    pub(crate) fn keep(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.m.budget.release(&self.m, self.bytes);
+    }
+}
+
 // Shared module record
 /// Host-owned live guest instance container enabling host-direct `unload` and `kill` without
 /// waiting for a module worker turn when the module is not inside a WASM call.
@@ -911,6 +1020,9 @@ pub(crate) struct LiveInstance {
     pub(crate) guest: Option<Box<dyn Guest>>,
     pub(crate) inst_scope: ScopeId,
     pub(crate) in_call: bool,
+    /// A kill ends the instance just now, on the thread of whoever asked for it. `in_call` holds too, and the next instance
+    /// starts only after that.
+    killing: bool,
     pub(crate) unloaded: bool,
     pub(crate) tearing_down: bool,
     pub(crate) unload_report: Option<UnloadReport>,
@@ -923,6 +1035,10 @@ pub(crate) struct HostNamedTimerEntry {
 }
 
 /// Shared per-module host record (private fields; read-only getters and snapshots only).
+///
+/// Its locks have an order (`locks::rank`): `controls`, `live` and `exports` first, then what was charged, the timers, the texts, the
+/// grants, the registry, the declaration and the budget. All others are taken alone. The first three are given back before the
+/// runtime is called, a guest is dropped or a slot changes its status, for any of these may come back here.
 pub struct ModShared {
     pub(crate) id: u32,
     pub(crate) name: String,
@@ -945,8 +1061,13 @@ pub struct ModShared {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fuel_window: Mutex<ModFuelWindow>,
     pub(crate) allow_raw_probe: bool,
+    pub(crate) must_interrupt: bool,
+    /// Unloaded: whatever of it still runs may do nothing more.
+    pub(crate) ended: AtomicBool,
+    /// What the texts take that the host keeps of its errors.
+    pub(crate) text_charged: Mutex<i64, { rank::TEXTS }>,
     pub(crate) caps: ModuleCaps,
-    pub(crate) decl: RwLock<ModuleDecl>,
+    pub(crate) decl: RwLock<ModuleDecl, { rank::DECL }>,
     pub(crate) strict_override: Option<bool>,
     pub(crate) soft_override: Option<u64>,
     pub(crate) inst_mem_max_pages: Mutex<Option<u64>>,
@@ -958,7 +1079,7 @@ pub struct ModShared {
     pub(crate) uses_plain_clock: AtomicBool,
     /// Optional deterministic `.strec` recording buffer.
     pub(crate) recording: Mutex<Option<funga_stroma::v2_wire::ModuleRecording>>,
-    pub(crate) host_named_timers: Mutex<HashMap<String, HostNamedTimerEntry>>,
+    pub(crate) host_named_timers: Mutex<HashMap<String, HostNamedTimerEntry>, { rank::TIMERS }>,
     pub(crate) fired_named_timer_keys: Mutex<VecDeque<String>>,
     pub(crate) host_named_timer_gen: AtomicU64,
     pub(crate) scope: ScopeId,
@@ -966,22 +1087,23 @@ pub struct ModShared {
     pub(crate) health: ModHealth,
     pub(crate) dirty: Arc<DirtyQ>,
     pub(crate) status: Mutex<ModStatus>,
+    pub(crate) missing_grants: Mutex<Vec<crate::perm::MissingGrant>>,
     pub(crate) ending: Mutex<Option<funga_stroma_core::ActorEnding>>,
     pub(crate) ever_ready: AtomicBool,
     /// True when the current instance was started via in-place restart, swap, or reclaim.
     pub(crate) restarted_in_place: AtomicBool,
     pub(crate) decl_diffs: Mutex<Vec<DeclDiff>>,
     pub(crate) status_notify: Arc<Notify>,
-    pub(crate) exports: Mutex<Vec<Arc<SlotCore>>>,
-    pub(crate) controls: Mutex<VecDeque<Control>>,
+    pub(crate) exports: Mutex<Vec<Arc<SlotCore>>, { rank::EXPORTS }>,
+    pub(crate) controls: Mutex<VecDeque<Control>, { rank::CONTROLS }>,
     pub(crate) restart: Mutex<ModRestart>,
     pub(crate) missing: Mutex<funga_stroma_core::func::MissingDep>,
     pub(crate) boundary: Arc<Boundary>,
     pub(crate) engine_name: Mutex<&'static str>,
     pub(crate) instance_gen: AtomicU64,
     pub(crate) last_swap_ns: AtomicU64,
-    /// Host-owned live WASM instance slot. Leaf lock — never hold while calling `System` or `drop(guest)`.
-    pub(crate) live: Mutex<LiveInstance>,
+    /// Host-owned live WASM instance slot.
+    pub(crate) live: Mutex<LiveInstance, { rank::LIVE }>,
     pub(crate) live_cv: Condvar,
     pub(crate) live_notify: Arc<Notify>,
     /// True while `Driver::run` is parked in its idle poll with no pending grants, lifecycle, or
@@ -990,21 +1112,42 @@ pub struct ModShared {
     /// Direct host interrupt hook (bumps this module's Wasmtime epoch immediately on
     /// `stop`/`restart`/`unload`/`kill` even if no periodic ticker has fired).
     pub(crate) interrupt_fn: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Somebody interrupts again and again ([`Self::insist`]).
+    insisting: AtomicBool,
+    me: std::sync::Weak<ModShared>,
+    /// Set when the module is unloaded: its tasks wait for this too.
+    gone: Arc<funga_stroma_core::notify::Flag>,
+    wakes: Mutex<Wakes, { rank::WAKES }>,
+    wakes_changed: Arc<Notify>,
     /// Persistent per-slot charged bytes for module-owned state slots surviving restart/swap.
-    pub(crate) published_charged: Mutex<HashMap<u64, i64>>,
+    pub(crate) published_charged: Mutex<HashMap<u64, i64>, { rank::CHARGED }>,
     /// Persistent per-entry charged bytes for module-owned family/log entries surviving restart/swap.
-    pub(crate) family_charged: Mutex<HashMap<u64, HashMap<funga_stroma_core::Bytes, i64>>>,
+    pub(crate) family_charged: Mutex<HashMap<u64, HashMap<funga_stroma_core::Bytes, i64>>, { rank::CHARGED }>,
     /// Persistent per-slot creation charges for module-scoped slots (exported, private state, and
     /// waiting placeholders) surviving restart/swap and released only on slot removal or unload.
-    pub(crate) slot_charged: Mutex<HashMap<u64, i64>>,
+    pub(crate) slot_charged: Mutex<HashMap<u64, i64>, { rank::CHARGED }>,
     /// Persistent per-family-index creation charges for writable families claimed by this module
     /// (survives restart/swap and drains on unload; pruned from `System::families` by `remove_scope`).
-    pub(crate) owned_families: Mutex<HashMap<u64, i64>>,
+    pub(crate) owned_families: Mutex<HashMap<u64, i64>, { rank::CHARGED }>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sched_group: Mutex<Option<Arc<funga_stroma_core::sched::Group>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sched: Mutex<Option<funga_stroma_core::sched::Sched>>,
 }
+/// When actors look again at what was read too often.
+#[derive(Default)]
+struct Wakes {
+    /// By actor, and what it looks at: only for actors that live. Each costs [`WAKE_COST`], and the task that wakes them a timer.
+    due: BTreeMap<(u32, u32), u64>,
+    at_work: bool,
+}
+
+/// An entry of [`Wakes::due`], with its share of the tree around it.
+const WAKE_COST: i64 = 48;
+
+/// What an actor for each row of a family looks at again. No window has this number.
+const ROWS_OF_FAMILY: u32 = u32::MAX;
+
 impl ModShared {
     pub fn id(&self) -> u32 {
         self.id
@@ -1027,6 +1170,10 @@ impl ModShared {
     }
     pub fn status(&self) -> ModStatus {
         self.status.lock().clone()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn missing_grants(&self) -> Vec<crate::perm::MissingGrant> {
+        self.missing_grants.lock().clone()
     }
     pub fn ending(&self) -> Option<funga_stroma_core::ActorEnding> {
         self.ending.lock().clone()
@@ -1089,6 +1236,123 @@ impl ModShared {
     }
     pub(crate) fn apply_load_overrides(&self, d: &mut ModuleDecl) {
         funga_stroma_wire::__apply_load_overrides(d, self.strict_override, self.soft_override);
+    }
+    /// Keep what went wrong, for the facts: the text may be the module's own, so it is cut, and charged for all places that
+    /// come to hold it (the error, the trace, the status, the status of every export). A short one goes with the record that
+    /// the host has of each module, so that a module that failed holds nothing.
+    pub(crate) fn keep_text(&self, text: &str) -> String {
+        const SHORT: usize = 1024;
+        let text = cut(text, MAX_TEXT_LEN).to_string();
+        if text.len() <= SHORT {
+            return text;
+        }
+        let places = 3 + self.exports.lock().len() as i64;
+        let next = (text.len() as i64).saturating_mul(places);
+        let mut charged = self.text_charged.lock();
+        if next > *charged {
+            self.budget.charge_unbounded(self, next - *charged);
+            *charged = next;
+        }
+        text
+    }
+    pub(crate) fn note_error(&self, text: impl AsRef<str>) {
+        *self.health.last_error.lock() = Some(self.keep_text(text.as_ref()));
+    }
+    pub(crate) fn note_trace(&self, text: impl AsRef<str>) {
+        *self.health.last_crash_trace.lock() = Some(self.keep_text(text.as_ref()));
+    }
+    /// Let these actors look again at `at_ns`, each for `what`: a window, or [`ROWS_OF_FAMILY`]. One task and one timer do that
+    /// for the whole module, however many wait.
+    pub(crate) fn wake_actors_at(&self, at_ns: u64, what: u32, actors: impl Iterator<Item = u32>) {
+        use funga_stroma_core::account::cost::TIMER;
+        let mut wakes = self.wakes.lock();
+        if self.ended.load(Ordering::SeqCst) {
+            return;
+        }
+        let looks: Vec<(u32, u32)> = actors.map(|a| (a, what)).collect();
+        if looks.is_empty() {
+            return;
+        }
+        let new = looks.iter().filter(|l| !wakes.due.contains_key(l)).count() as i64;
+        let timer = if wakes.at_work { 0 } else { TIMER };
+        if self.budget.reserve(self, new * WAKE_COST + timer).is_err() {
+            self.account.inc_refused();
+            return;
+        }
+        wakes.due.extend(looks.into_iter().map(|l| (l, at_ns)));
+        if std::mem::replace(&mut wakes.at_work, true) {
+            drop(wakes);
+            self.wakes_changed.notify();
+            return;
+        }
+        drop(wakes);
+        let (me, changed) = (self.me.clone(), self.wakes_changed.clone());
+        self.spawn_own("stroma-mod-read-again", async move {
+            loop {
+                let mut l = changed.listener();
+                let (next, rt) = {
+                    let Some(m) = me.upgrade() else { return };
+                    let mut wakes = m.wakes.lock();
+                    let now = m.sys.rt.now().0;
+                    let due: Vec<u32> = wakes
+                        .due
+                        .extract_if(.., |_, at| *at <= now)
+                        .map(|((a, _), _)| a)
+                        .collect();
+                    m.budget.release(&m, due.len() as i64 * WAKE_COST);
+                    for actor in due {
+                        m.dirty.mark(actor);
+                    }
+                    let Some(next) = wakes.due.values().min().copied() else {
+                        wakes.at_work = false;
+                        m.budget.release(&m, funga_stroma_core::account::cost::TIMER);
+                        return;
+                    };
+                    (next, m.sys.rt.clone())
+                };
+                let at = funga_stroma_core::seam::Instant(next);
+                let mut sleep = rt.sleep_until_classed(at, funga_stroma_core::TimerClass::OneShot);
+                funga_stroma_core::seam::Select2 {
+                    a: l.changed(),
+                    b: &mut sleep,
+                }
+                .await;
+            }
+        });
+    }
+    /// A task of the host for this module: it ends with the module.
+    pub(crate) fn spawn_own(&self, name: &str, work: impl Future<Output = ()> + Send + 'static) {
+        let gone = self.gone.clone();
+        self.sys.rt.spawn(name, async move {
+            let work = std::pin::pin!(work);
+            funga_stroma_core::seam::Select2 {
+                a: gone.wait(),
+                b: work,
+            }
+            .await;
+        });
+    }
+    /// What the host has at work for the module ends, and is given back.
+    fn end_own_tasks(&self) {
+        self.gone.set();
+        self.cancel_all_host_named_timers();
+        self.forget_looks(None);
+        if std::mem::take(&mut self.wakes.lock().at_work) {
+            self.budget.release(self, funga_stroma_core::account::cost::TIMER);
+        }
+    }
+    /// This actor is no more, or (`None`) none of them is: nobody looks again.
+    pub(crate) fn forget_looks(&self, actor: Option<u32>) {
+        let mut wakes = self.wakes.lock();
+        let gone = match actor {
+            Some(a) => wakes.due.extract_if((a, 0)..=(a, u32::MAX), |_, _| true).count(),
+            None => std::mem::take(&mut wakes.due).len(),
+        };
+        self.budget.release(self, gone as i64 * WAKE_COST);
+        drop(wakes);
+        if gone > 0 {
+            self.wakes_changed.notify();
+        }
     }
     pub(crate) fn note_failure_now(&self) {
         let now_plus1 = self.sys.rt.now().0.saturating_add(1).max(1);
@@ -1268,11 +1532,15 @@ impl ModShared {
         self: &Arc<Self>,
         key: String,
         deadline: funga_stroma_core::seam::Instant,
-        target_core: Arc<SlotCore>,
+        target: Later,
         sender_actor: u64,
         msg: Vec<u8>,
         charge: i64,
     ) -> Result<(), CallError> {
+        let Later::Slot(target_core, dir) = target else {
+            self.budget.release(self, charge);
+            return Err(CallError::InvalidHandle);
+        };
         let generation = self
             .host_named_timer_gen
             .fetch_add(1, Ordering::Relaxed)
@@ -1296,7 +1564,7 @@ impl ModShared {
             )
         };
         self.health.timers_armed.fetch_add(1, Ordering::Relaxed);
-        self.fired_named_timer_keys.lock().retain(|k| k != &key);
+        self.forget_fired(|k| k == key);
         if let Some(prev) = old {
             prev.cancel.set();
             self.budget.release(self, prev.charge);
@@ -1304,7 +1572,7 @@ impl ModShared {
         let m = Arc::clone(self);
         let rt = self.sys.rt.clone();
         let task_name = format!("stroma-mod-after-{}", self.name);
-        rt.clone().spawn(&task_name, async move {
+        self.spawn_own(&task_name, async move {
             let mut cancel_fut = cancel.wait();
             let mut sleep_fut = rt.sleep_until_classed(deadline, funga_stroma_core::TimerClass::OneShot);
             match (funga_stroma_core::seam::Select2 {
@@ -1328,17 +1596,13 @@ impl ModShared {
             if !still_live {
                 return;
             }
-            if m.caps.max_named_timers > 0 {
-                let mut fired = m.fired_named_timer_keys.lock();
-                if !fired.iter().any(|k| k == &key) {
-                    while fired.len() >= m.caps.max_named_timers {
-                        fired.pop_front();
-                    }
-                    fired.push_back(key.clone());
-                }
+            // The guest is told with its next entry; until then the key stays charged.
+            let kept = m.note_fired(&key);
+            m.budget.release(&m, charge - kept);
+            // Not only when it is sent: without the clock nobody waits for the module here either.
+            if m.still(&Later::Clock).is_err() {
+                return;
             }
-            m.budget.release(&m, charge);
-            m.health.timers_fired.fetch_add(1, Ordering::Relaxed);
             // If this timer targets a slot owned by `m` while `m` is restarting in place
             // (`Host::restart` or crash-restart), wait until `m` finishes starting so private and
             // exported slots recreated during `stroma_init` receive the firing.
@@ -1376,31 +1640,33 @@ impl ModShared {
             let Some(core) = live_core else {
                 return;
             };
-            let is_own = core.module() == Some(m.id) && !core.placeholder.load(Ordering::SeqCst);
-            if !is_own
-                && let Err(ref r) = m
-                    .grants
-                    .allowed_key_ns(&m.name, &core.kind, &core.key, Dir::Call, rt.now().0)
-            {
-                m.record_perm_refusal(r);
-                return;
-            }
-            if let Some(Erased::Req(req)) = m.sys.erased(&core) {
-                let env_charge = (msg.len() as i64).saturating_add(funga_stroma_core::account::cost::ENVELOPE);
-                if m.budget.check(&m, env_charge).is_err() {
-                    m.account.inc_refused();
-                    return;
-                }
-                let _actor_guard = funga_stroma_core::seam::enter_actor(sender_actor);
-                let _mod_ns_guard = funga_stroma_core::seam::enter_sender_mod_name(Some(m.name_arc.clone()));
-                let _ = req.send(&msg, m.id, false, None, None, rt.now(), env_charge);
-            }
+            let _ = m.fire_timer(
+                &Later::Slot(core, dir),
+                sender_actor,
+                funga_stroma_core::Bytes::new(msg),
+            );
         });
         Ok(())
     }
+    /// What this row was charged, 0 if it is not there.
+    pub(crate) fn row_charged(&self, family: u64, key: &[u8]) -> i64 {
+        let charged = self.family_charged.lock();
+        charged
+            .get(&family)
+            .and_then(|rows| rows.get(key))
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(crate) fn has_named_timer(&self, key: &str) -> bool {
+        self.host_named_timers.lock().contains_key(key)
+    }
+    pub(crate) fn named_timers(&self) -> usize {
+        self.host_named_timers.lock().len()
+    }
     pub(crate) fn cancel_host_named_timer(&self, key: &str) -> bool {
-        self.fired_named_timer_keys.lock().retain(|k| k != key);
-        if let Some(old) = self.host_named_timers.lock().remove(key) {
+        self.forget_fired(|k| k == key);
+        let old = self.host_named_timers.lock().remove(key);
+        if let Some(old) = old {
             old.cancel.set();
             self.budget.release(self, old.charge);
             true
@@ -1409,7 +1675,7 @@ impl ModShared {
         }
     }
     pub(crate) fn cancel_all_host_named_timers(&self) {
-        self.fired_named_timer_keys.lock().clear();
+        self.forget_fired(|_| true);
         let drained: Vec<HostNamedTimerEntry> = self.host_named_timers.lock().drain().map(|(_, e)| e).collect();
         for e in drained {
             e.cancel.set();
@@ -1417,12 +1683,43 @@ impl ModShared {
         }
     }
     pub(crate) fn take_timer_sync(&self) -> Option<(Vec<String>, Vec<String>)> {
-        let mut g = self.fired_named_timer_keys.lock();
-        if g.is_empty() {
-            None
-        } else {
-            Some((Vec::new(), g.drain(..).collect()))
+        let fired = std::mem::take(&mut *self.fired_named_timer_keys.lock());
+        if fired.is_empty() {
+            return None;
         }
+        self.budget.release(self, fired.iter().map(|k| k.len() as i64).sum());
+        Some((Vec::new(), fired.into()))
+    }
+    /// The timer `key` has fired. Returns what is still charged for that.
+    fn note_fired(&self, key: &str) -> i64 {
+        let mut dropped = 0;
+        let kept = {
+            let mut fired = self.fired_named_timer_keys.lock();
+            let new = self.caps.max_named_timers > 0 && !fired.iter().any(|k| k == key);
+            if new {
+                while fired.len() >= self.caps.max_named_timers {
+                    dropped += fired.pop_front().map_or(0, |k| k.len() as i64);
+                }
+                fired.push_back(key.to_string());
+            }
+            if new { key.len() as i64 } else { 0 }
+        };
+        self.budget.release(self, dropped);
+        if self.ended.load(Ordering::SeqCst) {
+            // Unloaded meanwhile, and perhaps gone through already.
+            self.forget_fired(|_| true);
+        }
+        kept
+    }
+    /// The guest need not be told any more that these fired.
+    pub(crate) fn forget_fired(&self, which: impl Fn(&str) -> bool) {
+        let mut freed = 0;
+        self.fired_named_timer_keys.lock().retain(|k| {
+            let gone = which(k);
+            freed += if gone { k.len() as i64 } else { 0 };
+            !gone
+        });
+        self.budget.release(self, freed);
     }
     /// Snapshot of all per-module facts.
     pub fn facts(&self) -> ModuleFacts {
@@ -1692,7 +1989,93 @@ impl ModShared {
             let group = self.sched_group.lock().clone();
             if let (Some(s), Some(g)) = (sched, group) {
                 s.promote_urgent(&g);
+                // Too late: it was carried out meanwhile, and the next instance is not urgent.
+                if !self.ctl.must_end() && !self.ctl.stop.load(Ordering::SeqCst) {
+                    self.clear_urgent_stop();
+                }
             }
+        }
+    }
+    /// Interrupt again until what was asked for is done, and end the guest if it does not heed it in time. One interrupt may meet
+    /// nobody: a worker that is about to run another module, or a guest between looking at what is asked and setting its next
+    /// deadline. Without a ticker neither would ever look again.
+    ///
+    /// On a clock that is stepped by hand nothing runs beside a guest, so nobody could interrupt it.
+    pub(crate) fn insist(&self) {
+        self.ctl.asked.fetch_add(1, Ordering::SeqCst);
+        if self.sys.rt.is_virtual_clock() || self.insisting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (me, rt) = (self.me.clone(), self.sys.rt.clone());
+        self.spawn_own("stroma-mod-insist", async move {
+            // What was asked for last, and the instance that is to heed it: each has the whole time.
+            let mut meant = (0, 0);
+            let mut since = rt.now().0;
+            let mut wait = Duration::from_millis(2);
+            loop {
+                {
+                    let Some(m) = me.upgrade() else { return };
+                    let instance = m.ctl.instance.load(Ordering::SeqCst);
+                    let now = (m.ctl.asked.load(Ordering::SeqCst), instance);
+                    let ms = rt.now().0.saturating_sub(since) / 1_000_000;
+                    let patience = m.caps.max_unheeded_ms;
+                    if !m.is_asked() || (now == meant && ms >= patience.saturating_mul(10)) {
+                        m.insisting.store(false, Ordering::SeqCst);
+                        // Asked for since, by somebody who still saw this one at work.
+                        let more = m.ctl.asked.load(Ordering::SeqCst) != now.0;
+                        if !more || m.insisting.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                    } else if now != meant {
+                        (meant, since) = (now, rt.now().0);
+                        wait = Duration::from_millis(2);
+                    } else {
+                        if ms >= patience {
+                            let first = m.ctl.unheeded.swap(instance, Ordering::SeqCst) != instance;
+                            m.health.kills.fetch_add(u64::from(first), Ordering::Relaxed);
+                        }
+                        if m.ctl.must_end() {
+                            m.preempt_for_stop();
+                        } else {
+                            m.interrupt_now();
+                        }
+                        wait = (wait * 2).min(Duration::from_millis(50));
+                    }
+                }
+                rt.sleep(wait).await;
+            }
+        });
+    }
+    fn is_asked(&self) -> bool {
+        let c = &self.ctl;
+        [&c.kill, &c.preempt, &c.stopping]
+            .iter()
+            .any(|a| a.load(Ordering::SeqCst))
+            && self.live.lock().unload_report.is_none()
+    }
+    /// Whether a kill was asked for, which the caller now carries out. The one of an unload stays: nothing comes after it.
+    pub(crate) fn take_kill(&self) -> bool {
+        let mut q = self.controls.lock();
+        if self.ctl.stop.load(Ordering::SeqCst) {
+            return self.ctl.kill.load(Ordering::SeqCst);
+        }
+        let asked = self.ctl.kill.swap(false, Ordering::SeqCst);
+        if asked {
+            q.retain(|c| !matches!(c, Control::RestartAfterKill { ended: false, .. }));
+        }
+        self.health.kills.fetch_add(u64::from(asked), Ordering::Relaxed);
+        asked
+    }
+    /// Whether another start is asked for already: then a setup that was interrupted has not failed.
+    fn start_is_asked(&self) -> bool {
+        let starts = |c: &Control| !matches!(c, Control::Swap(..));
+        self.controls.lock().iter().any(starts)
+    }
+    /// There is no instance, and none on its way: a kill has nothing to end. The controls that wait came after it.
+    fn forget_kill_of_nothing(&self) {
+        let _q = self.controls.lock();
+        if !self.ctl.stop.load(Ordering::SeqCst) {
+            self.ctl.kill.store(false, Ordering::SeqCst);
         }
     }
     /// Clear urgent-stop priority when starting or restarting a live instance.
@@ -1727,7 +2110,7 @@ impl ModShared {
     /// a `for_each_in` of this instance has yet to mount (after a restart in place that is every one of
     /// them, with its queue): that is decided when the `for_each_in` has been through its family.
     pub(crate) fn fail_unserved_exports(&self) {
-        let exports: Vec<Arc<SlotCore>> = self.exports.lock().clone();
+        let exports = self.exports_now();
         let mut undecided = false;
         for e in exports
             .iter()
@@ -1742,8 +2125,20 @@ impl ModShared {
         self.exports_undecided.store(undecided, Ordering::Release);
     }
 
+    pub(crate) fn note_export(&self, core: Arc<SlotCore>) {
+        let mut exports = self.exports.lock();
+        if !exports.iter().any(|x| Arc::ptr_eq(x, &core)) {
+            exports.push(core);
+        }
+    }
+
+    /// The slots that it exports, to go through them with no lock held.
+    pub(crate) fn exports_now(&self) -> Vec<Arc<SlotCore>> {
+        self.exports.lock().clone()
+    }
+
     pub(crate) fn fail_exports_and_drain(&self, reason: &str) {
-        let exports: Vec<Arc<SlotCore>> = self.exports.lock().clone();
+        let exports = self.exports_now();
         for e in &exports {
             Self::fail_slot_and_drain(&self.sys, e, reason);
         }
@@ -1794,7 +2189,13 @@ impl ModShared {
             s,
             ModStatus::Loading | ModStatus::Starting | ModStatus::Restarting | ModStatus::WaitingForPermission(_)
         );
+        let stopped = s == ModStatus::Stopped;
         *self.status.lock() = s;
+        if stopped {
+            for e in self.exports_now().iter().filter(|e| !e.is_gone()) {
+                e.set_status(Status::Stopped);
+            }
+        }
         if starts {
             self.sys.module_is_between(self.id);
         }
@@ -1804,7 +2205,7 @@ impl ModShared {
         if settled {
             let kept = std::mem::take(&mut *self.kept_mounters.lock());
             drop(kept);
-            let exports = self.exports.lock().clone();
+            let exports = self.exports_now();
             self.sys.module_is_settled(self.id, &exports);
         }
         self.status_notify.notify();
@@ -1821,15 +2222,24 @@ impl ModShared {
     pub(crate) fn control_now(&self, c: Control) {
         {
             let mut q = self.controls.lock();
+            let restart = matches!(c, Control::Restart(_));
             q.push_back(c);
             self.ctl.preempt.store(true, Ordering::SeqCst);
+            if restart && !self.ctl.stop.load(Ordering::SeqCst) {
+                self.ctl.kill.store(false, Ordering::SeqCst);
+            }
             self.ctl.resume();
         }
         self.dirty.mark(CONTROL);
         self.interrupt_now();
+        self.insist();
     }
+    /// The next one, but not before a kill is carried out: whatever waits came after it.
     pub(crate) fn pop_control(&self) -> Option<Control> {
         let mut q = self.controls.lock();
+        if self.ctl.kill.load(Ordering::SeqCst) && !self.ctl.stop.load(Ordering::SeqCst) {
+            return None;
+        }
         let c = q.pop_front();
         if q.is_empty() {
             if !self.ctl.stop.load(Ordering::SeqCst) {
@@ -1840,8 +2250,33 @@ impl ModShared {
         }
         c
     }
-    pub(crate) fn clear_preempt_if_idle(&self) {
+    /// The next instance takes the place of the last one: `false` as long as a kill still ends that. From here on what was ordered
+    /// of the last one does not reach this one. What waits in `controls` does.
+    fn begin_instance(&self) -> Result<bool, String> {
         let q = self.controls.lock();
+        let mut live = self.live.lock();
+        if live.unloaded || live.tearing_down {
+            return Err("module unloaded".into());
+        }
+        if self.ctl.kill.load(Ordering::SeqCst) {
+            return Err("killed by host".into());
+        }
+        if live.killing {
+            return Ok(false);
+        }
+        live.in_call = true;
+        self.ctl.instance.fetch_add(1, Ordering::SeqCst);
+        self.no_preempt_without(&q);
+        if !self.ctl.stop.load(Ordering::SeqCst) {
+            self.clear_urgent_stop();
+        }
+        Ok(true)
+    }
+    pub(crate) fn clear_preempt_if_idle(&self) {
+        self.no_preempt_without(&self.controls.lock());
+    }
+    /// Nothing waits in `q`: the instance is not interrupted for it.
+    fn no_preempt_without(&self, q: &VecDeque<Control>) {
         if q.is_empty() && !self.ctl.stop.load(Ordering::SeqCst) {
             self.ctl.preempt.store(false, Ordering::SeqCst);
         } else if !q.is_empty() {
@@ -1880,7 +2315,12 @@ pub(crate) struct SwapPayload {
 pub(crate) enum Control {
     Swap(SwapPayload, Arc<dyn Fn(Result<Duration, String>) + Send + Sync>),
     Restart(String),
-    RestartAfterDirectKill(String),
+    /// What follows a kill that the driver did not carry out itself. `ended`: it has ended an instance; otherwise there was none
+    /// just then, and it took the place of what the driver was about to do.
+    RestartAfterKill {
+        why: String,
+        ended: bool,
+    },
     Reclaim,
 }
 
@@ -1943,6 +2383,9 @@ pub struct LoadOpts {
     pub caps: ModuleCaps,
     /// Optional per-module [`LogBudget`] overriding the runtime-global default.
     pub log_budget: Option<LogBudget>,
+    /// Refuse an engine that cannot stop a guest that runs (`GuestFactory::can_interrupt`): on such a one a guest
+    /// that loops has its thread for ever, and the module cannot be unloaded.
+    pub must_interrupt: bool,
 }
 impl Default for LoadOpts {
     fn default() -> Self {
@@ -1957,12 +2400,24 @@ impl Default for LoadOpts {
             allow_raw_probe: false,
             caps: ModuleCaps::default(),
             log_budget: None,
+            must_interrupt: false,
         }
     }
 }
+/// Whether an engine will do for a module that has to be interruptible.
+pub(crate) fn check_engine(must_interrupt: bool, factory: &dyn GuestFactory) -> Result<(), String> {
+    if !must_interrupt || factory.can_interrupt() {
+        return Ok(());
+    }
+    Err(format!(
+        "the engine `{}` cannot interrupt a guest, which `LoadOpts::untrusted` requires: a module that loops could never be stopped",
+        factory.engine()
+    ))
+}
+
 impl LoadOpts {
     /// Strict sandbox preset for untrusted modules: `memory_strict = true`, `16 MiB` soft cap,
-    /// `allow_raw_probe = false`, `restart.max = 0`, `restart_on_limit = false`,
+    /// `allow_raw_probe = false`, `restart.max = 0`, `restart_on_limit = false`, only on an engine that can interrupt a guest,
     /// [`ModuleCaps::untrusted`], and default per-module [`LogBudget`].
     pub fn untrusted(name: impl Into<String>) -> Self {
         Self {
@@ -1980,6 +2435,7 @@ impl LoadOpts {
             allow_raw_probe: false,
             caps: ModuleCaps::untrusted(),
             log_budget: Some(LogBudget::default()),
+            must_interrupt: true,
         }
     }
 
@@ -2380,6 +2836,13 @@ pub fn validate_module_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("invalid module name: module name must not be empty".into());
     }
+    if name.len() > funga_stroma_wire::MAX_DECL_NAME_LEN {
+        return Err(format!(
+            "invalid module name `{}..`: longer than {} bytes",
+            cut(name, 32),
+            funga_stroma_wire::MAX_DECL_NAME_LEN
+        ));
+    }
     let bytes = name.as_bytes();
     if bytes.first().is_none_or(|b| !b.is_ascii_alphanumeric())
         || !bytes
@@ -2406,11 +2869,7 @@ pub fn validate_module_name(name: &str) -> Result<(), String> {
 /// - A WASM module may export freely under its own `<module_name>/...` prefix.
 /// - Offering any other prefix is refused unless explicitly granted by the host.
 pub fn check_export_kind_allowed(grants: &Grants, module: &str, kind: &str, shape: &str) -> Result<(), Refusal> {
-    let export_dir = match shape {
-        "state" => Dir::Publish,
-        "event" => Dir::Emit,
-        _ => Dir::Serve,
-    };
+    let export_dir = crate::gate::write_dir(shape);
     let Some((prefix, _rest)) = kind.split_once('/') else {
         return Err(Refusal::new(
             kind,
@@ -2448,6 +2907,46 @@ pub fn check_export_kind_allowed(grants: &Grants, module: &str, kind: &str, shap
 
 fn is_core_provider_kind(kind: &str) -> bool {
     kind.starts_with("core/")
+}
+
+/// What a declaration needs from others.
+struct Needs {
+    /// Each with the keys that are open.
+    asks: Vec<(Ask, OpenKeys)>,
+    /// Of these, one instance at least.
+    patterns: Vec<NeededPattern>,
+}
+
+pub(crate) enum SwapCheckErr {
+    MissingGrants(Vec<crate::perm::MissingGrant>),
+    Refused(String),
+}
+
+impl std::fmt::Display for SwapCheckErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SwapCheckErr::MissingGrants(missing) => {
+                let text: Vec<String> = missing.iter().map(ToString::to_string).collect();
+                write!(f, "swap refused, waiting for permission: {text:?}")
+            }
+            SwapCheckErr::Refused(msg) => f.write_str(msg),
+        }
+    }
+}
+
+struct NeededPattern {
+    pattern: String,
+    tail: String,
+    dir: Dir,
+    need: String,
+}
+
+impl NeededPattern {
+    fn covers(&self, kind: &str) -> bool {
+        kind.split_once('/').is_some_and(|(inst, tail)| {
+            tail == self.tail && funga_stroma_wire::matches_instance_pattern(&self.pattern, inst)
+        })
+    }
 }
 
 struct HostPermHook {
@@ -2614,7 +3113,7 @@ impl Host {
 
     /// Return a [`crate::proxy::ConnCounterSnapshot`] for an unattached proxy `Conn`.
     pub fn unattached_conn_counter_snapshot(&self) -> crate::proxy::ConnCounterSnapshot {
-        crate::proxy::Conn::unattached_counter_snapshot(self.sys.clone())
+        crate::proxy::Conn::unattached_counter_snapshot()
     }
 
     /// Number of uncommitted-timer-wait errors on this runtime (`funga_stroma::sleep` or `funga_stroma::sleep_periodic`).
@@ -2782,18 +3281,27 @@ impl Host {
 
         // Start every freshly loaded instance with zero leftover rate-limit counts while
         // preserving pre-load grants installed for `name` before `load` (grants end at `unload`).
+        let id = self.registry.next_id();
+        if !self.registry.claim_name(&name, id) {
+            return Err(format!("module {name} already loaded"));
+        }
         self.grants.reset_module_rate_counts(&name);
         // Register declared rate ceilings (including rebound targets) and refuse any pre-load grant that loosens them.
         self.grants
-            .register_and_verify_ceilings_with_bindings(&name, &d, &binding_map)?;
-        let id = self.registry.next_id();
+            .register_and_verify_ceilings_with_bindings(&name, &d, &binding_map)
+            .inspect_err(|_| self.registry.give_name_back(&name))?;
         let scope = self.sys.new_module_scope(self.sys.root, &name, id);
         let initial_recording = if opts.record {
             Some(funga_stroma::v2_wire::ModuleRecording::from_sha256([0u8; 32]))
         } else {
             None
         };
-        let m = Arc::new(ModShared {
+        let m = Arc::new_cyclic(|me| ModShared {
+            me: me.clone(),
+            insisting: AtomicBool::new(false),
+            gone: funga_stroma_core::notify::Flag::new(),
+            wakes: Mutex::default(),
+            wakes_changed: Notify::new(),
             id,
             name: name.clone(),
             name_arc: Arc::from(name.as_str()),
@@ -2812,6 +3320,9 @@ impl Host {
             #[cfg(not(target_arch = "wasm32"))]
             fuel_window: Mutex::new(ModFuelWindow::default()),
             allow_raw_probe: opts.allow_raw_probe,
+            must_interrupt: opts.must_interrupt,
+            ended: AtomicBool::new(false),
+            text_charged: Mutex::new(0),
             caps: opts.caps,
             decl: RwLock::new(d.clone()),
             strict_override: opts.strict,
@@ -2830,6 +3341,7 @@ impl Host {
             health: ModHealth::default(),
             dirty: Arc::new(DirtyQ::default()),
             status: Mutex::new(ModStatus::Loading),
+            missing_grants: Mutex::new(Vec::new()),
             ending: Mutex::new(None),
             ever_ready: AtomicBool::new(false),
             restarted_in_place: AtomicBool::new(false),
@@ -2871,11 +3383,9 @@ impl Host {
     /// Roll back a prepared module whose export creation or batch partner failed before launch,
     /// leaving no slots, families, scopes, registry entries, or budget charges.
     pub(crate) fn rollback_prepared(&self, m: &Arc<ModShared>, reason: &str) {
-        {
-            let mut ex = m.exports.lock();
-            for s in ex.drain(..) {
-                self.sys.remove_slot(&s, reason);
-            }
+        let exports = std::mem::take(&mut *m.exports.lock());
+        for s in exports {
+            self.sys.remove_slot(&s, reason);
         }
         self.sys.remove_scope_slots_except(m.scope, &HashSet::new(), reason);
         self.sys.prune_scope_owned_families(m.scope);
@@ -2984,7 +3494,6 @@ impl Host {
                 }
             }
         }
-        let mut ex = m.exports.lock();
         for e in d.exports() {
             if e.optional() && check_export_kind_allowed(&self.grants, &m.name, e.export(), e.shape()).is_err() {
                 continue;
@@ -3046,23 +3555,26 @@ impl Host {
             if let Some(Erased::Req(r)) = self.sys.erased(&c) {
                 install_charge(&self.registry, &r);
             }
-            if !ex.iter().any(|x| Arc::ptr_eq(x, &c)) {
-                ex.push(c);
-            }
+            m.note_export(c);
         }
         Ok(())
     }
 
     /// Declared-vs-actual check for service imports and plain-clock usage.
     pub fn check_undeclared_service_imports(&self, m: &ModShared, actual_imports: &[String]) -> Vec<DeclDiff> {
-        let derived = m.decl.read().derived_needs();
+        let uses_plain_clock = m.uses_plain_clock.load(Ordering::Acquire);
+        Self::undeclared_services(&m.decl.read(), uses_plain_clock, actual_imports)
+    }
+
+    fn undeclared_services(d: &ModuleDecl, uses_plain_clock: bool, actual_imports: &[String]) -> Vec<DeclDiff> {
+        let derived = d.derived_needs();
         let mut diffs = Vec::new();
         let mut seen = Vec::new();
         let has_required_clock = derived
             .iter()
             .any(|n| n.need() == "core/Now@1" && n.dir() == "service" && n.required());
         let has_any_clock = derived.iter().any(|n| n.need() == "core/Now@1" && n.dir() == "service");
-        if m.uses_plain_clock.load(Ordering::Acquire) {
+        if uses_plain_clock {
             if !has_any_clock {
                 seen.push("core/Now@1");
                 diffs.push(DeclDiff::UndeclaredNeed {
@@ -3107,8 +3619,11 @@ impl Host {
     /// currently live. Optional service needs (`required == false`) never block start even if
     /// their provider plugin is absent.
     pub fn check_missing_providers(&self, m: &ModShared, _actual_imports: &[String]) -> Vec<String> {
+        self.missing_providers_of(m, &m.decl())
+    }
+
+    fn missing_providers_of(&self, m: &ModShared, d: &ModuleDecl) -> Vec<String> {
         let mut missing = Vec::new();
-        let d = m.decl.read().clone();
         for n in d.derived_needs() {
             let eff_need = m.resolve_imported_kind(n.need());
             if n.required() && is_core_provider_kind(&eff_need) && !has_live_provider(&self.sys, &eff_need) {
@@ -3127,105 +3642,205 @@ impl Host {
     /// Build permission prompts and resolve required grants from `custom "stroma-decl"` declarations
     /// alone, refusing any non-empty WASM import list.
     pub fn check_permissions(&self, m: &ModShared, actual_imports: &[String]) -> Vec<String> {
-        let d = m.decl.read().clone();
-        let mut missing = vec![];
-        for imp in actual_imports {
-            missing.push(format!("this interface forbids WASM imports: {imp}"));
+        // Nothing is granted to a module that is unloaded meanwhile: another may have its name by then.
+        let epoch = self.grants.current_epoch(&m.name);
+        if m.ended.load(Ordering::SeqCst) {
+            return Vec::new();
         }
-        let all_mods = self.registry.all();
-        let mut asks: Vec<Ask> = Vec::new();
-        let mut required_patterns: Vec<(String, String, Dir, String)> = Vec::new();
+        let needs = self.needs_of(m, &m.decl());
+        for (a, open) in &needs.asks {
+            // What was granted because it was open then, and is somebody else's now, or not open any more.
+            if self.grants.has_open(&a.module, &a.kind, a.dir)
+                && (a.open || !self.sys.owners_of_kind(&a.kind).is_empty())
+            {
+                self.grants.note_open_keys(&a.module, &a.kind, a.dir, open);
+            }
+        }
+        let mut typed = self
+            .grants
+            .resolve_named_typed(needs.asks.iter().map(|(a, open)| (a, open.clone())), Some(epoch));
+        typed.extend(needs.patterns.into_iter().filter_map(|p| {
+            let instances = self
+                .grants
+                .granted_pattern_instances(&m.name, &p.pattern, &p.tail, p.dir);
+            instances.is_empty().then_some(crate::perm::MissingGrant {
+                kind: p.need,
+                key: None,
+                dir: p.dir,
+                denied: false,
+            })
+        }));
+        *m.missing_grants.lock() = typed.clone();
+        let mut missing = Self::forbidden_imports(actual_imports);
+        missing.extend(typed.into_iter().map(|g| g.to_string()));
+        missing
+    }
+
+    /// What `d` would miss as the declaration of `m`. A trial: nothing is granted, nobody is prompted.
+    pub(crate) fn would_miss_typed(
+        &self,
+        m: &ModShared,
+        d: &ModuleDecl,
+        actual_imports: &[String],
+    ) -> (Vec<String>, Vec<crate::perm::MissingGrant>) {
+        let needs = self.needs_of(m, d);
+        let mut typed = self.grants.would_miss_typed(needs.asks.iter().map(|(a, _)| a));
+        typed.extend(needs.patterns.into_iter().filter_map(|p| {
+            let granted = self
+                .grants
+                .granted_pattern_instances(&m.name, &p.pattern, &p.tail, p.dir);
+            let will_be = needs
+                .asks
+                .iter()
+                .any(|(a, _)| a.dir == p.dir && p.covers(&a.kind) && self.grants.would_have(a));
+            (granted.is_empty() && !will_be).then_some(crate::perm::MissingGrant {
+                kind: p.need,
+                key: None,
+                dir: p.dir,
+                denied: false,
+            })
+        }));
+        let mut missing = Self::forbidden_imports(actual_imports);
+        missing.extend(typed.iter().map(ToString::to_string));
+        (missing, typed)
+    }
+
+    fn forbidden_imports(actual_imports: &[String]) -> Vec<String> {
+        actual_imports
+            .iter()
+            .map(|imp| format!("this interface forbids WASM imports: {imp}"))
+            .collect()
+    }
+
+    /// What is open of `kind` for `reader`: as the module says that owns what is there under it, all of it. As long as nobody owns
+    /// anything there, the module whose name the kind carries. What others say of the kind does not count, and the program's own
+    /// slots are open to nobody without a grant.
+    fn opened(&self, reader: u32, kind: &str) -> OpenKeys {
+        if !self.grants.honour_open() {
+            return OpenKeys::default();
+        }
+        let owners = self.sys.owners_of_kind(kind);
+        let owner = match (owners.len(), owners.into_iter().next()) {
+            (0, _) => self
+                .registry
+                .all()
+                .into_iter()
+                .find(|o| o.name_is_own(kind))
+                .map(|o| o.id),
+            (1, Some(owner)) => owner,
+            _ => None,
+        };
+        let owner = owner.filter(|id| *id != reader);
+        owner.map_or_else(OpenKeys::default, |id| self.registry.open_keys(id, kind))
+    }
+
+    fn needs_of(&self, m: &ModShared, d: &ModuleDecl) -> Needs {
+        let mut needs = Needs {
+            asks: Vec::new(),
+            patterns: Vec::new(),
+        };
+        let mut ask = |kind: String, dir: Dir, required: bool, owner: Option<String>| {
+            let open = match dir {
+                Dir::Read | Dir::Subscribe => self.opened(m.id, &kind),
+                _ => OpenKeys::default(),
+            };
+            let ask = Ask {
+                module: m.name.clone(),
+                open: !open.has_none(),
+                kind,
+                dir,
+                required,
+                owner,
+            };
+            needs.asks.push((ask, open));
+        };
         for n in d.derived_needs() {
             let Some(dir) = Dir::parse(n.dir()) else {
                 continue;
             };
-            if matches!(dir, Dir::Serve | Dir::Publish | Dir::Emit) {
+            if matches!(dir, Dir::Serve | Dir::Publish | Dir::Emit) || n.need() == "core/Log@1" {
                 continue;
             }
-            if n.need() == "core/Log@1" {
+            let Some(pat) = n.pattern() else {
+                let kind = m.resolve_imported_kind(n.need());
+                let owner = self
+                    .sys
+                    .lookup(&kind, &[])
+                    .filter(|c| !c.placeholder.load(Ordering::SeqCst))
+                    .and_then(|c| c.module())
+                    .and_then(|id| self.registry.get(id))
+                    .map(|o| o.name.clone());
+                ask(kind, dir, n.required(), owner);
                 continue;
-            }
-            if let Some(pat) = n.pattern() {
-                let tail = n.kind_tail();
-                for o in &all_mods {
-                    if o.id == m.id || !funga_stroma_wire::matches_instance_pattern(pat, &o.name) {
-                        continue;
-                    }
-                    let concrete_kind = format!("{}/{tail}", o.name);
-                    let exports_it = o.decl.read().exports().iter().any(|e| e.export() == concrete_kind);
-                    if !exports_it {
-                        continue;
-                    }
-                    let open_by_decl = o
-                        .decl
-                        .read()
-                        .exports()
-                        .iter()
-                        .any(|e| e.export() == concrete_kind && e.open());
-                    let open = self.grants.honour_open() && open_by_decl && matches!(dir, Dir::Read | Dir::Subscribe);
-                    asks.push(Ask {
-                        module: m.name.clone(),
-                        kind: concrete_kind,
-                        dir,
-                        required: false,
-                        open,
-                        owner: Some(o.name.clone()),
-                    });
-                }
-                if n.required() {
-                    required_patterns.push((pat.to_string(), tail.to_string(), dir, n.need().to_string()));
-                }
-                continue;
-            }
-            let eff_kind = m.resolve_imported_kind(n.need());
-            let owner = self
-                .sys
-                .lookup(&eff_kind, &[])
-                .filter(|c| !c.placeholder.load(Ordering::SeqCst))
-                .and_then(|c| c.module())
-                .and_then(|id| self.registry.get(id))
-                .map(|o| o.name.clone());
-            let open_by_decl = match &owner {
-                Some(o) => self
-                    .registry
-                    .by_name(o)
-                    .map(|o| {
-                        o.decl
-                            .read()
-                            .exports()
-                            .iter()
-                            .any(|e| e.export() == eff_kind && e.open())
-                    })
-                    .unwrap_or(false),
-                None => all_mods.iter().filter(|o| o.id != m.id).any(|o| {
-                    o.decl
-                        .read()
-                        .exports()
-                        .iter()
-                        .any(|e| e.export() == eff_kind && e.open())
-                }),
             };
-            let open = self.grants.honour_open() && open_by_decl && matches!(dir, Dir::Read | Dir::Subscribe);
-            asks.push(Ask {
-                module: m.name.clone(),
-                kind: eff_kind,
-                dir,
-                required: n.required(),
-                open,
-                owner,
-            });
-        }
-        missing.extend(self.grants.resolve(&asks));
-        for (pat, tail, dir, raw_need) in required_patterns {
-            if self
-                .grants
-                .granted_pattern_instances(&m.name, &pat, &tail, dir)
-                .is_empty()
-            {
-                missing.push(format!("{} {}", dir.name(), raw_need));
+            let tail = n.kind_tail();
+            for o in self.registry.all() {
+                let kind = format!("{}/{tail}", o.name);
+                if o.id != m.id
+                    && funga_stroma_wire::matches_instance_pattern(pat, &o.name)
+                    && o.decl.read().exports().iter().any(|e| e.export() == kind)
+                {
+                    ask(kind, dir, false, Some(o.name.clone()));
+                }
+            }
+            if n.required() {
+                needs.patterns.push(NeededPattern {
+                    pattern: pat.to_string(),
+                    tail: tail.to_string(),
+                    dir,
+                    need: n.need().to_string(),
+                });
             }
         }
-        missing
+        needs
+    }
+
+    /// Whether `staged` may take the place of what `m` runs. It changes nothing, so a swap that is refused leaves the module
+    /// with the declaration, the ceilings, the grants and the prompts that it had.
+    pub(crate) fn check_swap_typed(
+        &self,
+        m: &ModShared,
+        staged: &ModuleDecl,
+        imports: &[String],
+        uses_plain_clock: bool,
+    ) -> Result<(), SwapCheckErr> {
+        for e in staged.exports() {
+            if let Err(refusal) = check_export_kind_allowed(&self.grants, &m.name, e.export(), e.shape())
+                && !e.optional()
+            {
+                return Err(SwapCheckErr::Refused(format!("swap refused: {refusal}")));
+            }
+        }
+        let refused = |e: String| SwapCheckErr::Refused(format!("swap refused: {e}"));
+        self.check_decl_shape_fps(m, staged).map_err(refused)?;
+        self.grants
+            .plan_ceilings(&m.name, staged, &m.import_binding_map())
+            .map_err(refused)?;
+        let diffs = Self::undeclared_services(staged, uses_plain_clock, imports);
+        if !diffs.is_empty() {
+            let summary = diffs.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+            return Err(SwapCheckErr::Refused(format!(
+                "swap refused, declared-vs-actual mismatch: {summary}"
+            )));
+        }
+        let missing_providers = self.missing_providers_of(m, staged);
+        if !missing_providers.is_empty() {
+            return Err(SwapCheckErr::Refused(format!(
+                "swap refused, missing required provider plugin(s): {}",
+                missing_providers.join(", ")
+            )));
+        }
+        let (missing_text, missing_typed) = self.would_miss_typed(m, staged, imports);
+        if !missing_text.is_empty() && !matches!(m.status(), ModStatus::WaitingForPermission(_)) {
+            return if !missing_typed.is_empty() {
+                Err(SwapCheckErr::MissingGrants(missing_typed))
+            } else {
+                Err(SwapCheckErr::Refused(format!(
+                    "swap refused, waiting for permission: {missing_text:?}"
+                )))
+            };
+        }
+        Ok(())
     }
 
     pub fn reclaim(&self, m: &impl ModHandle) {
@@ -3236,41 +3851,103 @@ impl Host {
         m.mod_shared().control_now(Control::Restart(why.into()));
     }
 
-    /// Host-direct kill: when the module is not inside a WASM call, tears down the live instance
-    /// immediately on the caller without scheduling the module or its worker; when inside a WASM
-    /// call, interrupts the engine immediately.
+    /// End the instance that `m` runs. From here on nothing that it does becomes real: what its handlers have not committed is
+    /// undone, and an answer, a message or a state that a turn returns after this is dropped. An outbox that is being applied
+    /// at this moment is applied as a whole.
+    ///
+    /// The module then starts again if [`ModRestart::max`] leaves it a restart, and each kill takes one; otherwise it is
+    /// [`ModStatus::Stopped`], and its exports are too. This takes no turn of the module, and no worker if it is idle.
+    ///
+    /// | the module                    | is killed                                 | is asked to restart                    |
+    /// |-------------------------------|-------------------------------------------|----------------------------------------|
+    /// | has not run yet               | does not run; restart or stopped          | starts                                 |
+    /// | is setting up                 | the setup is undone; restart or stopped   | the setup is interrupted, then starts  |
+    /// | is in a turn, or waits in one | the turn is undone; restart or stopped    | the turn is interrupted, then starts   |
+    /// | is between two turns          | restart or stopped                        | has its last turn, then starts         |
+    /// | waits to start after a crash  | restart or stopped                        | starts at once                         |
+    /// | waits for a permission        | waits on, or stopped                      | waits on                               |
+    /// | is reclaimed                  | waits on, or stopped                      | starts                                 |
+    /// | is swapped                    | the swap is refused; restart or stopped   | as in the setup; the swap is refused   |
+    /// | is stopped or has failed      | nothing                                   | starts                                 |
+    /// | is unloaded                   | nothing                                   | nothing                                |
+    ///
+    /// Of a kill and a restart, a reclaim or a swap the later one counts. A kill overtakes those that wait, and a swap among them
+    /// is refused; a restart overtakes a kill that is not carried out yet. A restart, a reclaim or an unload that the module does
+    /// not heed within [`ModuleCaps::max_unheeded_ms`] ends its guest as a kill does, and then follows; its last turn has the
+    /// same time. A turn that ends by itself before it is interrupted counts, unless the module was killed.
     pub fn kill(&self, m: &impl ModHandle) {
         let m = m.mod_shared();
+        let mut refused = Vec::new();
         let taken = {
+            let mut q = m.controls.lock();
             let mut live = m.live.lock();
             if live.unloaded || live.tearing_down {
                 return;
             }
+            for c in std::mem::take(&mut *q) {
+                match c {
+                    Control::Swap(_, done) => refused.push(done),
+                    // An earlier kill was carried out: this is what follows it.
+                    c @ Control::RestartAfterKill { ended: true, .. } => q.push_back(c),
+                    Control::Restart(_) | Control::Reclaim | Control::RestartAfterKill { .. } => {}
+                }
+            }
+            // Between two instances: the driver may have left its wait for one of those that were just taken away.
+            let between = matches!(
+                *m.status.lock(),
+                ModStatus::Loading | ModStatus::Starting | ModStatus::Restarting
+            );
+            if between && !live.in_call && live.guest.is_none() && q.is_empty() {
+                q.push_back(Control::RestartAfterKill {
+                    why: "killed by host".into(),
+                    ended: false,
+                });
+            }
+            if q.is_empty() {
+                m.ctl.preempt.store(false, Ordering::SeqCst);
+            }
             if !live.in_call && live.guest.is_some() {
                 let g = live.guest.take();
-                let sc = std::mem::replace(&mut live.inst_scope, 0);
-                Some((g, sc))
+                (live.in_call, live.killing) = (true, true);
+                Some((g, std::mem::replace(&mut live.inst_scope, 0)))
             } else {
+                m.ctl.kill.store(true, Ordering::SeqCst);
                 None
             }
         };
+        for done in refused {
+            done(Err("killed by host".into()));
+        }
         if let Some((guest, inst_scope)) = taken {
             m.health.kills.fetch_add(1, Ordering::Relaxed);
             teardown_guest_instance_sync(m, guest, inst_scope, true, "killed by host", false);
-            let pol = *m.restart.lock();
-            if pol.max == 0 {
-                m.ctl.kill.store(true, Ordering::SeqCst);
+            if m.restart.lock().max == 0 {
                 m.set_status(ModStatus::Stopped);
             } else {
                 m.set_status(ModStatus::Restarting);
-                m.control(Control::RestartAfterDirectKill("killed by host".into()));
+                m.control(Control::RestartAfterKill {
+                    why: "killed by host".into(),
+                    ended: true,
+                });
             }
+            let unload = {
+                let mut live = m.live.lock();
+                (live.in_call, live.killing) = (false, false);
+                // Whoever asked for that meanwhile waits for it.
+                live.tearing_down = live.unloaded;
+                m.live_cv.notify_all();
+                live.unloaded
+            };
+            if unload {
+                finish_unload_sync(m, None, 0);
+            }
+            m.live_notify.notify();
             return;
         }
-        m.ctl.kill.store(true, Ordering::SeqCst);
         m.ctl.resume();
         m.preempt_for_stop();
         m.dirty.mark(CONTROL);
+        m.insist();
     }
 
     /// Host-direct unload helper:
@@ -3311,6 +3988,7 @@ impl Host {
             m.interrupt_now();
         }
         m.dirty.mark(CONTROL);
+        m.insist();
         None
     }
 
@@ -3472,7 +4150,8 @@ pub(crate) fn drain_persistent_charges(m: &ModShared) {
         .sum();
     let slotd: i64 = m.slot_charged.lock().drain().map(|(_, v)| v).sum();
     let fami: i64 = m.owned_families.lock().drain().map(|(_, v)| v).sum();
-    m.budget.release(m, pubd + famd + slotd + fami);
+    let text = std::mem::take(&mut *m.text_charged.lock());
+    m.budget.release(m, pubd + famd + slotd + fami + text);
 }
 
 /// Synchronously tear down a module's live guest instance and instance scope directly on the host
@@ -3533,24 +4212,20 @@ pub(crate) fn teardown_guest_instance_sync(
         }
         drop(g);
     }
+    m.forget_looks(None);
     if inst_scope != 0 {
         let _ = m.sys.stop_scope_sync(inst_scope, false, reason);
     }
-    {
-        let mut ex = m.exports.lock();
-        for e in ex.iter() {
-            if remove_exported {
-                m.sys.remove_slot(e, reason);
-            } else if !e.is_gone() {
-                e.set_status(Status::Stopped);
-            }
-        }
-        if remove_exported {
-            ex.clear();
-        }
-    }
     if remove_exported {
+        let exports = std::mem::take(&mut *m.exports.lock());
+        for e in &exports {
+            m.sys.remove_slot(e, reason);
+        }
         drain_persistent_charges(m);
+    } else {
+        for e in m.exports_now().iter().filter(|e| !e.is_gone()) {
+            e.set_status(Status::Stopped);
+        }
     }
     while let Some(x) = m.dirty.pop() {
         if x == CONTROL && !m.controls.lock().is_empty() {
@@ -3565,7 +4240,8 @@ pub(crate) fn teardown_guest_instance_sync(
 pub(crate) fn finish_unload_sync(m: &ModShared, guest: Option<Box<dyn Guest>>, inst_scope: ScopeId) -> UnloadReport {
     let t0 = m.sys.rt.now();
     let clock = rt_clock_kind(&m.sys.rt);
-    m.cancel_all_host_named_timers();
+    m.ended.store(true, Ordering::SeqCst);
+    m.end_own_tasks();
     teardown_guest_instance_sync(m, guest, inst_scope, false, "module unloaded", true);
     let r = m.sys.stop_scope_sync(m.scope, true, "module unloaded");
     m.grants.purge_module_instance(&m.name);
@@ -3614,7 +4290,7 @@ pub(crate) async fn run_module_driver(
         m.health.face_denials.fetch_add(1, Ordering::Relaxed);
         m.note_failure_now();
         m.set_status(ModStatus::Failed(why.clone()));
-        for e in m.exports.lock().iter() {
+        for e in m.exports_now() {
             e.set_status(Status::Failed(why.clone()));
         }
         *m.health.last_error.lock() = Some(why);
@@ -3627,7 +4303,7 @@ pub(crate) async fn run_module_driver(
         let why = format!("missing required provider plugin(s): {}", missing_providers.join(", "));
         m.note_failure_now();
         m.set_status(ModStatus::Failed(why.clone()));
-        for e in m.exports.lock().iter() {
+        for e in m.exports_now() {
             e.set_status(Status::Failed(why.clone()));
         }
         *m.health.last_error.lock() = Some(why);
@@ -3666,6 +4342,7 @@ pub(crate) fn load_with_factory_inner(
     let uses_plain_clock = parsed.binary.uses_plain_clock;
     let parsed_decl = parsed.decl;
     let sha = decl::sha256_hex(wasm_bytes);
+    check_engine(opts.must_interrupt, &*factory)?;
     let m = host.prepare_decl("module", parsed_decl, opts)?;
     m.uses_plain_clock.store(uses_plain_clock, Ordering::Release);
     let (strict, soft) = {
@@ -3811,71 +4488,14 @@ pub(crate) async fn swap_with_factory_inner(
     let mut new_decl = parsed.decl;
     resolve_decl_for_module(&mut new_decl, &m.name);
     m.apply_load_overrides(&mut new_decl);
-    for e in new_decl.exports() {
-        if let Err(refusal) = check_export_kind_allowed(&host.grants, &m.name, e.export(), e.shape()) {
-            if e.optional() {
-                continue;
-            }
-            return Err(format!("swap refused: {refusal}"));
-        }
-    }
-    host.check_decl_shape_fps(m, &new_decl)
-        .map_err(|e| format!("swap refused: {e}"))?;
+    check_engine(m.must_interrupt, &*factory)?;
+    host.check_swap_typed(m, &new_decl, &[], uses_plain_clock)
+        .map_err(|e| e.to_string())?;
     let inst_bytes: Arc<[u8]> = if new_decl.memory_strict() && new_decl.memory_soft() > 0 {
         Arc::from(decl::cap_wasm_memory_max_bytes(wasm_bytes, new_decl.memory_soft())?)
     } else {
         Arc::from(wasm_bytes)
     };
-    let binding_map = m.import_binding_map();
-    let prev_plain_clock = m.uses_plain_clock.swap(uses_plain_clock, Ordering::AcqRel);
-    let old = std::mem::replace(&mut *m.decl.write(), new_decl.clone());
-    if let Err(e) = host
-        .grants
-        .register_and_verify_ceilings_with_bindings(&m.name, &new_decl, &binding_map)
-    {
-        let _ = host
-            .grants
-            .register_and_verify_ceilings_with_bindings(&m.name, &old, &binding_map);
-        m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-        *m.decl.write() = old;
-        return Err(format!("swap refused: {e}"));
-    }
-    let svc_diffs = host.check_undeclared_service_imports(m, &[]);
-    if !svc_diffs.is_empty() {
-        let _ = host
-            .grants
-            .register_and_verify_ceilings_with_bindings(&m.name, &old, &binding_map);
-        m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-        *m.decl.write() = old;
-        let summary = svc_diffs.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-        return Err(format!("swap refused, declared-vs-actual mismatch: {summary}"));
-    }
-    let missing_providers = host.check_missing_providers(m, &[]);
-    if !missing_providers.is_empty() {
-        let _ = host
-            .grants
-            .register_and_verify_ceilings_with_bindings(&m.name, &old, &binding_map);
-        m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-        *m.decl.write() = old;
-        return Err(format!(
-            "swap refused, missing required provider plugin(s): {}",
-            missing_providers.join(", ")
-        ));
-    }
-    let missing = host.check_permissions(m, &[]);
-    if !missing.is_empty() && !matches!(m.status(), ModStatus::WaitingForPermission(_)) {
-        let _ = host
-            .grants
-            .register_and_verify_ceilings_with_bindings(&m.name, &old, &binding_map);
-        m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-        *m.decl.write() = old;
-        return Err(format!("swap refused, waiting for permission: {missing:?}"));
-    }
-    let _ = host
-        .grants
-        .register_and_verify_ceilings_with_bindings(&m.name, &old, &binding_map);
-    m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-    *m.decl.write() = old;
     host.swap_with_async(
         m,
         SwapPayload {
@@ -3909,21 +4529,31 @@ pub(crate) struct Driver {
     pub(crate) imports: Vec<String>,
     pub(crate) use_shard: bool,
     entry_buf: Vec<u8>,
+    /// The last setup was refused this, and the module cannot do without it: it starts again when that is permitted.
+    unmet: Option<Unmet>,
 }
 
 pub(crate) const BATCH: usize = 64;
 
 enum Item {
-    State(funga_stroma_core::Bytes, u32),
+    State(Sealed<funga_stroma_core::Bytes>, u32),
     OptStateAbsent(u32),
     MultiState(u32),
-    Event(funga_stroma_core::Bytes, u32),
-    EventBatch(Vec<Vec<u8>>, u32),
+    Event(Sealed<funga_stroma_core::Bytes>, u32),
+    EventBatch(Vec<Sealed<funga_stroma_core::Bytes>>, u32),
     Missed(u64, u32),
     Req(ErasedEnvelope, u32),
     ReqBatch(Vec<ErasedEnvelope>, u32),
-    Family(Vec<u8>),
-    Break,
+    /// Rows that the gate let through.
+    Family(Vec<u8>, Charge),
+}
+
+/// How a wait before a start ended.
+enum Waited {
+    Elapsed,
+    Control,
+    Killed,
+    Unloaded,
 }
 
 enum Checkout {
@@ -3952,6 +4582,7 @@ impl Driver {
             imports,
             use_shard,
             entry_buf: Vec::with_capacity(512),
+            unmet: None,
         }
     }
 
@@ -3980,6 +4611,9 @@ impl Driver {
     fn checkin_guest(&mut self) -> bool {
         let unload_work = {
             let mut live = self.m.live.lock();
+            if live.killing {
+                return live.unloaded;
+            }
             if live.unloaded {
                 live.in_call = false;
                 let need_finish = live.unload_report.is_none() && !live.tearing_down;
@@ -4077,18 +4711,19 @@ impl Driver {
         if self.ever_ready {
             return;
         }
-        {
-            let mut ex = self.m.exports.lock();
-            ex.retain(|e| {
-                if static_export_ids.contains(&e.id) {
-                    ModShared::fail_slot_and_drain(&self.m.sys, e, reason);
-                    true
-                } else {
-                    self.m.sys.remove_slot(e, reason);
-                    false
-                }
-            });
+        // After a kill the status of the module says what becomes of them, and of those who wait there.
+        // The same if it waits for a permission, or is to start again.
+        let killed = self.m.ctl.kill.load(Ordering::SeqCst);
+        let goes_on = killed || self.unmet.is_some() || self.m.start_is_asked();
+        let declared = |e: &Arc<SlotCore>| static_export_ids.contains(&e.id);
+        for e in &self.m.exports_now() {
+            if !declared(e) {
+                self.m.sys.remove_slot(e, reason);
+            } else if !goes_on {
+                ModShared::fail_slot_and_drain(&self.m.sys, e, reason);
+            }
         }
+        self.m.exports.lock().retain(declared);
         self.m
             .sys
             .remove_scope_slots_except(self.m.scope, static_export_ids, reason);
@@ -4116,7 +4751,9 @@ impl Driver {
                 on_after_enter();
                 return Ok(());
             };
-            g.enter(entry_bytes).await
+            let res = g.enter(entry_bytes).await;
+            g.st().entry_charges.clear();
+            res
         };
         on_after_enter();
         self.m.health.in_call_since_ns.store(0, Ordering::Relaxed);
@@ -4131,6 +4768,15 @@ impl Driver {
         }
 
         let outcome = match enter_res {
+            // Killed while it ran to its end: nothing of it becomes real.
+            Ok(_) if self.m.ctl.must_end() => {
+                if let Some(mut st) = self.st_opt() {
+                    st.cur_actor = None;
+                    st.cur_trigger_core = None;
+                    st.abort_all_txns();
+                }
+                return Err(GuestErr::Interrupted("killed by host".into()));
+            }
             Ok(out) => out,
             Err(e) => {
                 if let Some(mut st) = self.st_opt() {
@@ -4155,7 +4801,8 @@ impl Driver {
             st.release_entry_send_places(false);
             if ctx == EntryContext::Init && outcome.rc == funga_stroma::v2_wire::ENTER_ERR_SETUP {
                 st.abort_init_turn();
-                st.setup_error = Some(outcome.panic_msg.unwrap_or_else(|| "module setup failed".to_string()));
+                let why = outcome.panic_msg.as_deref().unwrap_or("module setup failed");
+                st.setup_error = Some(self.m.keep_text(why));
                 return Ok(());
             }
             st.cur_actor = None;
@@ -4199,7 +4846,7 @@ impl Driver {
             let err_text = format!("outbox batch write refused: {err}");
             self.m.health.errors.fetch_add(1, Ordering::Relaxed);
             self.m.note_failure_now();
-            *self.m.health.last_error.lock() = Some(err_text.clone());
+            self.m.note_error(&err_text);
             if let Some(aid) = affected_actor {
                 st.abort_pending_turn(aid);
                 let out_cids: Vec<u64> = st
@@ -4243,30 +4890,84 @@ impl Driver {
         Ok(())
     }
 
+    /// A kill that came while the module waits for something before it starts: whether it stays without an instance.
+    fn killed_in_waiting(&mut self) -> bool {
+        if self.m.ctl.stop.load(Ordering::SeqCst) || !self.m.take_kill() {
+            return false;
+        }
+        self.crashes += 1;
+        let stays = self.crashes > self.m.restart.lock().max;
+        if stays {
+            self.m.set_status(ModStatus::Stopped);
+        }
+        stays
+    }
+
+    /// After a kill, when there is no instance any more: whether there is one again.
+    async fn after_kill(&mut self) -> bool {
+        self.m.clear_urgent_stop();
+        self.start_again("killed by host".into(), true).await
+    }
+
+    /// [`Self::start`] has not brought an instance: whether there is one after all. It was killed, or it failed.
+    async fn not_started(&mut self, why: String) -> bool {
+        if self.m.is_unloaded() {
+            return false;
+        }
+        if self.m.take_kill() {
+            self.unmet = None;
+            return self.after_kill().await;
+        }
+        if self.unmet.is_some() {
+            return Box::pin(self.wait_until_required_permissions_restored(true)).await;
+        }
+        if self.m.start_is_asked() {
+            self.m.set_status(ModStatus::Restarting);
+            self.m.dirty.mark(CONTROL);
+            return true;
+        }
+        self.m.set_status(ModStatus::Failed(why));
+        false
+    }
+
+    /// What has to be permitted before the module can start, as far as is known: by its declaration, and by what its last setup
+    /// was refused.
+    fn missing(&mut self, host: &Host) -> Vec<String> {
+        let mut missing = host.check_permissions(&self.m, &self.imports);
+        self.unmet = self.unmet.take().filter(|u| !u.is_met(&self.m));
+        if let Some(unmet) = &self.unmet {
+            self.m.grants.prompt(Ask {
+                module: self.m.name.clone(),
+                kind: unmet.kind.clone(),
+                dir: unmet.dir,
+                required: true,
+                open: false,
+                owner: None,
+            });
+            let grant = unmet.as_missing_grant();
+            missing.push(grant.to_string());
+            self.m.missing_grants.lock().push(grant);
+        }
+        missing
+    }
+
+    fn has_guest(&self) -> bool {
+        self.guest.is_some() || self.m.live.lock().guest.is_some()
+    }
+
     pub async fn start(&mut self) -> Result<(), String> {
-        {
-            let mut live = self.m.live.lock();
-            if live.unloaded || live.tearing_down {
-                return Err("module unloaded".into());
-            }
-            live.in_call = true;
-            self.m.clear_preempt_if_idle();
-            if !self.m.ctl.stop.load(Ordering::SeqCst) {
-                self.m.ctl.kill.store(false, Ordering::SeqCst);
-                self.m.clear_urgent_stop();
-            }
+        self.unmet = None;
+        let mut changes = self.m.live_notify.listener();
+        while !self.m.begin_instance()? {
+            changes.changed().await;
         }
         self.guest_corrupted = false;
         self.m.set_status(ModStatus::Starting);
-        let static_export_ids: HashSet<u64> = {
-            let ex = self.m.exports.lock();
-            for e in ex.iter() {
-                if !matches!(e.status(), Status::Ready) {
-                    e.set_status(Status::Starting);
-                }
-            }
-            ex.iter().map(|e| e.id).collect()
-        };
+        let exports = self.m.exports_now();
+        for e in exports.iter().filter(|e| !matches!(e.status(), Status::Ready)) {
+            e.set_status(Status::Starting);
+        }
+        let static_export_ids: HashSet<u64> = exports.iter().map(|e| e.id).collect();
         let inst_scope = self.m.sys.new_scope(self.m.scope, "instance", Some(self.m.id));
         self.m
             .sys
@@ -4324,19 +5025,15 @@ impl Driver {
                     st.logs.iter().rev().take(5).cloned().collect::<Vec<_>>().join(" | ")
                 })
                 .unwrap_or_default();
-            let full_msg = format!("init failed: {e}; guest log: {tail}");
-            *self.m.health.last_crash_trace.lock() = Some(full_msg.clone());
+            let full_msg = self.m.keep_text(&format!("init failed: {e}; guest log: {tail}"));
+            self.m.note_trace(&full_msg);
             if self.m.is_unloaded() {
                 let _ = self.checkin_guest();
                 return Err("module unloaded".into());
             }
             let is_limit = matches!(e, GuestErr::FuelExhausted(_) | GuestErr::WallTimeout(_))
                 || matches!(e, GuestErr::Interrupted(ref s) if s.contains("built-in time limit"));
-            let was_killed = matches!(
-                e,
-                GuestErr::Interrupted(_) | GuestErr::FuelExhausted(_) | GuestErr::WallTimeout(_)
-            ) && (self.m.ctl.kill.load(Ordering::SeqCst) || is_limit);
-            if was_killed {
+            if is_limit {
                 self.m.health.kills.fetch_add(1, Ordering::Relaxed);
             } else if !matches!(
                 e,
@@ -4385,19 +5082,15 @@ impl Driver {
                         st.logs.iter().rev().take(5).cloned().collect::<Vec<_>>().join(" | ")
                     })
                     .unwrap_or_default();
-                let full_msg = format!("init failed: {e}; guest log: {tail}");
-                *self.m.health.last_crash_trace.lock() = Some(full_msg.clone());
+                let full_msg = self.m.keep_text(&format!("init failed: {e}; guest log: {tail}"));
+                self.m.note_trace(&full_msg);
                 if self.m.is_unloaded() {
                     let _ = self.checkin_guest();
                     return Err("module unloaded".into());
                 }
                 let is_limit = matches!(e, GuestErr::FuelExhausted(_) | GuestErr::WallTimeout(_))
                     || matches!(e, GuestErr::Interrupted(ref s) if s.contains("built-in time limit"));
-                let was_killed = matches!(
-                    e,
-                    GuestErr::Interrupted(_) | GuestErr::FuelExhausted(_) | GuestErr::WallTimeout(_)
-                ) && (self.m.ctl.kill.load(Ordering::SeqCst) || is_limit);
-                if was_killed {
+                if is_limit {
                     self.m.health.kills.fetch_add(1, Ordering::Relaxed);
                 } else if !matches!(
                     e,
@@ -4431,66 +5124,43 @@ impl Driver {
         }
         let halted_opt = self.st_opt().and_then(|mut st| st.take_halted_failed());
         if let Some(halted) = halted_opt {
-            if let Some(mut st) = self.st_opt() {
-                st.abort_init_turn();
-            }
-            self.teardown(false, &halted, false).await;
-            self.cleanup_failed_initial_start(&static_export_ids, &halted);
-            for e in self.m.exports.lock().iter() {
-                e.set_status(Status::Failed(halted.clone()));
-            }
-            let _ = self.checkin_guest();
-            return Err(halted);
+            return Err(self.setup_failed(halted, &static_export_ids).await);
         }
         let setup_err_opt = self.st_opt().and_then(|st| st.setup_error.clone());
         if let Some(setup_err) = setup_err_opt {
-            if let Some(mut st) = self.st_opt() {
-                st.abort_init_turn();
-            }
-            self.teardown(false, &setup_err, false).await;
-            self.cleanup_failed_initial_start(&static_export_ids, &setup_err);
-            for e in self.m.exports.lock().iter() {
-                e.set_status(Status::Failed(setup_err.clone()));
-            }
-            let _ = self.checkin_guest();
-            return Err(setup_err);
+            self.unmet = self.st_opt().and_then(|mut st| st.unmet.take());
+            return Err(self.setup_failed(setup_err, &static_export_ids).await);
         }
         let diffs = self
             .st_opt()
             .map(|st| Self::check_declared_vs_actual(&st.m, &st))
             .unwrap_or_default();
         if !diffs.is_empty() {
-            if let Some(mut st) = self.st_opt() {
-                st.abort_init_turn();
-            }
             *self.m.decl_diffs.lock() = diffs.clone();
             let summary = diffs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("; ");
             let msg = format!("declared-vs-actual mismatch: {summary}");
-            self.teardown(false, &msg, false).await;
-            self.cleanup_failed_initial_start(&static_export_ids, &msg);
-            for e in self.m.exports.lock().iter() {
-                e.set_status(Status::Failed(msg.clone()));
-            }
-            let _ = self.checkin_guest();
-            return Err(msg);
+            return Err(self.setup_failed(msg, &static_export_ids).await);
         }
 
         // Start succeeded; commit everything staged during `Init` atomically.
-        if let Some(mut st) = self.st_opt() {
-            st.commit_init_turn();
+        if self.m.ctl.must_end() {
+            return Err(self.setup_failed("killed by host".into(), &static_export_ids).await);
+        }
+        let committed = self.st_opt().map_or(Ok(()), |mut st| st.commit_init_turn());
+        if let Err(e) = committed {
+            return Err(self.setup_failed(e.to_string(), &static_export_ids).await);
         }
         *self.m.decl_diffs.lock() = Vec::new();
         self.after_call().await;
         let empty: Vec<String> = self
             .m
-            .exports
-            .lock()
+            .exports_now()
             .iter()
             .filter(|e| e.shape == "request" && e.producer.lock().is_none())
             .map(|e| e.label())
             .collect();
         self.m.fail_unserved_exports();
-        for e in self.m.exports.lock().iter() {
+        for e in &self.m.exports_now() {
             if e.shape != "request" && e.status() == Status::Starting {
                 e.set_status(Status::Ready);
             }
@@ -4502,6 +5172,22 @@ impl Driver {
         }
         self.m.set_status(ModStatus::Running);
         Ok(())
+    }
+
+    /// The setup has run and does not count: it is undone, and the module has failed for this reason.
+    async fn setup_failed(&mut self, why: String, static_export_ids: &HashSet<u64>) -> String {
+        if let Some(mut st) = self.st_opt() {
+            st.abort_init_turn();
+        }
+        self.teardown(false, &why, false).await;
+        self.cleanup_failed_initial_start(static_export_ids, &why);
+        if !self.m.ctl.kill.load(Ordering::SeqCst) && self.unmet.is_none() {
+            for e in &self.m.exports_now() {
+                e.set_status(Status::Failed(why.clone()));
+            }
+        }
+        let _ = self.checkin_guest();
+        why
     }
 
     fn st_opt(&mut self) -> Option<HostStateGuard<'_>> {
@@ -4560,7 +5246,7 @@ impl Driver {
                 } else {
                     String::from_utf8_lossy(&data).to_string()
                 };
-                *self.m.health.last_error.lock() = Some(msg);
+                self.m.note_error(msg);
             }
             let pending_opt = if tok != 0 {
                 self.st_opt().and_then(|mut st| st.pending.remove(&tok))
@@ -4576,7 +5262,11 @@ impl Driver {
                     }
                     self.m.sys.record_decode_failure(tc, detail);
                 }
-                pending.finish(status_result(status, data).map(ReplyBody::V));
+                let res = status_result(status, data).map(ReplyBody::V);
+                match self.st_opt() {
+                    Some(st) => st.answer(pending, res),
+                    None => pending.finish(res),
+                }
             } else if let Some(ref detail) = decoded_err
                 && let Some(ref tc) = cur_trig
             {
@@ -4606,9 +5296,12 @@ impl Driver {
         if self.guest.is_some()
             && !crash
             && !self.guest_corrupted
-            && !self.m.ctl.kill.load(Ordering::Acquire)
+            && !self.m.ctl.must_end()
             && !self.m.ctl.stop.load(Ordering::Acquire)
         {
+            // From here on it has its own time.
+            self.m.ctl.stopping.store(true, Ordering::SeqCst);
+            self.m.insist();
             let mut stop_buf = Vec::with_capacity(64);
             let was_restarted = self.m.restarted_in_place.load(Ordering::Acquire);
             if let Some(mut st) = self.st_opt() {
@@ -4632,12 +5325,13 @@ impl Driver {
                 entry.encode_into(&mut stop_buf);
             }
             let _ = self.enter_and_apply(&stop_buf, EntryContext::Stop, || {}).await;
+            self.m.ctl.stopping.store(false, Ordering::SeqCst);
             if let Some(mut st) = self.st_opt() {
                 st.set_in_stop(false);
                 let comps = st.take_completions();
                 for (tok, s, d) in comps {
                     if let Some(p) = st.pending.remove(&tok) {
-                        p.finish(status_result(s, d).map(ReplyBody::V));
+                        st.answer(p, status_result(s, d).map(ReplyBody::V));
                     }
                 }
             }
@@ -4666,17 +5360,11 @@ impl Driver {
             self.m.set_status(ModStatus::Stopped);
             return false;
         }
-        self.m.ctl.kill.store(false, Ordering::SeqCst);
         self.m.clear_preempt_if_idle();
         self.m.restarted_in_place.store(true, Ordering::Release);
         match self.start().await {
             Ok(()) => true,
-            Err(e) => {
-                if !self.m.is_unloaded() {
-                    self.m.set_status(ModStatus::Failed(e));
-                }
-                false
-            }
+            Err(e) => self.not_started(e).await,
         }
     }
 
@@ -4687,94 +5375,91 @@ impl Driver {
         if self.m.is_unloaded() {
             return false;
         }
-        self.finish_crash_restart_backoff(reason).await
+        self.start_again(reason, false).await
     }
 
-    async fn finish_crash_restart_backoff(&mut self, reason: String) -> bool {
-        let pol = *self.m.restart.lock();
-        self.crashes += 1;
-        if self.crashes > pol.max {
-            let why = format!("gave up after {} crashes: {reason}", self.crashes - 1);
-            for e in self.m.exports.lock().iter() {
-                e.set_status(Status::Failed(why.clone()));
-                if let Some(Erased::Req(r)) = self.m.sys.erased(e) {
-                    for env in r.try_recv_all() {
-                        if let Some(reply) = env.reply {
-                            reply(Err(CallError::Failed(why.clone())));
+    /// Start again after a while, if a restart is left. A kill on the way takes another. Whether the module runs, or was asked
+    /// for something else; if not it has failed, or is stopped if it was a kill that took the last restart.
+    async fn start_again(&mut self, mut reason: String, mut killed: bool) -> bool {
+        loop {
+            let pol = *self.m.restart.lock();
+            self.crashes += 1;
+            if self.crashes > pol.max {
+                if killed {
+                    self.m.set_status(ModStatus::Stopped);
+                    return false;
+                }
+                let why = format!("gave up after {} crashes: {reason}", self.crashes - 1);
+                for e in &self.m.exports_now() {
+                    e.set_status(Status::Failed(why.clone()));
+                    if let Some(Erased::Req(r)) = self.m.sys.erased(e) {
+                        for env in r.try_recv_all() {
+                            if let Some(reply) = env.reply {
+                                reply(Err(CallError::Failed(why.clone())));
+                            }
                         }
                     }
                 }
+                self.m.set_status(ModStatus::Failed(why));
+                return false;
             }
-            self.m.set_status(ModStatus::Failed(why));
-            return false;
-        }
-        self.m.set_status(ModStatus::Restarting);
-        self.m.ctl.kill.store(false, Ordering::SeqCst);
-        self.m.ctl.preempt.store(false, Ordering::SeqCst);
-        let d = (pol.base * 2u32.saturating_pow(self.crashes - 1)).min(pol.max_delay);
-        let mut sleep_fut = self.m.sys.rt.sleep(d);
-        enum BackoffEnd {
-            Elapsed,
-            Control,
-            Killed,
-            Unloaded,
-        }
-        let outcome = std::future::poll_fn(|cx| {
-            if self.m.is_unloaded() {
-                return Poll::Ready(BackoffEnd::Unloaded);
-            }
-            if self.m.ctl.stop.load(Ordering::SeqCst) || !self.m.controls.lock().is_empty() {
-                return Poll::Ready(BackoffEnd::Control);
-            }
-            if self.m.ctl.kill.load(Ordering::SeqCst) {
-                return Poll::Ready(BackoffEnd::Killed);
-            }
-            if sleep_fut.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(BackoffEnd::Elapsed);
-            }
-            if self.m.dirty.poll_next(cx).is_ready() {
-                if self.m.is_unloaded() {
-                    return Poll::Ready(BackoffEnd::Unloaded);
-                }
-                if !self.m.controls.lock().is_empty() || self.m.ctl.stop.load(Ordering::SeqCst) {
+            self.m.set_status(ModStatus::Restarting);
+            self.m.clear_preempt_if_idle();
+            let d = (pol.base * 2u32.saturating_pow(self.crashes - 1)).min(pol.max_delay);
+            match self.wait_to_start(d).await {
+                Waited::Unloaded => return false,
+                Waited::Control => {
                     if !self.m.controls.lock().is_empty() {
                         self.m.dirty.mark(CONTROL);
                     }
-                    return Poll::Ready(BackoffEnd::Control);
+                    return true;
                 }
-                if self.m.ctl.kill.load(Ordering::SeqCst) {
-                    return Poll::Ready(BackoffEnd::Killed);
-                }
-                cx.waker().wake_by_ref();
-            }
-            Poll::Pending
-        })
-        .await;
-        match outcome {
-            BackoffEnd::Unloaded => false,
-            BackoffEnd::Control => {
-                if !self.m.controls.lock().is_empty() {
-                    self.m.dirty.mark(CONTROL);
-                }
-                true
-            }
-            BackoffEnd::Killed => {
-                self.m.set_status(ModStatus::Stopped);
-                false
-            }
-            BackoffEnd::Elapsed => {
-                self.m.restarted_in_place.store(true, Ordering::Release);
-                match self.start().await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        if !self.m.is_unloaded() {
-                            self.m.set_status(ModStatus::Failed(e));
-                        }
-                        false
+                Waited::Killed => {}
+                Waited::Elapsed => {
+                    self.m.restarted_in_place.store(true, Ordering::Release);
+                    let Err(e) = self.start().await else { return true };
+                    if self.m.is_unloaded() {
+                        return false;
+                    }
+                    if !self.m.ctl.kill.load(Ordering::SeqCst) {
+                        return Box::pin(self.not_started(e)).await;
                     }
                 }
             }
+            self.m.take_kill();
+            self.m.clear_urgent_stop();
+            (reason, killed) = ("killed by host".into(), true);
         }
+    }
+
+    async fn wait_to_start(&mut self, d: Duration) -> Waited {
+        let mut sleep_fut = self.m.sys.rt.sleep(d);
+        std::future::poll_fn(|cx| {
+            let asked = || {
+                if self.m.is_unloaded() {
+                    Some(Waited::Unloaded)
+                } else if self.m.ctl.kill.load(Ordering::SeqCst) {
+                    Some(Waited::Killed)
+                } else if self.m.ctl.stop.load(Ordering::SeqCst) || !self.m.controls.lock().is_empty() {
+                    Some(Waited::Control)
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = asked() {
+                return Poll::Ready(w);
+            }
+            if sleep_fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Waited::Elapsed);
+            }
+            while self.m.dirty.poll_next(cx).is_ready() {
+                if let Some(w) = asked() {
+                    return Poll::Ready(w);
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     fn host_view(&self) -> Host {
@@ -4838,8 +5523,8 @@ impl Driver {
             .register_and_verify_ceilings_with_bindings(&self.m.name, &decl, &binding_map)
         {
             self.m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-            done(Err(e));
-            return false;
+            done(Err(e.clone()));
+            return self.not_started(e).await;
         }
         if let Err(e) = host.create_exports(&self.m, &decl) {
             let _ = self
@@ -4847,8 +5532,8 @@ impl Driver {
                 .grants
                 .register_and_verify_ceilings_with_bindings(&self.m.name, &prev_decl, &binding_map);
             self.m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-            done(Err(e));
-            return false;
+            done(Err(e.clone()));
+            return self.not_started(e).await;
         }
         *self.m.decl.write() = (*decl).clone();
         *self.m.wasm_bytes_for_inst.write() = wasm_bytes_for_inst;
@@ -4863,7 +5548,7 @@ impl Driver {
                 self.m.restarted_in_place.store(true, Ordering::Release);
             }
             self.m.set_status(ModStatus::WaitingForPermission(missing.clone()));
-            for e in self.m.exports.lock().iter() {
+            for e in &self.m.exports_now() {
                 if !e.is_gone() {
                     e.set_status(Status::WaitingForPermission(missing.clone()));
                 }
@@ -4886,6 +5571,13 @@ impl Driver {
                 done(Ok(took));
                 true
             }
+            // The new one waits, as one whose declaration says what it lacks.
+            Err(_) if self.unmet.is_some() && !self.m.is_unloaded() && !self.m.ctl.kill.load(Ordering::SeqCst) => {
+                *self.m.wasm_sha256.write() = wasm_sha256;
+                self.m.last_swap_ns.store(took.as_nanos() as u64, Ordering::Relaxed);
+                done(Ok(took));
+                Box::pin(self.wait_until_required_permissions_restored(true)).await
+            }
             Err(e) => {
                 let _ =
                     self.m
@@ -4900,11 +5592,10 @@ impl Driver {
                 self.m.sys.module_lifecycle_notify.notify();
                 if !self.m.is_unloaded() {
                     self.m.note_failure_now();
-                    *self.m.health.last_error.lock() = Some(e.clone());
-                    self.m.set_status(ModStatus::Failed(e.clone()));
+                    self.m.note_error(&e);
                 }
-                done(Err(e));
-                false
+                done(Err(e.clone()));
+                self.not_started(e).await
             }
         }
     }
@@ -4924,6 +5615,9 @@ impl Driver {
                     if self.m.is_unloaded() || self.m.ctl.stop.load(Ordering::SeqCst) {
                         return false;
                     }
+                    if self.killed_in_waiting() {
+                        return self.wait_failed().await;
+                    }
                     if !self.m.controls.lock().is_empty() {
                         return Box::pin(self.wait_until_required_permissions_restored(!self.ever_ready)).await;
                     }
@@ -4940,6 +5634,7 @@ impl Driver {
                             if host.grants.version.load(Ordering::SeqCst) != v
                                 || self.m.is_unloaded()
                                 || self.m.ctl.stop.load(Ordering::SeqCst)
+                                || self.m.ctl.kill.load(Ordering::SeqCst)
                                 || !self.m.controls.lock().is_empty()
                             {
                                 return Poll::Ready(());
@@ -4954,6 +5649,7 @@ impl Driver {
                                 if host.grants.version.load(Ordering::SeqCst) != v
                                     || self.m.is_unloaded()
                                     || self.m.ctl.stop.load(Ordering::SeqCst)
+                                    || self.m.ctl.kill.load(Ordering::SeqCst)
                                 {
                                     return Poll::Ready(());
                                 }
@@ -4975,16 +5671,14 @@ impl Driver {
                     if self.m.is_unloaded() {
                         return false;
                     }
-                    self.m.set_status(ModStatus::Failed(e));
-                    return self.wait_failed().await;
+                    return self.not_started(e).await || self.wait_failed().await;
                 }
                 true
             }
             ReclaimRestart::WhenNeeded => {
                 let reqs: Vec<Arc<dyn ErasedReq>> = self
                     .m
-                    .exports
-                    .lock()
+                    .exports_now()
                     .iter()
                     .filter_map(|e| match self.m.sys.erased(e) {
                         Some(Erased::Req(r)) => Some(r),
@@ -4996,17 +5690,21 @@ impl Driver {
                     if self.m.is_unloaded() {
                         return false;
                     }
+                    if self.killed_in_waiting() {
+                        return self.wait_failed().await;
+                    }
                     if reqs.iter().any(|r| r.depth() > 0) {
                         break;
                     }
                     if self.m.ctl.stop.load(Ordering::SeqCst) {
-                        break;
+                        return false;
                     }
                     if !self.m.controls.lock().is_empty() {
                         break;
                     }
                     let w = std::future::poll_fn(|cx| {
-                        if self.m.is_unloaded() || !self.m.controls.lock().is_empty() {
+                        let killed = self.m.ctl.kill.load(Ordering::SeqCst);
+                        if self.m.is_unloaded() || killed || !self.m.controls.lock().is_empty() {
                             return Poll::Ready(());
                         }
                         for l in ls.iter_mut() {
@@ -5018,7 +5716,8 @@ impl Driver {
                             if x == CONTROL && !self.m.controls.lock().is_empty() {
                                 return Poll::Ready(());
                             }
-                            if reqs.iter().any(|r| r.depth() > 0) || self.m.is_unloaded() {
+                            let killed = self.m.ctl.kill.load(Ordering::SeqCst);
+                            if killed || reqs.iter().any(|r| r.depth() > 0) || self.m.is_unloaded() {
                                 return Poll::Ready(());
                             }
                         }
@@ -5049,8 +5748,7 @@ impl Driver {
                     if self.m.is_unloaded() {
                         return false;
                     }
-                    self.m.set_status(ModStatus::Failed(e));
-                    return self.wait_failed().await;
+                    return self.not_started(e).await || self.wait_failed().await;
                 }
                 true
             }
@@ -5059,20 +5757,17 @@ impl Driver {
 
     async fn wait_until_required_permissions_restored(&mut self, is_initial: bool) -> bool {
         let host = self.host_view();
-        let initial_missing = host.check_permissions(&self.m, &self.imports);
+        let initial_missing = self.missing(&host);
         if initial_missing.is_empty() {
             if is_initial && let Err(e) = self.start().await {
                 if self.m.is_unloaded() {
                     return false;
                 }
-                if self.m.ctl.kill.load(Ordering::SeqCst) && self.m.restart.lock().max == 0 {
-                    self.m.set_status(ModStatus::Stopped);
-                } else {
+                if !self.m.ctl.kill.load(Ordering::SeqCst) && self.unmet.is_none() {
                     self.m.note_failure_now();
-                    self.m.set_status(ModStatus::Failed(e.clone()));
-                    *self.m.health.last_error.lock() = Some(e);
+                    self.m.note_error(&e);
                 }
-                return self.wait_failed().await;
+                return self.not_started(e).await || self.wait_failed().await;
             }
             return !self.m.is_unloaded();
         }
@@ -5086,13 +5781,8 @@ impl Driver {
             if self.m.is_unloaded() {
                 return false;
             }
-            if self.m.ctl.kill.load(Ordering::SeqCst) {
-                self.m.health.kills.fetch_add(1, Ordering::Relaxed);
-                if self.m.restart.lock().max == 0 {
-                    self.m.set_status(ModStatus::Stopped);
-                    return self.wait_failed().await;
-                }
-                self.m.ctl.kill.store(false, Ordering::SeqCst);
+            if self.killed_in_waiting() {
+                return self.wait_failed().await;
             }
             if self.m.ctl.stop.load(Ordering::SeqCst) {
                 if !self.m.is_unloaded() {
@@ -5110,7 +5800,7 @@ impl Driver {
                             self.m.restarted_in_place.store(true, Ordering::Release);
                         }
                     }
-                    Control::RestartAfterDirectKill(_why) => {
+                    Control::RestartAfterKill { .. } => {
                         self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
                     }
                     Control::Reclaim => {
@@ -5129,12 +5819,15 @@ impl Driver {
                     }
                 }
             }
-            let missing = host.check_permissions(&self.m, &self.imports);
+            let missing = self.missing(&host);
             if missing.is_empty() {
-                break;
+                match self.start_permitted().await {
+                    Some(running) => return running,
+                    None => continue,
+                }
             }
             self.m.set_status(ModStatus::WaitingForPermission(missing.clone()));
-            for e in self.m.exports.lock().iter() {
+            for e in &self.m.exports_now() {
                 if !e.is_gone() {
                     e.set_status(Status::WaitingForPermission(missing.clone()));
                 }
@@ -5170,23 +5863,28 @@ impl Driver {
             })
             .await;
         }
+    }
+
+    /// Everything is permitted: whether the module runs now. `None` if its setup asked for something else that is not, so that it
+    /// waits on.
+    async fn start_permitted(&mut self) -> Option<bool> {
         if self.m.is_unloaded() || self.m.ctl.stop.load(Ordering::SeqCst) {
-            return false;
+            return Some(false);
         }
         if self.ever_ready {
             self.m.restarted_in_place.store(true, Ordering::Release);
         }
-        match self.start().await {
-            Ok(()) => true,
-            Err(e) => {
-                if !self.m.is_unloaded() {
-                    self.m.note_failure_now();
-                    *self.m.health.last_error.lock() = Some(e.clone());
-                    self.m.set_status(ModStatus::Failed(e));
-                }
-                self.wait_failed().await
-            }
+        let Err(e) = self.start().await else {
+            return Some(true);
+        };
+        if self.unmet.is_some() && !self.m.is_unloaded() && !self.m.ctl.kill.load(Ordering::SeqCst) {
+            return None;
         }
+        if !self.m.is_unloaded() {
+            self.m.note_failure_now();
+            self.m.note_error(&e);
+        }
+        Some(self.not_started(e).await || self.wait_failed().await)
     }
 
     pub async fn run(mut self) {
@@ -5198,6 +5896,29 @@ impl Driver {
             if self.m.is_unloaded() {
                 let _ = self.checkin_guest();
                 return;
+            }
+            if self.m.ctl.kill.load(Ordering::SeqCst) {
+                if self.has_guest() {
+                    self.m.take_kill();
+                    self.teardown(true, "killed by host", false).await;
+                    if !self.after_kill().await && !self.wait_failed().await {
+                        return;
+                    }
+                    continue;
+                }
+                let earlier = |c: &Control| matches!(c, Control::RestartAfterKill { ended: true, .. });
+                if !self.m.controls.lock().iter().any(earlier) {
+                    self.m.forget_kill_of_nothing();
+                } else {
+                    // The start that an earlier kill left it. This one takes the next.
+                    self.m.take_kill();
+                    self.m.controls.lock().retain(|c| !earlier(c));
+                    self.crashes += 1;
+                    if !self.after_kill().await && !self.wait_failed().await {
+                        return;
+                    }
+                    continue;
+                }
             }
             let cur_gv = self.m.grants.version.load(Ordering::SeqCst);
             if cur_gv != seen_grants_ver && matches!(self.m.status(), ModStatus::Running) {
@@ -5277,9 +5998,11 @@ impl Driver {
                             return;
                         }
                     }
-                    Some(Control::RestartAfterDirectKill(why)) => {
+                    // Started again already.
+                    Some(Control::RestartAfterKill { .. }) if self.has_guest() => {}
+                    Some(Control::RestartAfterKill { why, .. }) => {
                         self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
-                        if !self.finish_crash_restart_backoff(why).await && !self.wait_failed().await {
+                        if !self.start_again(why, true).await && !self.wait_failed().await {
                             return;
                         }
                     }
@@ -5352,7 +6075,7 @@ impl Driver {
                     return;
                 }
                 self.m.fail_exports_and_drain(&halted);
-                *self.m.health.last_error.lock() = Some(halted.clone());
+                self.m.note_error(&halted);
                 self.m.set_status(ModStatus::Failed(halted));
                 if !self.wait_failed().await {
                     return;
@@ -5371,6 +6094,16 @@ impl Driver {
                     }
                     (p, has_q)
                 };
+                if !self.m.ctl.stop.load(Ordering::SeqCst) && self.m.take_kill() {
+                    if self.m.health.last_error.lock().is_none() {
+                        self.m.note_error(e.to_string());
+                    }
+                    self.teardown(true, "killed by host", false).await;
+                    if !self.after_kill().await && !self.wait_failed().await {
+                        return;
+                    }
+                    continue;
+                }
                 if was_preempt || self.m.ctl.stop.load(Ordering::SeqCst) {
                     if let Some(p) = self.st_opt().and_then(|mut s| {
                         let tok = s.run_token;
@@ -5396,13 +6129,12 @@ impl Driver {
                 }
                 let full_why = e.to_string();
                 {
-                    let mut trace = self.m.health.last_crash_trace.lock();
-                    if trace.is_none() {
-                        *trace = Some(full_why.clone());
+                    if self.m.health.last_crash_trace.lock().is_none() {
+                        self.m.note_trace(&full_why);
                     }
                 }
                 if self.m.health.last_error.lock().is_none() {
-                    *self.m.health.last_error.lock() = Some(full_why);
+                    self.m.note_error(full_why);
                 }
                 let sanitized = sanitize_guest_err(&e);
                 let is_limit = matches!(e, GuestErr::FuelExhausted(_) | GuestErr::WallTimeout(_))
@@ -5426,17 +6158,6 @@ impl Driver {
                             }
                             continue;
                         }
-                    }
-                    if self.m.ctl.kill.load(Ordering::SeqCst) && self.m.restart.lock().max == 0 {
-                        self.teardown(true, &sanitized, false).await;
-                        self.m.clear_urgent_stop();
-                        if !self.m.is_unloaded() {
-                            self.m.set_status(ModStatus::Stopped);
-                        }
-                        if !self.wait_failed().await {
-                            return;
-                        }
-                        continue;
                     }
                 } else if !std::mem::replace(&mut self.trap_counted_in_call, false) {
                     self.m.count_trap();
@@ -5471,6 +6192,7 @@ impl Driver {
             if self.m.is_unloaded() {
                 return false;
             }
+            self.m.forget_kill_of_nothing();
             if self.m.controls.lock().is_empty() {
                 let next = std::future::poll_fn(|cx| {
                     if self.m.is_unloaded() {
@@ -5508,7 +6230,9 @@ impl Driver {
                                 self.m
                                     .set_ending(funga_stroma_core::ActorEnding::NeverStarted(e.clone()));
                             }
-                            self.m.set_status(ModStatus::Failed(e));
+                            if self.not_started(e).await {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -5544,8 +6268,14 @@ impl Driver {
         };
         ids.sort_unstable();
 
-        let mut ready: std::collections::VecDeque<(Option<u32>, funga_stroma::v2_wire::AsyncReply, ReplyChargeGuard)> =
-            std::collections::VecDeque::new();
+        /// What the module is told, and what to ask before it is: others are told first, and the permission may end meanwhile.
+        struct Ready {
+            owner: Option<u32>,
+            reply: funga_stroma::v2_wire::AsyncReply,
+            charge: ReplyChargeGuard,
+            later: Option<Later>,
+        }
+        let mut ready: std::collections::VecDeque<Ready> = std::collections::VecDeque::new();
         {
             let mut cx = Context::from_waker(&w);
             for id in ids {
@@ -5559,14 +6289,15 @@ impl Driver {
                     Some(OutEntry::Immediate { owner_actor, .. }) => {
                         let owner = *owner_actor;
                         if let Some((OutEntry::Immediate { reply, .. }, ch)) = st.take_outbound_transfer_charge(id) {
-                            ready.push_back((
+                            ready.push_back(Ready {
                                 owner,
                                 reply,
-                                ReplyChargeGuard {
+                                charge: ReplyChargeGuard {
                                     m: self.m.clone(),
                                     bytes: ch,
                                 },
-                            ));
+                                later: None,
+                            });
                         }
                         None
                     }
@@ -5611,18 +6342,14 @@ impl Driver {
                 };
                 match done {
                     Some(OutDone::Call(cid, res, owner)) => {
-                        let (_, req_ch) = st.take_outbound_transfer_charge(cid).unwrap_or((
-                            OutEntry::Immediate {
-                                reply: funga_stroma::v2_wire::AsyncReply::Call {
-                                    call_id: cid,
-                                    status: STATUS_OK,
-                                    payload: Vec::new(),
-                                },
-                                owner_actor: owner,
-                                charge: 0,
-                            },
-                            0,
-                        ));
+                        let (entry, req_ch) = st.take_outbound_transfer_charge(cid).unzip();
+                        let req_ch = req_ch.unwrap_or(0);
+                        let later = match entry {
+                            Some(OutEntry::Call { target, .. }) if matches!(res, Ok(_) | Err(CallError::Failed(_))) => {
+                                target
+                            }
+                            _ => None,
+                        };
                         let req_guard = ReplyChargeGuard {
                             m: self.m.clone(),
                             bytes: req_ch,
@@ -5681,23 +6408,28 @@ impl Driver {
                                 )
                             }
                         };
-                        ready.push_back((owner, rep, rep_guard));
+                        ready.push_back(Ready {
+                            owner,
+                            reply: rep,
+                            charge: rep_guard,
+                            later,
+                        });
                     }
                     Some(OutDone::Sleep(cid, owner)) => {
                         st.remove_outbound(cid);
-                        self.m.health.timers_fired.fetch_add(1, Ordering::Relaxed);
-                        ready.push_back((
+                        ready.push_back(Ready {
                             owner,
-                            funga_stroma::v2_wire::AsyncReply::Call {
+                            reply: funga_stroma::v2_wire::AsyncReply::Call {
                                 call_id: cid,
                                 status: STATUS_OK,
                                 payload: Vec::new(),
                             },
-                            ReplyChargeGuard {
+                            charge: ReplyChargeGuard {
                                 m: self.m.clone(),
                                 bytes: 0,
                             },
-                        ));
+                            later: Some(Later::Clock),
+                        });
                     }
                     None => {}
                 }
@@ -5706,17 +6438,30 @@ impl Driver {
 
         // Deliver each ready reply batch grouped by `owner_actor` so active-turn send places
         // and `ModuleAwaitResume` / `ModuleAwaitSuspend` hooks align 1-for-1.
-        while let Some((owner_actor, first_rep, first_guard)) = ready.pop_front() {
-            let mut batch_replies = vec![first_rep];
-            let mut batch_guards = vec![first_guard];
-            while ready
-                .front()
-                .is_some_and(|(next_owner, _, _)| *next_owner == owner_actor)
-            {
-                if let Some((_, next_rep, next_guard)) = ready.pop_front() {
-                    batch_replies.push(next_rep);
-                    batch_guards.push(next_guard);
-                }
+        while let Some(owner_actor) = ready.front().map(|r| r.owner) {
+            if self.is_interrupted() {
+                return Ok(());
+            }
+            let mut batch_replies = Vec::new();
+            let mut batch_guards = Vec::new();
+            while let Some(r) = ready.pop_front_if(|r| r.owner == owner_actor) {
+                let refused = r.later.as_ref().and_then(|l| self.m.still(l).err());
+                batch_replies.push(match (r.reply, refused) {
+                    (funga_stroma::v2_wire::AsyncReply::Call { call_id, .. }, Some(e)) => {
+                        funga_stroma::v2_wire::AsyncReply::Call {
+                            call_id,
+                            status: STATUS_CALL_ERR,
+                            payload: e.to_bytes(),
+                        }
+                    }
+                    (reply, _) => {
+                        if matches!(r.later, Some(Later::Clock)) {
+                            self.m.health.timers_fired.fetch_add(1, Ordering::Relaxed);
+                        }
+                        reply
+                    }
+                });
+                batch_guards.push(r.charge);
             }
 
             // Await-point crash injection: fire `ModuleAwaitResume` before delivering reply.
@@ -5832,8 +6577,8 @@ impl Driver {
                 } else {
                     format!("{e}; guest log: {tail}")
                 };
-                *self.m.health.last_crash_trace.lock() = Some(full_trace.clone());
-                *self.m.health.last_error.lock() = Some(full_trace);
+                self.m.note_trace(&full_trace);
+                self.m.note_error(full_trace);
                 if !matches!(e, GuestErr::Interrupted(_))
                     && !self.m.ctl.preempt.load(Ordering::SeqCst)
                     && !self.m.ctl.stop.load(Ordering::SeqCst)
@@ -5886,7 +6631,7 @@ impl Driver {
     }
 
     fn rebind_actor_imports(&mut self, a_idx: u32, cx: &mut Context<'_>) {
-        let acct = self.m.account.clone();
+        let m = self.m.clone();
         let Some(mut st) = self.st_opt() else { return };
         let (trig_handles, dep_handles): (Vec<u32>, Vec<u32>) = {
             let Some(ga) = st.actor_by_idx_mut(a_idx) else { return };
@@ -5909,8 +6654,8 @@ impl Driver {
                     }
                 }
                 Trig::Group { members, .. } => {
-                    for m in members.iter_mut() {
-                        match m {
+                    for gm in members.iter_mut() {
+                        match gm {
                             GroupMemberTrig::Event { handle, rebirth, .. }
                             | GroupMemberTrig::State { handle, rebirth, .. } => {
                                 if let Some(rb) = rebirth.as_mut() {
@@ -5939,10 +6684,10 @@ impl Driver {
         for h in trig_handles.iter().copied().chain(dep_handles.iter().copied()) {
             let _ = st.try_rebind_handle(h);
         }
-        let mut updates: HashMap<u32, (u64, Erased)> = HashMap::new();
+        let mut updates = HashMap::new();
         for h in trig_handles.into_iter().chain(dep_handles) {
             if let Some(hd) = st.handle(h) {
-                updates.insert(h, (hd.core.id, hd.erased.clone()));
+                updates.insert(h, (hd.id(), hd.clone()));
             }
         }
         let Some(ga) = st.actor_by_idx_mut(a_idx) else { return };
@@ -5955,13 +6700,14 @@ impl Driver {
                 listener,
                 ..
             } => {
-                if let Some((new_id, Erased::State(new_s))) = updates.get(handle)
+                if let Some((new_id, hd)) = updates.get(handle)
                     && *new_id != *core_id
+                    && let Some(new_s) = hd.watch()
                 {
                     *core_id = *new_id;
-                    *s = new_s.clone();
                     *seen = 0;
                     *listener = new_s.notifier().listener_from(0);
+                    *s = new_s;
                 }
             }
             Trig::MultiState(ws) => {
@@ -5974,13 +6720,14 @@ impl Driver {
                         listener,
                         ..
                     } = w
-                        && let Some((new_id, Erased::State(new_s))) = updates.get(handle)
+                        && let Some((new_id, hd)) = updates.get(handle)
                         && *new_id != *core_id
+                        && let Some(new_s) = hd.watch()
                     {
                         *core_id = *new_id;
-                        *s = new_s.clone();
                         *seen = 0;
                         *listener = new_s.notifier().listener_from(0);
+                        *s = new_s;
                     }
                 }
             }
@@ -5991,23 +6738,18 @@ impl Driver {
                 listener,
                 ..
             } => {
-                if let Some((new_id, Erased::Event(new_e))) = updates.get(handle)
+                if let Some((new_id, hd)) = updates.get(handle)
                     && *new_id != *core_id
+                    && let Some(new_sub) = hd.hear(&m)
                 {
-                    let new_sub = new_e.subscribe(
-                        256,
-                        funga_stroma_core::chan::event::EventOverload::DropOldest,
-                        Some(acct.clone()),
-                        funga_stroma_core::account::cost::EVENT_ITEM as usize,
-                    );
                     *listener = new_sub.notifier().listener_from(0);
                     *sub = new_sub;
                     *core_id = *new_id;
                 }
             }
             Trig::Group { members, order_seq } => {
-                for m in members.iter_mut() {
-                    match m {
+                for gm in members.iter_mut() {
+                    match gm {
                         GroupMemberTrig::Event {
                             handle,
                             core_id,
@@ -6015,15 +6757,10 @@ impl Driver {
                             listener,
                             ..
                         } => {
-                            if let Some((new_id, Erased::Event(new_e))) = updates.get(handle)
+                            if let Some((new_id, hd)) = updates.get(handle)
                                 && *new_id != *core_id
+                                && let Some(new_sub) = hd.hear(&m)
                             {
-                                let new_sub = new_e.subscribe(
-                                    256,
-                                    funga_stroma_core::chan::event::EventOverload::DropOldest,
-                                    Some(acct.clone()),
-                                    funga_stroma_core::account::cost::EVENT_ITEM as usize,
-                                );
                                 new_sub.attach_order_seq(order_seq.clone());
                                 *listener = new_sub.notifier().listener_from(0);
                                 *sub = new_sub;
@@ -6038,12 +6775,13 @@ impl Driver {
                             listener,
                             ..
                         } => {
-                            if let Some((new_id, Erased::State(new_s))) = updates.get(handle)
+                            if let Some((new_id, hd)) = updates.get(handle)
                                 && *new_id != *core_id
+                                && let Some(new_s) = hd.watch()
                             {
                                 *core_id = *new_id;
                                 *listener = new_s.notifier().listener_from(0);
-                                *s = OrderSeqWatcherGuard::new(new_s.clone());
+                                *s = OrderSeqWatcherGuard::new(new_s);
                                 *seen = 0;
                             }
                         }
@@ -6070,43 +6808,10 @@ impl Driver {
     }
 
     fn sync_actor_optional_bindings(&mut self, a_idx: u32, cx: &mut Context<'_>) {
-        let mod_name = self.m.name.clone();
-        let mid = self.m.id;
-        let grants = self.m.grants.clone();
-        let sys = self.m.sys.clone();
-        let mod_scope = self.m.scope;
-        let has_state_grant = |kind: &str, key_bytes: &[u8]| -> bool {
-            if kind.is_empty() {
-                return false;
-            }
-            if kind.split_once('/').is_some_and(|(p, _)| p == mod_name)
-                && !RESERVED_SHARED_PREFIXES
-                    .iter()
-                    .any(|&rp| kind.starts_with(&format!("{rp}/")))
-            {
-                return true;
-            }
-            if sys
-                .lookup(kind, key_bytes)
-                .is_some_and(|c| c.module() == Some(mid) && !c.placeholder.load(Ordering::SeqCst))
-            {
-                return true;
-            }
-            grants.is_granted_key(&mod_name, kind, key_bytes, Dir::Read)
-        };
-        let has_family_grant = |kind: &str| -> bool {
-            if kind.is_empty() {
-                return false;
-            }
-            if kind.split_once('/').is_some_and(|(p, _)| p == mod_name)
-                && !RESERVED_SHARED_PREFIXES
-                    .iter()
-                    .any(|&rp| kind.starts_with(&format!("{rp}/")))
-            {
-                return true;
-            }
-            grants.has_any_key_grant(&mod_name, kind, Dir::Read)
-        };
+        let m = self.m.clone();
+        let sys = &m.sys;
+        // Told when a slot of that name appears.
+        let appears = |kind: &str, ns: &[u8], key: &[u8]| sys.slot_rebirth_notify(kind, ns, key).listener_from(0);
         let Some(mut st) = self.st_opt() else { return };
 
         // Pre-compute current window fingerprints & pattern instance sets for `a_idx` without holding `&mut GActor`.
@@ -6125,8 +6830,8 @@ impl Driver {
                         }
                     }
                     Trig::Group { members, .. } => {
-                        for m in members {
-                            match m {
+                        for gm in members {
+                            match gm {
                                 GroupMemberTrig::Window { window_id, .. } => wids.push(*window_id),
                                 GroupMemberTrig::Pattern { pattern_id, .. } => {
                                     pids.push(*pattern_id);
@@ -6167,51 +6872,40 @@ impl Driver {
                             rebirth,
                             ..
                         } => {
-                            if !has_state_grant(kind, key_bytes) {
-                                if *core_id != 0 && *handle != 0 {
-                                    resync_handles.push(*handle);
-                                }
-                                *core_id = 0;
-                                *s = None;
-                                *listener = None;
-                                *rebirth = None;
-                            } else {
-                                if let Some(rb) = rebirth.as_mut() {
-                                    let _ = rb.poll_changed(cx);
-                                }
-                                match sys.lookup(kind, key_bytes).filter(|c| !c.is_gone()) {
-                                    Some(core) => {
-                                        if (*core_id != core.id || s.is_none())
-                                            && let Some(Erased::State(st_er)) = sys.erased(&core)
-                                        {
-                                            *core_id = core.id;
-                                            *listener = Some(st_er.notifier().listener_from(0));
-                                            *s = Some(st_er);
-                                            if *handle != 0 {
-                                                resync_handles.push(*handle);
-                                            }
-                                            if core.visibility() == Visibility::Exported && core.module() != Some(mid) {
-                                                *rebirth = Some(
-                                                    sys.slot_rebirth_notify(kind, &core.family_ns, key_bytes)
-                                                        .listener_from(0),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    None => {
-                                        if *core_id != 0 && *handle != 0 {
+                            if let Some(rb) = rebirth.as_mut() {
+                                let _ = rb.poll_changed(cx);
+                            }
+                            match m.look_state(kind, key_bytes) {
+                                Look::There {
+                                    id,
+                                    foreign,
+                                    ns,
+                                    watched,
+                                } => {
+                                    if *core_id != id || s.is_none() {
+                                        *core_id = id;
+                                        *listener = Some(watched.notifier().listener_from(0));
+                                        *s = Some(watched);
+                                        if *handle != 0 {
                                             resync_handles.push(*handle);
                                         }
-                                        *core_id = 0;
-                                        *s = None;
-                                        *listener = None;
-                                        if rebirth.is_none() {
-                                            *rebirth =
-                                                Some(sys.slot_rebirth_notify(kind, &[], key_bytes).listener_from(0));
+                                        if foreign {
+                                            *rebirth = Some(appears(kind, &ns, key_bytes));
                                         }
-                                        if let Some(rb) = rebirth.as_mut() {
-                                            let _ = rb.poll_changed(cx);
-                                        }
+                                    }
+                                }
+                                look => {
+                                    if *core_id != 0 && *handle != 0 {
+                                        resync_handles.push(*handle);
+                                    }
+                                    *core_id = 0;
+                                    *s = None;
+                                    *listener = None;
+                                    if matches!(look, Look::Refused) {
+                                        *rebirth = None;
+                                    } else {
+                                        let rb = rebirth.get_or_insert_with(|| appears(kind, &[], key_bytes));
+                                        let _ = rb.poll_changed(cx);
                                     }
                                 }
                             }
@@ -6223,13 +6917,12 @@ impl Driver {
                             listener,
                             ..
                         } => {
-                            if !has_family_grant(kind) {
+                            if !m.looks_at_family(kind, ns, Dir::Read) {
                                 *fam = None;
                                 *listener = None;
                             } else if fam.is_none() {
-                                let f = sys.hold_family(kind, ns, mod_scope);
-                                *listener = Some(f.change_notify.listener_from(0));
-                                *fam = Some(f);
+                                *fam = m.hold_named_family(kind, ns, Dir::Read);
+                                *listener = fam.as_ref().map(WatchedFamily::changes);
                             }
                         }
                         WatchTrig::Window {
@@ -6263,8 +6956,8 @@ impl Driver {
                 }
             }
             Trig::Group { members, order_seq } => {
-                for m in members.iter_mut() {
-                    match m {
+                for gm in members.iter_mut() {
+                    match gm {
                         GroupMemberTrig::OptState {
                             handle,
                             kind,
@@ -6277,56 +6970,45 @@ impl Driver {
                             rebirth,
                             ..
                         } => {
-                            if !has_state_grant(kind, key_bytes) {
-                                if *core_id != 0 && *handle != 0 {
-                                    resync_handles.push(*handle);
-                                }
-                                *core_id = 0;
-                                *s = None;
-                                *listener = None;
-                                *rebirth = None;
-                                if *seen != u64::MAX && *absent_order_seq == 0 {
-                                    *absent_order_seq = order_seq.fetch_add(1, Ordering::Relaxed).max(1);
-                                }
-                            } else {
-                                if let Some(rb) = rebirth.as_mut() {
-                                    let _ = rb.poll_changed(cx);
-                                }
-                                match sys.lookup(kind, key_bytes).filter(|c| !c.is_gone()) {
-                                    Some(core) => {
-                                        if (*core_id != core.id || s.is_none())
-                                            && let Some(Erased::State(st_er)) = sys.erased(&core)
-                                        {
-                                            *core_id = core.id;
-                                            *listener = Some(st_er.notifier().listener_from(0));
-                                            *s = Some(OrderSeqWatcherGuard::new(st_er));
-                                            if *handle != 0 {
-                                                resync_handles.push(*handle);
-                                            }
-                                            *absent_order_seq = order_seq.fetch_add(1, Ordering::Relaxed).max(1);
-                                            if core.visibility() == Visibility::Exported && core.module() != Some(mid) {
-                                                *rebirth = Some(
-                                                    sys.slot_rebirth_notify(kind, &core.family_ns, key_bytes)
-                                                        .listener_from(0),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    None => {
-                                        if *core_id != 0 && *handle != 0 {
+                            if let Some(rb) = rebirth.as_mut() {
+                                let _ = rb.poll_changed(cx);
+                            }
+                            match m.look_state(kind, key_bytes) {
+                                Look::There {
+                                    id,
+                                    foreign,
+                                    ns,
+                                    watched,
+                                } => {
+                                    if *core_id != id || s.is_none() {
+                                        *core_id = id;
+                                        *listener = Some(watched.notifier().listener_from(0));
+                                        *s = Some(OrderSeqWatcherGuard::new(watched));
+                                        if *handle != 0 {
                                             resync_handles.push(*handle);
                                         }
-                                        *core_id = 0;
-                                        *s = None;
+                                        *absent_order_seq = order_seq.fetch_add(1, Ordering::Relaxed).max(1);
+                                        if foreign {
+                                            *rebirth = Some(appears(kind, &ns, key_bytes));
+                                        }
+                                    }
+                                }
+                                look => {
+                                    if *core_id != 0 && *handle != 0 {
+                                        resync_handles.push(*handle);
+                                    }
+                                    *core_id = 0;
+                                    *s = None;
+                                    *listener = None;
+                                    if matches!(look, Look::Refused) {
+                                        *rebirth = None;
+                                        if *seen != u64::MAX && *absent_order_seq == 0 {
+                                            *absent_order_seq = order_seq.fetch_add(1, Ordering::Relaxed).max(1);
+                                        }
+                                    } else {
                                         *absent_order_seq = 0;
-                                        *listener = None;
-                                        if rebirth.is_none() {
-                                            *rebirth =
-                                                Some(sys.slot_rebirth_notify(kind, &[], key_bytes).listener_from(0));
-                                        }
-                                        if let Some(rb) = rebirth.as_mut() {
-                                            let _ = rb.poll_changed(cx);
-                                        }
+                                        let rb = rebirth.get_or_insert_with(|| appears(kind, &[], key_bytes));
+                                        let _ = rb.poll_changed(cx);
                                     }
                                 }
                             }
@@ -6378,31 +7060,24 @@ impl Driver {
                 continue;
             }
             if d.is_family {
-                d.core_id = u64::from(has_family_grant(&d.kind));
+                d.core_id = u64::from(m.looks_at_family(&d.kind, &[MANAGED_FAMILY_NS_TAG], Dir::Read));
                 continue;
             }
-            if !has_state_grant(&d.kind, &d.key_bytes) {
-                d.core_id = 0;
-            } else {
-                if let Some(rb) = d.rebirth.as_mut() {
-                    let _ = rb.poll_changed(cx);
+            if let Some(rb) = d.rebirth.as_mut() {
+                let _ = rb.poll_changed(cx);
+            }
+            match m.look_state(&d.kind, &d.key_bytes) {
+                Look::Refused => d.core_id = 0,
+                Look::There { id, .. } => {
+                    if d.core_id != id {
+                        d.core_id = id;
+                        d.seen = 0;
+                    }
                 }
-                match sys.lookup(&d.kind, &d.key_bytes).filter(|c| !c.is_gone()) {
-                    Some(core) => {
-                        if d.core_id != core.id {
-                            d.core_id = core.id;
-                            d.seen = 0;
-                        }
-                    }
-                    None => {
-                        d.core_id = 0;
-                        if d.rebirth.is_none() && !d.kind.is_empty() {
-                            d.rebirth = Some(sys.slot_rebirth_notify(&d.kind, &[], &d.key_bytes).listener_from(0));
-                        }
-                        if let Some(rb) = d.rebirth.as_mut() {
-                            let _ = rb.poll_changed(cx);
-                        }
-                    }
+                Look::Absent => {
+                    d.core_id = 0;
+                    let rb = d.rebirth.get_or_insert_with(|| appears(&d.kind, &[], &d.key_bytes));
+                    let _ = rb.poll_changed(cx);
                 }
             }
         }
@@ -6426,12 +7101,8 @@ impl Driver {
         };
         for h in req_handles {
             let Some(hd) = st.handle(h) else { continue };
-            let has = match (&hd.conn, &hd.erased) {
-                (Some(c), _) => c.latest().is_some(),
-                (None, Erased::State(s)) => s.meta().is_some(),
-                _ => true,
-            };
-            if !has && let Erased::State(s) = &hd.erased {
+            let Some(s) = hd.watch() else { continue };
+            if s.version().is_none() {
                 let n = s.notifier();
                 if let Some(ga) = st.actor_by_idx_mut(a_idx) {
                     let l = ga.dep_listeners.entry(h).or_insert_with(|| n.listener_from(0));
@@ -6443,6 +7114,12 @@ impl Driver {
         true
     }
 
+    /// Whether something was asked for that ends this instance: nothing more is begun in it.
+    fn is_interrupted(&self) -> bool {
+        let c = &self.m.ctl;
+        c.must_end() || c.preempt.load(Ordering::SeqCst) || c.stop.load(Ordering::SeqCst) || self.m.is_unloaded()
+    }
+
     async fn process_actor(&mut self, a_idx: u32) -> Result<(), GuestErr> {
         let dirty = self.m.dirty.clone();
         let Some(w) = self.st_opt().and_then(|mut st| {
@@ -6451,14 +7128,13 @@ impl Driver {
         }) else {
             return Ok(());
         };
-        let mid = self.m.id;
-        let sys = self.m.sys.clone();
+        let m = self.m.clone();
         let start_grants_ver = self.m.grants.version.load(Ordering::Acquire);
         let single_rt = self.m.sys.rt.is_single_threaded() && !self.m.sys.rt.is_virtual_clock();
         let max_batch = if single_rt { 4 } else { BATCH };
         let batch_t0 = if single_rt { self.m.sys.rt.now().0 } else { 0 };
         for step_i in 0..max_batch {
-            if self.m.is_unloaded() || self.m.ctl.stop.load(Ordering::Acquire) {
+            if self.is_interrupted() {
                 return Ok(());
             }
             if single_rt && step_i > 0 && self.m.sys.rt.now().0.saturating_sub(batch_t0) >= 500_000 {
@@ -6494,7 +7170,7 @@ impl Driver {
                 if !ga.alive {
                     return Ok(());
                 }
-                poll_item(ga, mid, &sys, &mut cx)
+                poll_item(ga, &m, &mut cx)
             };
             let Some(item) = item else { return Ok(()) };
             self.run_one(a_idx, item).await?;
@@ -6509,6 +7185,7 @@ impl Driver {
     async fn run_one(&mut self, a_idx: u32, item: Item) -> Result<(), GuestErr> {
         let missing_mode = *self.m.missing.lock();
         let is_single_state = matches!(&item, Item::State(_, _));
+        let carries_state = is_single_state;
         let item_member: u32 = match &item {
             Item::State(_, m)
             | Item::OptStateAbsent(m)
@@ -6549,20 +7226,15 @@ impl Driver {
                 })
                 .collect();
             let th = match &ga.trig {
-                Trig::State { handle, .. } | Trig::Conn { handle, .. } => vec![(*handle, Dir::Read)],
+                Trig::State { handle, .. } => vec![(*handle, Dir::Read)],
                 Trig::MultiState(ws) => ws
                     .iter()
                     .filter_map(|w| match w {
                         WatchTrig::State { handle, .. } => Some((*handle, Dir::Read)),
-                        WatchTrig::Window { window_id, .. } => st
-                            .windows
-                            .get(window_id)
-                            .filter(|r| !r.optional && !r.own && r.fh == 0)
-                            .map(|_| (0u32, Dir::Read))
-                            .filter(|(h, _)| *h != 0),
                         _ => None,
                     })
                     .collect(),
+                Trig::Req { handle, .. } => vec![(*handle, Dir::Serve)],
                 Trig::Event { handle, .. } => vec![(*handle, Dir::Subscribe)],
                 Trig::Group { members, .. } => members
                     .iter()
@@ -6573,10 +7245,13 @@ impl Driver {
                         GroupMemberTrig::State { handle, member_idx, .. } if *member_idx == item_member => {
                             Some((*handle, Dir::Read))
                         }
+                        GroupMemberTrig::Req { handle, member_idx, .. } if *member_idx == item_member => {
+                            Some((*handle, Dir::Serve))
+                        }
                         _ => None,
                     })
                     .collect(),
-                Trig::Req { .. } | Trig::Family { .. } | Trig::WatchFamily { .. } | Trig::None => Vec::new(),
+                Trig::Family { .. } | Trig::WatchFamily { .. } | Trig::None => Vec::new(),
             };
             let fam_trigs = match &ga.trig {
                 Trig::WatchFamily { fh, .. } => vec![*fh],
@@ -6594,47 +7269,97 @@ impl Driver {
                     .collect(),
                 _ => Vec::new(),
             };
-            let trig_core = match &ga.trig {
-                Trig::State { handle, .. }
-                | Trig::Conn { handle, .. }
-                | Trig::Event { handle, .. }
-                | Trig::Req { handle, .. } => st.handle(*handle).map(|hd| hd.core.clone()),
-                Trig::Group { members, .. } => members.iter().find_map(|m| match m {
-                    GroupMemberTrig::Req { handle, member_idx, .. }
-                    | GroupMemberTrig::Event { handle, member_idx, .. }
-                    | GroupMemberTrig::State { handle, member_idx, .. }
-                        if *member_idx == item_member =>
-                    {
-                        st.handle(*handle).map(|hd| hd.core.clone())
-                    }
+            // The state that woke it, if it is an optional one: that has no handle to ask by.
+            let opt_core = match &ga.trig {
+                Trig::Group { members, .. } => members.iter().find_map(|gm| match gm {
                     GroupMemberTrig::OptState {
                         core_id, member_idx, ..
                     } if *member_idx == item_member && *core_id != 0 => sys_for_trig.slot_by_id(*core_id).ok(),
                     _ => None,
                 }),
                 Trig::MultiState(ws) => ws.iter().find_map(|w| match w {
-                    WatchTrig::State { handle, dep_idx, .. } if *dep_idx == item_member => {
-                        st.handle(*handle).map(|hd| hd.core.clone())
-                    }
                     WatchTrig::OptState { core_id, dep_idx, .. } if *dep_idx == item_member && *core_id != 0 => {
                         sys_for_trig.slot_by_id(*core_id).ok()
                     }
                     _ => None,
                 }),
-                Trig::Family { .. } | Trig::WatchFamily { .. } | Trig::None => None,
+                _ => None,
             };
             Some((
                 ga.id,
                 ds,
                 th,
                 fam_trigs,
-                trig_core,
+                opt_core,
                 ga.windows.clone(),
                 ga.patterns.clone(),
             ))
         });
         let ga_id_opt = actor_info.as_ref().map(|x| x.0);
-        let trig_core_opt = actor_info.as_ref().and_then(|x| x.4.clone());
+
+        // 1. Live permission check (revocation takes effect immediately). What the item brings can only be opened with it.
+        let mut denied: Option<Refusal> = None;
+        let mut deny = |e: CallError| {
+            if let CallError::Refused(r) = e {
+                denied = Some(r);
+            }
+        };
+        let mut trig_open: Option<Open> = None;
+        let mut dep_opens: HashMap<u32, Open> = HashMap::new();
+        let m_shared = self.m.clone();
+        if let Some((_, dep_specs, trig_handles, fam_trigs, opt_core, ..)) = &actor_info
+            && let Some(mut st) = self.st_opt()
+        {
+            st.entry_counted.clear();
+            let mut ask_all = || -> Result<(), CallError> {
+                for &(h, dir) in trig_handles {
+                    match st.ask_wid(h, dir) {
+                        // Of several states, the one that woke it is asked for by its value below, or only told of.
+                        Ok(open) => trig_open = Some(open),
+                        Err(CallError::InvalidHandle) => {
+                            return Err(CallError::Refused(Refusal::new(
+                                "slot",
+                                dir.name(),
+                                RefusalReason::NoGrant,
+                                "invalid slot handle",
+                            )));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some(core) = opt_core
+                    && carries_state
+                {
+                    trig_open = Some(m_shared.ask_core(core, Dir::Read)?);
+                }
+                for &fh in fam_trigs {
+                    if let Some(fe) = st.family_handle(fh) {
+                        m_shared
+                            .ask_any_row(fe.kind(), fe.ns(), &[Dir::Read])
+                            .map_err(CallError::Refused)?;
+                    }
+                }
+                for &(_, h, dep_idx, optional, _) in dep_specs {
+                    if !optional && dep_idx != u32::MAX {
+                        dep_opens.insert(h, st.ask_wid(h, Dir::Read)?);
+                    }
+                }
+                Ok(())
+            };
+            if let Err(e) = ask_all() {
+                deny(match e {
+                    CallError::Refused(r) => CallError::Refused(r),
+                    e => CallError::Refused(Refusal::new("slot", "read", RefusalReason::NoGrant, e.to_string())),
+                });
+            }
+        }
+        let opt_core = actor_info.as_ref().and_then(|x| x.4.clone());
+        let trig_core_opt = trig_open.as_ref().map(|o| o.core().clone()).or(opt_core);
+        let unseal = |b: Sealed<funga_stroma_core::Bytes>| match &trig_open {
+            Some(open) => b.unseal(open).to_vec(),
+            // Refused, so it stays shut.
+            None => Vec::new(),
+        };
 
         type DispatchedItem = (
             u8,
@@ -6649,6 +7374,7 @@ impl Driver {
             Option<String>,
         );
         let ledger = self.m.sys.ledger.clone();
+        let mut rows_charge: Option<Charge> = None;
         let (
             tag,
             member,
@@ -6665,7 +7391,7 @@ impl Driver {
                 funga_stroma::v2_wire::RUN_TAG_WATCH,
                 m,
                 0,
-                b.to_vec(),
+                unseal(b),
                 Vec::new(),
                 None,
                 0,
@@ -6701,7 +7427,7 @@ impl Driver {
                 funga_stroma::v2_wire::RUN_TAG_EVENT,
                 m,
                 0,
-                b.to_vec(),
+                unseal(b),
                 Vec::new(),
                 None,
                 0,
@@ -6716,7 +7442,7 @@ impl Driver {
                 Vec::new(),
                 bs.into_iter()
                     .map(|b| funga_stroma::v2_wire::WireBatchItem {
-                        payload: b,
+                        payload: unseal(b),
                         sender_mod_name: None,
                         sender_actor: 0,
                         token: 0,
@@ -6740,30 +7466,21 @@ impl Driver {
                 None,
                 None,
             ),
-            Item::Break => (
-                funga_stroma::v2_wire::RUN_TAG_WATCH_REVOKED,
-                0,
-                0,
-                Vec::new(),
-                Vec::new(),
-                None,
-                0,
-                0,
-                None,
-                None,
-            ),
-            Item::Family(bytes) => (
-                funga_stroma::v2_wire::RUN_TAG_FAMILY,
-                0,
-                0,
-                bytes,
-                Vec::new(),
-                None,
-                0,
-                0,
-                None,
-                None,
-            ),
+            Item::Family(bytes, charge) => {
+                rows_charge = Some(charge);
+                (
+                    funga_stroma::v2_wire::RUN_TAG_FAMILY,
+                    0,
+                    0,
+                    bytes,
+                    Vec::new(),
+                    None,
+                    0,
+                    0,
+                    None,
+                    None,
+                )
+            }
             Item::Req(env, m) => {
                 let sa = env.sender_actor;
                 let sm = env.from;
@@ -6865,52 +7582,12 @@ impl Driver {
             }
         };
 
-        let Some((ga_id, dep_specs, trig_handles, fam_trigs, trigger_core, actor_wins, actor_pats)) = actor_info else {
+        let Some((ga_id, dep_specs, _, _, _, actor_wins, actor_pats)) = actor_info else {
             return Ok(());
         };
+        let trigger_core = trig_core_opt;
 
-        // 1. Live permission check (revocation takes effect immediately).
-        let mut denied: Option<Refusal> = None;
-        let m_shared = self.m.clone();
-        if let Some(mut st) = self.st_opt() {
-            for (h, dir) in trig_handles.iter().copied() {
-                if let Err(r) = st.check_handle(h, dir) {
-                    denied = Some(r);
-                    break;
-                }
-            }
-            if denied.is_none() {
-                for fh in fam_trigs.iter().copied() {
-                    if let Some(fe) = st.family_handle(fh)
-                        && !fe.own
-                        && let Err(mut r) =
-                            m_shared
-                                .grants
-                                .check_any_key_grant(&m_shared.name, &fe.fam.kind, &[Dir::Read])
-                    {
-                        m_shared
-                            .sys
-                            .enrich_refusal_with_exports(&m_shared.name, &mut r, &fe.fam.kind, None);
-                        m_shared.record_perm_refusal(&r);
-                        denied = Some(r);
-                        break;
-                    }
-                }
-            }
-            if denied.is_none() {
-                for &(_, h, dep_idx, optional, _) in &dep_specs {
-                    if optional || dep_idx == u32::MAX {
-                        continue;
-                    }
-                    if let Err(r) = st.check_handle(h, Dir::Read) {
-                        denied = Some(r);
-                        break;
-                    }
-                }
-            }
-        }
         if let Some(refusal) = denied {
-            self.m.health.face_denials.fetch_add(1, Ordering::Relaxed);
             if let Some(p) = pending_reply {
                 p.finish(Err(CallError::Refused(refusal)));
             }
@@ -6927,9 +7604,7 @@ impl Driver {
         {
             let _rg = m_shared.sys.commit_read_guard();
             if is_single_state
-                && let Some(ref tc) = trigger_core
-                && let Some(Erased::State(s)) = m_shared.sys.erased(tc)
-                && let Some((meta, b)) = s.latest()
+                && let Some((meta, b)) = trig_open.as_ref().and_then(Open::state).and_then(|s| s.latest())
             {
                 if let Some(mut st) = self.st_opt()
                     && let Some(ga) = st.actor_by_idx_mut(a_idx)
@@ -6975,12 +7650,17 @@ impl Driver {
                         }
                     } else if opt_core_id != 0
                         && let Ok(core) = m_shared.sys.slot_by_id(opt_core_id)
-                        && let Some(Erased::State(st_er)) = m_shared.sys.erased(&core)
-                        && let Some((meta, bytes)) = st_er.latest()
+                        && let Some(look) = m_shared.look_core(&core, Dir::Read)
+                        && let Some((meta, bytes)) = look.state().and_then(|s| s.latest())
                     {
                         let v = clamp_seen_ver(meta.version);
                         if v != seen || delivered_absent {
+                            if m_shared.ask_core(&core, Dir::Read).is_err() {
+                                // Read too often: it keeps the value it has, and gets this one with a later run.
+                                continue;
+                            }
                             if h != 0 {
+                                st.entry_counted.insert(h);
                                 if let Some(hmut) = st.handle_mut(h) {
                                     hmut.last_pushed_ver = meta.version;
                                     hmut.last_pushed_revoked = false;
@@ -7017,14 +7697,9 @@ impl Driver {
                     continue;
                 }
 
-                let hd = st.handle(h).cloned();
-                let hd_kind_opt = hd.as_ref().map(|x| x.kind.clone());
-                let hd_status = hd.as_ref().map_or(Status::Ready, |x| x.core.status());
-                let latest = hd.and_then(|hd| match (&hd.conn, &hd.erased) {
-                    (Some(c), _) => c.latest(),
-                    (None, Erased::State(s)) => s.latest(),
-                    _ => None,
-                });
+                let hd_kind_opt = st.handle(h).map(|x| x.kind.clone());
+                let hd_status = st.handle(h).map_or(Status::Ready, |x| x.status());
+                let latest = dep_opens.get(&h).and_then(Open::state).and_then(|s| s.latest());
                 match latest {
                     None => {
                         deps_missing = true;
@@ -7207,7 +7882,9 @@ impl Driver {
 
         let buf = std::mem::take(&mut self.entry_buf);
         let call_res = self
-            .enter_and_apply(&buf, EntryContext::RunActor { actor_id: ga_id, token }, || {})
+            .enter_and_apply(&buf, EntryContext::RunActor { actor_id: ga_id, token }, move || {
+                drop(rows_charge)
+            })
             .await;
         self.entry_buf = buf;
 
@@ -7228,8 +7905,8 @@ impl Driver {
             } else {
                 format!("{e}; guest log: {tail}")
             };
-            *self.m.health.last_crash_trace.lock() = Some(full_trace.clone());
-            *self.m.health.last_error.lock() = Some(full_trace);
+            self.m.note_trace(&full_trace);
+            self.m.note_error(full_trace);
             if !matches!(e, GuestErr::Interrupted(_))
                 && !self.m.ctl.preempt.load(Ordering::SeqCst)
                 && !self.m.ctl.stop.load(Ordering::SeqCst)
@@ -7277,16 +7954,24 @@ impl Driver {
     }
 }
 
+/// The beginning of a text that a module sent, whatever its bytes are.
+pub(crate) fn cut_bytes(data: &[u8]) -> String {
+    let head = data.get(..data.len().min(MAX_TEXT_LEN)).unwrap_or_default();
+    cut(&String::from_utf8_lossy(head), MAX_TEXT_LEN).to_string()
+}
+
 fn status_result(status: u8, data: Vec<u8>) -> Result<Vec<u8>, CallError> {
     match status {
         STATUS_OK | STATUS_ONEWAY_OK => Ok(data),
-        STATUS_CALL_ERR => Err(CallError::from_bytes(&data)
-            .unwrap_or_else(|_| CallError::Failed(String::from_utf8_lossy(&data).into_owned()))),
-        _ => Err(CallError::Failed(String::from_utf8_lossy(&data).to_string())),
+        STATUS_CALL_ERR if data.len() <= 4 * MAX_TEXT_LEN => {
+            Err(CallError::from_bytes(&data).unwrap_or_else(|_| CallError::Failed(cut_bytes(&data))))
+        }
+        _ => Err(CallError::Failed(cut_bytes(&data))),
     }
 }
 
-fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -> Option<Item> {
+fn poll_item(ga: &mut GActor, m: &Arc<ModShared>, cx: &mut Context<'_>) -> Option<Item> {
+    let sys = &m.sys;
     loop {
         match &mut ga.trig {
             Trig::None => return None,
@@ -7297,10 +7982,10 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                 member_idx,
                 ..
             } => {
-                if let Some(m) = s.meta()
-                    && m.version != *seen
+                if let Some(v) = s.version()
+                    && v != *seen
                 {
-                    *seen = m.version;
+                    *seen = v;
                     if let Some((_, b)) = s.latest() {
                         return Some(Item::State(b, *member_idx));
                     }
@@ -7317,10 +8002,12 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                 member_idx,
                 ..
             } => {
-                let cur = fam.current_change_seq();
+                let (cur, changed) = fam.changed(m, *seen_seq);
                 if cur != *seen_seq {
                     *seen_seq = cur;
-                    return Some(Item::MultiState(*member_idx));
+                    if changed {
+                        return Some(Item::MultiState(*member_idx));
+                    }
                 }
                 match listener.poll_changed(cx) {
                     Poll::Ready(()) => continue,
@@ -7332,20 +8019,17 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                 for w in ws.iter_mut() {
                     match w {
                         WatchTrig::State { s, seen, dep_idx, .. } => {
-                            if let Some(m) = s.meta()
-                                && m.version != *seen
+                            if let Some(v) = s.version()
+                                && v != *seen
                             {
-                                *seen = m.version;
+                                *seen = v;
                                 if changed_idx.is_none() {
                                     changed_idx = Some(*dep_idx);
                                 }
                             }
                         }
                         WatchTrig::OptState { s, seen, dep_idx, .. } => {
-                            let eff = match s.as_ref().and_then(|st| st.meta()) {
-                                Some(m) => clamp_seen_ver(m.version),
-                                None => u64::MAX,
-                            };
+                            let eff = s.as_ref().and_then(|s| s.version()).map_or(u64::MAX, clamp_seen_ver);
                             if eff != *seen {
                                 *seen = eff;
                                 if changed_idx.is_none() {
@@ -7356,10 +8040,10 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                         WatchTrig::Family {
                             fam, seen_seq, dep_idx, ..
                         } => {
-                            let cur = fam.current_change_seq();
+                            let (cur, changed) = fam.changed(m, *seen_seq);
                             if cur != *seen_seq {
                                 *seen_seq = cur;
-                                if changed_idx.is_none() {
+                                if changed && changed_idx.is_none() {
                                     changed_idx = Some(*dep_idx);
                                 }
                             }
@@ -7368,12 +8052,17 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                             fam, seen_seq, dep_idx, ..
                         } => {
                             let eff = match fam.as_ref() {
-                                Some(f) => f.current_change_seq().saturating_add(1).min(u64::MAX - 1),
+                                Some(f) => f.seq().saturating_add(1).min(u64::MAX - 1),
                                 None => u64::MAX,
                             };
                             if eff != *seen_seq {
+                                // Counted from one, with 0 for "nothing told yet".
+                                let changed = match (fam.as_ref(), *seen_seq) {
+                                    (Some(f), seen) if (1..u64::MAX).contains(&seen) => f.changed(m, seen - 1).1,
+                                    _ => true,
+                                };
                                 *seen_seq = eff;
-                                if changed_idx.is_none() {
+                                if changed && changed_idx.is_none() {
                                     changed_idx = Some(*dep_idx);
                                 }
                             }
@@ -7470,8 +8159,8 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                     let mut batch = Vec::new();
                     while let Some(ev) = sub.try_recv() {
                         match ev {
-                            ErasedRecv::Event(b, _) => batch.push(b.to_vec()),
-                            ErasedRecv::Missed(n) => {
+                            HeardItem::Event(b) => batch.push(b),
+                            HeardItem::Missed(n) => {
                                 if batch.is_empty() {
                                     return Some(Item::Missed(n, 0));
                                 }
@@ -7484,8 +8173,8 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                     }
                 } else if let Some(ev) = sub.try_recv() {
                     return match ev {
-                        ErasedRecv::Event(b, _) => Some(Item::Event(b, 0)),
-                        ErasedRecv::Missed(n) => Some(Item::Missed(n, 0)),
+                        HeardItem::Event(b) => Some(Item::Event(b, 0)),
+                        HeardItem::Missed(n) => Some(Item::Missed(n, 0)),
                     };
                 }
                 match listener.poll_changed(cx) {
@@ -7515,12 +8204,12 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
             }
             Trig::Group { members, .. } => {
                 let mut best: Option<(usize, u64)> = None;
-                for (i, m) in members.iter().enumerate() {
-                    let seq_opt = match m {
+                for (i, gm) in members.iter().enumerate() {
+                    let seq_opt = match gm {
                         GroupMemberTrig::Req { r, .. } => r.peek_seq(),
                         GroupMemberTrig::Event { sub, .. } => sub.peek_order_seq(),
                         GroupMemberTrig::State { s, seen, .. } => {
-                            s.meta().and_then(|meta| (meta.version != *seen).then(|| s.order_seq()))
+                            s.version().and_then(|v| (v != *seen).then(|| s.order_seq()))
                         }
                         GroupMemberTrig::OptState {
                             s,
@@ -7529,8 +8218,8 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                             ..
                         } => {
                             if let Some(st) = s.as_ref() {
-                                st.meta().and_then(|meta| {
-                                    let v = clamp_seen_ver(meta.version);
+                                st.version().and_then(|v| {
+                                    let v = clamp_seen_ver(v);
                                     (v != *seen).then(|| st.order_seq().max(*absent_order_seq))
                                 })
                             } else if *seen != u64::MAX && *absent_order_seq != 0 {
@@ -7560,9 +8249,9 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                     }
                 }
                 if let Some((i, seq)) = best
-                    && let Some(m) = members.get_mut(i)
+                    && let Some(gm) = members.get_mut(i)
                 {
-                    match m {
+                    match gm {
                         GroupMemberTrig::Req {
                             r,
                             is_batch,
@@ -7595,8 +8284,8 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                                 let mut batch = Vec::new();
                                 while let Some(ev) = sub.try_recv() {
                                     match ev {
-                                        ErasedRecv::Event(b, _) => batch.push(b.to_vec()),
-                                        ErasedRecv::Missed(n) => {
+                                        HeardItem::Event(b) => batch.push(b),
+                                        HeardItem::Missed(n) => {
                                             if batch.is_empty() {
                                                 return Some(Item::Missed(n, *member_idx));
                                             }
@@ -7609,18 +8298,18 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                                 }
                             } else if let Some(ev) = sub.try_recv() {
                                 return match ev {
-                                    ErasedRecv::Event(b, _) => Some(Item::Event(b, *member_idx)),
-                                    ErasedRecv::Missed(n) => Some(Item::Missed(n, *member_idx)),
+                                    HeardItem::Event(b) => Some(Item::Event(b, *member_idx)),
+                                    HeardItem::Missed(n) => Some(Item::Missed(n, *member_idx)),
                                 };
                             }
                         }
                         GroupMemberTrig::State {
                             s, seen, member_idx, ..
                         } => {
-                            if let Some((meta, b)) = s.latest()
-                                && meta.version != *seen
+                            if let Some((v, b)) = s.latest()
+                                && v != *seen
                             {
-                                *seen = meta.version;
+                                *seen = v;
                                 return Some(Item::State(b, *member_idx));
                             }
                         }
@@ -7632,8 +8321,8 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                             ..
                         } => {
                             if let Some(st) = s.as_ref() {
-                                if let Some((meta, b)) = st.latest() {
-                                    let v = clamp_seen_ver(meta.version);
+                                if let Some((v, b)) = st.latest() {
+                                    let v = clamp_seen_ver(v);
                                     if v != *seen {
                                         *seen = v;
                                         *absent_order_seq = 0;
@@ -7675,8 +8364,8 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                     }
                 }
                 let mut any_ready = false;
-                for m in members.iter_mut() {
-                    match m {
+                for gm in members.iter_mut() {
+                    match gm {
                         GroupMemberTrig::Req { listener, .. }
                         | GroupMemberTrig::Event { listener, .. }
                         | GroupMemberTrig::State { listener, .. } => {
@@ -7721,73 +8410,52 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                 return None;
             }
             Trig::Family {
-                kind,
+                values,
                 fam,
                 listener,
                 seen_keys,
+                all_keys,
+                again_at,
                 seen_at,
                 coming,
                 module,
                 told,
-                ..
             } => {
-                // Polled again, the guest has been through the keys it was given last.
-                if !*told && let Some(keys) = seen_keys.as_ref() {
+                // Polled again, the guest has been through the keys it was given last. The others are not for it, so no child
+                // comes for them either.
+                if !*told {
                     *told = true;
-                    coming.dealt_with_all(keys, *seen_at);
+                    coming.dealt_with_all(all_keys, *seen_at);
                     if module.exports_undecided.load(Ordering::Acquire) {
                         module.fail_unserved_exports();
                     }
                 }
                 let at = coming.keys_seq();
-                let mut rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = match fam {
-                    Some(f) => {
-                        let _cg = sys.commit_read_guard();
-                        let members: Vec<(Vec<u8>, Arc<SlotCore>)> = f
-                            .keys
-                            .lock()
-                            .iter()
-                            .filter_map(|(kb, core)| {
-                                if core.is_gone() {
-                                    return None;
-                                }
-                                if core.visibility() == Visibility::Private && core.module() != Some(mod_id) {
-                                    return None;
-                                }
-                                Some((kb.clone(), core.clone()))
-                            })
-                            .collect();
-                        members
-                            .into_iter()
-                            .map(|(kb, core)| {
-                                let val_opt = core
-                                    .chan
-                                    .downcast_ref::<Arc<funga_stroma_core::chan::state::ByteSnapCell>>()
-                                    .and_then(|cell| cell.latest().map(|(_, b)| b.to_vec()))
-                                    .or_else(|| match sys.erased(&core) {
-                                        Some(Erased::State(st)) => st.latest().map(|(_, b)| b.to_vec()),
-                                        _ => None,
-                                    });
-                                (kb, val_opt)
-                            })
-                            .collect()
+                if again_at.is_none_or(|t| sys.rt.now().0 >= t) {
+                    match family_rows(m, fam, *values, seen_keys.as_deref()) {
+                        FamilyRows::Same => *again_at = None,
+                        FamilyRows::Held(until) => {
+                            *again_at = until;
+                            if let Some(until) = until {
+                                m.wake_actors_at(until, ROWS_OF_FAMILY, std::iter::once(ga.idx));
+                            }
+                        }
+                        FamilyRows::New {
+                            keys,
+                            all,
+                            encoded,
+                            charge,
+                        } => {
+                            *again_at = None;
+                            // The guest removes the children of the others now.
+                            coming.goes_through(&all.iter().cloned().collect());
+                            *seen_keys = Some(keys);
+                            *all_keys = all;
+                            *seen_at = at;
+                            *told = false;
+                            return Some(Item::Family(encoded, charge));
+                        }
                     }
-                    None => sys
-                        .family_keys_raw(kind, Some(mod_id))
-                        .into_iter()
-                        .map(|k| (k, None))
-                        .collect(),
-                };
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-                let keys: Vec<Vec<u8>> = rows.iter().map(|(kb, _)| kb.clone()).collect();
-                if seen_keys.as_ref() != Some(&keys) {
-                    let encoded = rows.to_bytes();
-                    // The guest removes the children of the others now.
-                    coming.goes_through(&keys.iter().cloned().collect());
-                    *seen_keys = Some(keys);
-                    *seen_at = at;
-                    *told = false;
-                    return Some(Item::Family(encoded));
                 }
                 // A row that came and went between two looks is not coming any more.
                 if *seen_at != at {
@@ -7799,48 +8467,76 @@ fn poll_item(ga: &mut GActor, mod_id: u32, sys: &System, cx: &mut Context<'_>) -
                     Poll::Pending => return None,
                 }
             }
-            Trig::Conn {
-                c,
-                seen,
-                seen_gen,
-                listener,
-                ..
-            } => {
-                let g = c.generation.load(Ordering::SeqCst);
-                let b = c.breaks.load(Ordering::SeqCst);
-                if b > *seen_gen {
-                    *seen_gen = b;
-                    return Some(Item::Break);
-                }
-                if let Some((m, bytes)) = c.latest()
-                    && m.version != *seen
-                {
-                    *seen = m.version;
-                    return Some(Item::State(bytes, 0));
-                }
-                match listener.poll_changed(cx) {
-                    Poll::Ready(()) => continue,
-                    Poll::Pending => {
-                        if ga.inner_gen != g {
-                            ga.inner_listener = None;
-                            ga.inner_gen = g;
-                        }
-                        if ga.inner_listener.is_none()
-                            && let Some(s) = c.slot()
-                            && let Some(Erased::State(es)) = c.sys.erased(&s)
-                        {
-                            ga.inner_listener = Some(es.notifier().listener());
-                        }
-                        if let Some(il) = ga.inner_listener.as_mut()
-                            && il.poll_changed(cx).is_ready()
-                        {
-                            continue;
-                        }
-                        return None;
-                    }
-                }
+        }
+    }
+}
+
+enum FamilyRows {
+    /// The guest has these.
+    Same,
+    /// Not now: read too often until then, or no room for them.
+    Held(Option<u64>),
+    New {
+        keys: Vec<Vec<u8>>,
+        /// Also those that the module may not see.
+        all: Vec<Vec<u8>>,
+        encoded: Vec<u8>,
+        charge: Charge,
+    },
+}
+
+/// The rows of `fam` that the module may have now, if their keys are not the ones it has.
+fn family_rows(m: &Arc<ModShared>, fam: &WatchedFamily, values: bool, has: Option<&[Vec<u8>]>) -> FamilyRows {
+    let looked = [Dir::Read, Dir::Subscribe]
+        .into_iter()
+        .find_map(|dir| m.look_watched(fam, dir));
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    let mut cores: Vec<(Vec<u8>, Arc<SlotCore>)> = Vec::new();
+    let _cg = m.sys.commit_read_guard();
+    if let Some((fam, may)) = &looked {
+        for (key, core) in fam.keys.lock().iter().filter(|(_, c)| !c.is_gone()) {
+            all.push(key.clone());
+            let hidden = core.visibility() == Visibility::Private && core.module() != Some(m.id);
+            if !hidden && may.sees(key, Some(core)) {
+                cores.push((key.clone(), core.clone()));
             }
         }
+    }
+    if has.is_some_and(|has| has.iter().eq(cores.iter().map(|(k, _)| k))) {
+        return FamilyRows::Same;
+    }
+    // No more than the module has room for is copied.
+    let room = m.budget.room(m);
+    let mut bytes = 0i64;
+    let mut rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(cores.len());
+    for (key, core) in cores {
+        let value = match m.sys.erased(&core) {
+            Some(Erased::State(s)) if values => s.latest().map(|(_, b)| b),
+            _ => None,
+        };
+        bytes = bytes.saturating_add((key.len() + value.as_ref().map_or(0, |b| b.len())) as i64 + 16);
+        if bytes > room {
+            break;
+        }
+        rows.push((key, value.map(|b| b.to_vec())));
+    }
+    let Some(charge) = (bytes <= room).then(|| Charge::take(m, bytes)).flatten() else {
+        m.account.inc_refused();
+        m.note_error("the rows of a family do not fit into memory");
+        return FamilyRows::Held(None);
+    };
+    let keys: Vec<Vec<u8>> = rows.iter().map(|(k, _)| k.clone()).collect();
+    if let Some((_, may)) = &looked {
+        let named: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        if let Err(held) = may.admit(&named) {
+            return FamilyRows::Held(held.again_at_ns);
+        }
+    }
+    FamilyRows::New {
+        encoded: rows.to_bytes(),
+        keys,
+        all,
+        charge,
     }
 }
 
@@ -7849,8 +8545,11 @@ mod sandbox_unit_tests {
     use super::*;
 
     fn test_host_and_mod(hard: i64, soft: u64, strict: bool) -> (Host, Arc<ModShared>) {
+        host_and_mod_on(&funga_stroma::Runtime::stepped(77), hard, soft, strict)
+    }
+
+    fn host_and_mod_on(app: &funga_stroma::Runtime, hard: i64, soft: u64, strict: bool) -> (Host, Arc<ModShared>) {
         use funga_stroma_core::seam::RuntimeHostAccess;
-        let app = funga_stroma::Runtime::stepped(77);
         let sys = System::new(app.host_rt().clone());
         let host = Host::new(sys, hard);
         let decl = decl::parse(&format!(
@@ -7870,6 +8569,315 @@ mod sandbox_unit_tests {
         ))
         .expect("decl parse");
         (host, m)
+    }
+
+    #[test]
+    fn every_operation_takes_what_the_first_look_reserved_for_it_and_no_more() {
+        use crate::guest::EntryContext::{self, Init, RunActor};
+        use funga_stroma::decl::SPAWN_MODE_SINGLE;
+        use funga_stroma::v2_wire::*;
+        use funga_stroma_core::account::cost;
+        let rt = funga_stroma::Runtime::stepped(78);
+        let (_, core) = rt.add(crate::CorePlugins::default(), ()).expect("core");
+        let host = core.loader.expect("loader").host;
+        let decl = [
+            r#"{"module":"own","format":2,"entry":"stroma2_enter"}"#,
+            r#"{"export":"own/State@1","shape":"state","key":"*"}"#,
+            r#"{"export":"own/Row@1","shape":"state","key":"*"}"#,
+            r#"{"export":"own/Event@1","shape":"event","key":"*"}"#,
+            r#"{"need":"other/Ask@1","shape":"request","dir":"call"}"#,
+            r#"{"need":"other/Maybe@1","shape":"state","dir":"read","required":false}"#,
+            r#"{"need":"core/Now@1","shape":"service","dir":"service"}"#,
+        ];
+        let decl = decl::parse(&decl.join("\n")).expect("decl");
+        host.grants().grant("own", "other/Ask@1", Dir::Call, None, "test");
+        host.grants().grant("own", "core/Now@1", Dir::Service, None, "test");
+        host.grants()
+            .grant("own", "core/RandomBytes@1", Dir::Service, None, "test");
+        let m = host.prepare_decl("own", decl, LoadOpts::default()).expect("prepared");
+        let scope = m.sys.new_scope(m.scope, "instance", Some(m.id));
+        let mut st = HostState::new(m.clone(), scope);
+
+        let open = |handle, kind, shape, key: &'static [u8], flags| OpenSlotOp {
+            handle,
+            kind,
+            shape,
+            ns: &[],
+            key,
+            flags,
+            shape_fp: 0,
+        };
+        let actor = |outs: &[(u32, &str)], sends_to: &[u32]| {
+            let outs = outs.iter().map(|&(handle, shape)| OutSpecV2 {
+                kind: String::new(),
+                shape: shape.into(),
+                handle,
+                produces: true,
+            });
+            SpawnSpecV2 {
+                name: "actor".into(),
+                is_async: true,
+                mode: SPAWN_MODE_SINGLE,
+                triggers: Vec::new(),
+                deps: Vec::new(),
+                outs: outs.collect(),
+                windows: Vec::new(),
+                patterns: Vec::new(),
+                declared_send_targets: sends_to.to_vec(),
+                family_kind: String::new(),
+                family_handle: 0,
+            }
+        };
+        let window = |window_id, fh, kind| RegisterWindowOp {
+            window_id,
+            fh,
+            kind,
+            mode: WINDOW_MODE_TAIL,
+            limit: 3,
+            spec_slot_handle: 0,
+            optional: true,
+            range: Default::default(),
+        };
+        let run = RunActor { actor_id: 1, token: 0 };
+        let value = |n: usize| vec![7u8; n];
+        let writes = |w: &mut OutboxWriter| {
+            // Smaller, then larger again than before: what the first gives back is there for the second.
+            for n in [300, 20, 900, 0, 500] {
+                w.write_publish_raw(1, 1, false, &value(n));
+                w.write_family_put_raw(1, 1, b"row", &value(n));
+                w.write_family_put_raw(1, 1, &value(n), b"other");
+            }
+            w.write_publish_raw(1, 2, true, &value(50));
+            w.write_family_remove_raw(1, 1, b"row");
+            w.write_family_remove_raw(1, 1, b"none");
+            w.write_family_put_raw(1, 1, b"row", &value(80));
+            for (handle, n) in [(3, 50), (3, 0), (4, 60)] {
+                w.write_emit_raw(1, handle, &value(n));
+            }
+            w.write_send_raw(1, 5, &value(70));
+            for (key, staged) in [("a", true), ("b", false), ("a", false)] {
+                w.write_named_timer_arm(1, staged, key, 1_000, 5, &value(9));
+                w.write_named_timer_cancel(1, staged, key);
+            }
+            w.write_reply_raw(9, STATUS_OK, &value(40));
+            for (id, fh, kind) in [(1, 1, "own/Row@1"), (1, 1, "own/Row@1"), (2, 0, "other/Maybe@1")] {
+                w.write_register_window(&window(id, fh, kind));
+            }
+            w.write_register_pattern(1, "x-*", "Row@1", SHAPE_STATE, "read");
+            w.write_declare_send_target(1, 6);
+            w.write_declare_send_target(1, 6);
+        };
+        // Each is answered by itself, and takes nothing that is there for the others.
+        let asks = |w: &mut OutboxWriter, id: u64| {
+            w.write_call(1, id, 5, None, &value(100));
+            w.write_send_async_handle(1, id + 1, 6, &value(100));
+            w.write_send_async_dynamic_slot(1, id + 2, "other/Ask@1", &[], &value(100));
+            w.write_family_read_get(1, id + 3, 1, b"row");
+            w.write_random_bytes(1, id + 4, 16);
+            w.write_sleep(1, id + 5, 1_000, 0);
+        };
+        type Batch<'a> = (&'a str, EntryContext, &'a dyn Fn(&mut OutboxWriter));
+        let batches: &[Batch<'_>] = &[
+            ("the setup", Init, &|w| {
+                w.write_open_slot(&open(1, "own/State@1", SHAPE_STATE, b"", OPEN_FLAG_DECLARE));
+                w.write_open_slot(&open(2, "Hidden@1", SHAPE_STATE, b"", OPEN_FLAG_PRIVATE));
+                w.write_open_slot(&open(3, "own/Event@1", SHAPE_EVENT, b"heard", OPEN_FLAG_DECLARE));
+                w.write_open_slot(&open(4, "own/Event@1", SHAPE_EVENT, b"unheard", OPEN_FLAG_DECLARE));
+                w.write_open_slot(&open(5, "other/Ask@1", SHAPE_REQUEST, b"", 0));
+                w.write_open_slot(&open(6, "other/Ask@1", SHAPE_REQUEST, b"second", 0));
+                w.write_open_slot(&open(7, "other/Maybe@1", SHAPE_STATE, b"", OPEN_FLAG_OPTIONAL));
+                w.write_open_family(1, "own/Row@1", &[MANAGED_FAMILY_NS_TAG], FAM_FLAG_WRITABLE, 0);
+                w.write_publish_raw(0, 1, true, &value(100));
+                w.write_send_raw(0, 5, &value(10));
+                w.write_spawn_actor(
+                    1,
+                    &actor(&[(1, "state"), (1, "family"), (3, "event"), (4, "event")], &[5]),
+                );
+                w.write_register_window(&window(3, 1, "own/Row@1"));
+            }),
+            ("everything at once", run, &|w| {
+                writes(w);
+                w.write_actor_turn_done(1, true);
+            }),
+            ("everything twice, in two turns", run, &|w| {
+                for _ in 0..2 {
+                    writes(w);
+                    w.write_actor_turn_done(1, true);
+                }
+            }),
+            (
+                "a message to be sent first, and all is staged, for it waits",
+                run,
+                &|w| {
+                    asks(w, 100);
+                    writes(w);
+                },
+            ),
+            ("the end of that, and another turn after it", run, &|w| {
+                writes(w);
+                w.write_actor_turn_done(1, true);
+                writes(w);
+                w.write_actor_turn_done(1, true);
+            }),
+            ("staged once more", run, &|w| {
+                writes(w);
+                asks(w, 200);
+            }),
+            ("undone, and another turn after it", run, &|w| {
+                w.write_actor_turn_done(1, false);
+                writes(w);
+                w.write_actor_turn_done(1, true);
+            }),
+            (
+                "a message to be sent first, and more is opened and spawned",
+                run,
+                &|w| {
+                    asks(w, 300);
+                    w.write_open_slot(&open(8, "own/State@1", SHAPE_STATE, b"late", OPEN_FLAG_DECLARE));
+                    w.write_open_family(3, "own/Row@1", &[MANAGED_FAMILY_NS_TAG], FAM_FLAG_WRITABLE, 0);
+                    w.write_open_family(2, "own/More@1", &[MANAGED_FAMILY_NS_TAG], FAM_FLAG_WRITABLE, 0);
+                    w.write_open_family_member(9, 1, "own/Row@1", SHAPE_STATE, b"row");
+                    w.write_spawn_actor(2, &actor(&[(8, "state")], &[5, 5, 6]));
+                    w.write_declare_send_target(2, 6);
+                    w.write_spawn_timer(3, false, 1_000, 5, &value(30));
+                    w.write_publish_raw(2, 8, false, &value(77));
+                    w.write_actor_turn_done(2, true);
+                    writes(w);
+                    w.write_actor_turn_done(1, true);
+                },
+            ),
+            ("taken away and opened again", run, &|w| {
+                w.write_stop_actor(2);
+                w.write_remove_slot(8);
+                w.write_open_slot(&open(8, "own/State@1", SHAPE_STATE, b"late", OPEN_FLAG_DECLARE));
+                writes(w);
+                w.write_actor_turn_done(1, true);
+            }),
+            ("taken away, and written to all the same", run, &|w| {
+                w.write_publish_raw(1, 1, false, &value(9_000));
+                w.write_remove_slot(1);
+                // This goes nowhere, and what the large one took is not there a second time.
+                w.write_publish_raw(1, 1, false, &value(1));
+                w.write_family_put_raw(1, 1, b"row", &value(9_000));
+                w.write_actor_turn_done(1, true);
+            }),
+        ];
+        let mut heard = Vec::new();
+        for (what, ctx, write) in batches {
+            let mut w = OutboxWriter::new();
+            write(&mut w);
+            st.reserve_entry_send_places(Some(1));
+            if let Err(e) = st.apply_outbox(w.finish(), *ctx) {
+                panic!("{what}: {e:?}");
+            }
+            assert_eq!(st.beyond.load(Ordering::Relaxed), 0, "{what}: more than it reserved");
+            let mut unspent: Vec<_> = st.unspent.iter().enumerate().filter(|(_, n)| **n != 0).collect();
+            if what.starts_with("a message to be sent first") {
+                // It has opened the turn, which it pays for itself. The next one had reserved for that.
+                assert_eq!(unspent.pop().map(|(_, n)| *n), Some(cost::ENVELOPE), "{what}");
+            }
+            assert!(unspent.is_empty(), "{what}: reserved and not taken, by op: {unspent:?}");
+            st.take_completions();
+            assert_eq!(host.budget().used(), m.account().total(), "{what}");
+            if *ctx == Init {
+                st.in_init = false;
+                st.commit_init_turn().expect("committed");
+                let event = crate::native::event(&m.sys, "own/Event@1", b"heard").expect("event");
+                let overload = funga_stroma_core::chan::event::EventOverload::DropOldest;
+                heard.push(event.subscribe(64, overload, None, 0));
+            }
+        }
+        drop(heard);
+        st.clear_outbound();
+        st.release_all();
+    }
+
+    #[test]
+    fn a_look_that_is_due_goes_with_its_actor_and_costs_until_then() {
+        use funga_stroma_core::account::cost::TIMER;
+        let (_host, m) = test_host_and_mod(1 << 20, 20_000, true);
+        let (before, soon) = (m.account().host(), m.sys.rt.now().0 + 1_000_000_000);
+        let looks = |n: usize| {
+            assert_eq!(m.wakes.lock().due.len(), n);
+            m.account().host() - before
+        };
+        m.wake_actors_at(soon, 1, 0..10);
+        m.wake_actors_at(soon, 2, 0..10);
+        m.wake_actors_at(soon, 2, 0..10);
+        assert_eq!(looks(20), TIMER + 20 * WAKE_COST);
+        m.forget_looks(Some(3));
+        assert_eq!(looks(18), TIMER + 18 * WAKE_COST);
+        // More than there is memory for: nothing of it is kept.
+        m.wake_actors_at(soon, 3, 0..1_000);
+        assert_eq!(looks(18), TIMER + 18 * WAKE_COST);
+        m.forget_looks(None);
+        assert_eq!(looks(0), TIMER);
+    }
+
+    #[test]
+    fn a_kill_that_takes_a_restart_away_between_two_instances_leaves_one_in_its_place() {
+        let (host, m) = test_host_and_mod(1 << 20, 0, false);
+        let waits = || {
+            m.controls
+                .lock()
+                .iter()
+                .filter(|c| matches!(c, Control::RestartAfterKill { .. }))
+                .count()
+        };
+        // The driver has left its wait for this restart, and there is no instance.
+        m.set_status(ModStatus::Restarting);
+        host.restart(&m, "asked");
+        host.kill(&m);
+        host.kill(&m);
+        assert_eq!(m.controls.lock().len(), 1);
+        assert_eq!(waits(), 1);
+        // If the driver sees the kill itself, that is all of it.
+        assert!(m.take_kill());
+        assert_eq!(waits(), 0);
+        // Nobody waits for a module that has failed: there the kill is the last word.
+        m.set_status(ModStatus::Failed("so".into()));
+        host.restart(&m, "asked");
+        host.kill(&m);
+        assert!(m.controls.lock().is_empty());
+    }
+
+    #[test]
+    fn what_one_instance_did_not_heed_is_not_held_against_the_next() {
+        let (_, m) = test_host_and_mod(1 << 20, 0, false);
+        m.begin_instance().expect("starts");
+        let first = m.ctl.instance.load(Ordering::SeqCst);
+        m.live.lock().in_call = false;
+        m.begin_instance().expect("starts again");
+        // Somebody measured how long the first one took, and says so only now.
+        m.ctl.unheeded.store(first, Ordering::SeqCst);
+        assert!(!m.ctl.must_end());
+        m.ctl.unheeded.store(first + 1, Ordering::SeqCst);
+        assert!(m.ctl.must_end());
+    }
+
+    #[test]
+    fn a_kill_interrupts_again_when_the_first_time_met_nobody() {
+        let rt = funga_stroma::Runtime::builder().native_workers(1).build();
+        let (host, m) = host_and_mod_on(&rt, 10_000, 8_000, true);
+        m.live.lock().in_call = true;
+        let (calls, w) = (Arc::new(AtomicU64::new(0)), Arc::downgrade(&m));
+        let n = calls.clone();
+        *m.interrupt_fn.lock() = Some(Arc::new(move || {
+            // The third one meets the guest.
+            if n.fetch_add(1, Ordering::SeqCst) == 2
+                && let Some(m) = w.upgrade()
+            {
+                m.take_kill();
+            }
+        }));
+        host.kill(&m);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while m.ctl.kill.load(Ordering::SeqCst) || m.insisting.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < end, "nobody interrupted it again");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "and nobody does after that");
+        rt.shutdown();
     }
 
     #[test]
@@ -7939,21 +8947,22 @@ mod sandbox_unit_tests {
     fn fired_named_timer_keys_is_bounded_and_deduplicated() {
         let (_host, m) = test_host_and_mod(10_000_000, 10_000_000, true);
         let cap = m.caps.max_named_timers;
-        {
-            let mut fired = m.fired_named_timer_keys.lock();
-            for i in 0..(cap * 3) {
+        let before = m.account().host();
+        for i in 0..cap * 3 {
+            for _ in 0..2 {
+                // As a timer that fires: its key was charged with it.
                 let key = format!("t-{i}");
-                if !fired.iter().any(|k| k == &key) {
-                    while fired.len() >= cap {
-                        fired.pop_front();
-                    }
-                    fired.push_back(key);
-                }
+                m.budget.reserve(&m, key.len() as i64).expect("room");
+                let kept = m.note_fired(&key);
+                m.budget.release(&m, key.len() as i64 - kept);
             }
         }
-        assert!(m.fired_named_timer_keys.lock().len() <= cap);
+        let bytes = |keys: &mut dyn Iterator<Item = &String>| keys.map(|k| k.len() as i64).sum::<i64>();
+        let kept = bytes(&mut m.fired_named_timer_keys.lock().iter());
+        assert_eq!(m.account().host() - before, kept);
         let taken = m.take_timer_sync().expect("timer sync");
         assert_eq!(taken.1.len(), cap);
+        assert_eq!(m.account().host(), before);
         assert!(m.fired_named_timer_keys.lock().is_empty());
     }
 
@@ -8047,7 +9056,7 @@ mod sandbox_unit_tests {
             range: Default::default(),
         });
         st.apply_outbox(ow.finish(), EntryContext::Init).expect("init outbox");
-        st.commit_init_turn();
+        st.commit_init_turn().expect("what the setup wrote");
         st.in_init = false;
 
         let (fl_opt, _sl_opt, _replaced) = st.window_listeners(1);
