@@ -8,7 +8,7 @@ pub mod following;
 use funga_trametes::{Disk, LockGuard, StdDisk};
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,15 @@ pub enum Crash {
 #[derive(Clone, Default)]
 pub struct SimDisk(Arc<Mutex<State>>);
 
+/// The path without a drive: `/h` is absolute here, and Windows makes `D:\h` of it.
+fn driveless(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|c| !matches!(c, Component::Prefix(_)))
+        .collect()
+}
+
 fn split(path: &Path) -> (PathBuf, String) {
+    let path = driveless(path);
     (
         path.parent().unwrap_or(Path::new("/")).to_path_buf(),
         path.file_name()
@@ -183,7 +191,7 @@ impl SimDisk {
     pub fn plant(&self, path: &Path, bytes: &[u8]) {
         let mut st = self.0.lock().unwrap();
         let mut d = PathBuf::from("/");
-        for c in path.parent().unwrap().components().skip(1) {
+        for c in driveless(path).parent().unwrap().components().skip(1) {
             let name = c.as_os_str().to_string_lossy().into_owned();
             let child = d.join(&name);
             st.live.get_mut(&d).unwrap().insert(name.clone(), Node::Dir);
@@ -333,6 +341,7 @@ impl Disk for SimDisk {
     fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
         self.op(
             |st| {
+                let path = &driveless(path);
                 if st.live.get(path).is_some_and(|e| !e.is_empty()) {
                     return Err(Error::new(ErrorKind::DirectoryNotEmpty, "not empty"));
                 }
@@ -361,8 +370,8 @@ impl Disk for SimDisk {
                     Some(Node::File(_)) => Err(Error::new(ErrorKind::AlreadyExists, "a file")),
                     None => {
                         entries.insert(name, Node::Dir);
-                        st.live.insert(path.to_path_buf(), BTreeMap::new());
-                        st.durable.entry(path.to_path_buf()).or_default();
+                        st.live.insert(driveless(path), BTreeMap::new());
+                        st.durable.entry(driveless(path)).or_default();
                         Ok(true)
                     }
                 }
@@ -374,12 +383,13 @@ impl Disk for SimDisk {
     fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
         self.op(
             |st| {
+                let path = driveless(path);
                 let entries = st
                     .live
-                    .get(path)
+                    .get(&path)
                     .cloned()
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no dir"))?;
-                st.durable.insert(path.to_path_buf(), entries);
+                st.durable.insert(path, entries);
                 st.syncs += 1;
                 Ok(())
             },
@@ -391,7 +401,7 @@ impl Disk for SimDisk {
         self.op(
             |st| {
                 st.live
-                    .get(dir)
+                    .get(&driveless(dir))
                     .map(|e| e.keys().cloned().collect())
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no dir"))
             },

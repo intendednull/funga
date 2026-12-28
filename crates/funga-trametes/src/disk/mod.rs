@@ -7,7 +7,7 @@ pub use home::{DiskError, Home, Truncation};
 pub(crate) use home::{create_dirs, file_name, key_of, sync_names};
 
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A held lock on a home; dropping it releases the lock.
 pub type LockGuard = Box<dyn Send + Sync>;
@@ -134,7 +134,7 @@ impl Disk for StdDisk {
 
 impl StdDisk {
     fn lock_file(&self, path: &Path, holder: &str) -> std::io::Result<Result<Held, String>> {
-        let mut f = std::fs::OpenOptions::new()
+        let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
@@ -143,13 +143,17 @@ impl StdDisk {
         match f.try_lock() {
             Ok(()) => {
                 let mut held = Held(f);
-                held.0.set_len(0)?;
-                held.0.write_all(holder.as_bytes())?;
+                if cfg!(windows) {
+                    std::fs::write(holder_file(path), holder)?;
+                } else {
+                    // Not through a second open file: some systems give the lock up when that one is closed.
+                    held.0.set_len(0)?;
+                    held.0.write_all(holder.as_bytes())?;
+                }
                 Ok(Ok(held))
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                let mut text = String::new();
-                let _ = f.read_to_string(&mut text);
+                let text = std::fs::read_to_string(holder_file(path)).unwrap_or_default();
                 let text = text.trim();
                 Ok(Err(if text.is_empty() {
                     "another process".to_owned()
@@ -160,6 +164,16 @@ impl StdDisk {
             Err(std::fs::TryLockError::Error(e)) => Err(e),
         }
     }
+}
+
+/// Where the name of who holds the lock at `path` is written: into the locked file itself, or on Windows, where nobody
+/// else can read that one, into `<path>.holder`.
+fn holder_file(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    if cfg!(windows) {
+        name.push(".holder");
+    }
+    name.into()
 }
 
 /// A locked file. The lock belongs to the open file and not to this process: a program that is being started
@@ -199,5 +213,6 @@ mod tests {
         assert!(StdDisk.try_lock(&path, "three").unwrap().is_err());
         drop(again);
         std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(holder_file(&path));
     }
 }

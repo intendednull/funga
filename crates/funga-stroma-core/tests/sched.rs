@@ -631,13 +631,14 @@ fn targeted_wake_preempt_only_bumps_victim() {
         }
     }
 
+    // Counted before the end: a shutdown preempts every module that still runs, through all hooks.
+    let d_heavy = hits_heavy.load(Ordering::Acquire).saturating_sub(heavy_before);
+    let d_light = hits_light.load(Ordering::Acquire).saturating_sub(light_before);
+    let global = hits_global.load(Ordering::Acquire);
     stop.store(true, Ordering::Release);
     idle_sig.trigger();
     s.shutdown();
 
-    let d_heavy = hits_heavy.load(Ordering::Acquire).saturating_sub(heavy_before);
-    let d_light = hits_light.load(Ordering::Acquire).saturating_sub(light_before);
-    let global = hits_global.load(Ordering::Acquire);
     eprintln!("targeted_wake_preempt: heavy_hits={d_heavy}, light_hits={d_light}, global_hits={global}");
     assert!(
         d_heavy >= rounds / 2,

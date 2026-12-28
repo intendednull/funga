@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: "23 9 * * *"
   workflow_dispatch:
+    inputs:
+      only_others:
+        description: Only the tests on macOS and Windows
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +46,7 @@ jobs:
   # The same tests many times over: what races shows itself only sometimes.
   again:
     name: twenty rounds
+    if: ${{ !inputs.only_others }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -52,6 +58,7 @@ jobs:
   # Crash sweeps of the chat modules across many seeds.
   chat-sweeps:
     name: chat crash sweeps
+    if: ${{ !inputs.only_others }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -69,6 +76,7 @@ jobs:
 
   faults:
     name: stepped faults
+    if: ${{ !inputs.only_others }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

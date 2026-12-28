@@ -83,7 +83,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 A WebAssembly module has the store's messages, the versions, and the plugins that save states. The host has the store.
 
 A directory belongs to one process at a time. In it are `lock`, `journal`, `records/` with a file for each record, and `logs/`
-with a directory for each log. Every file but the lock begins with four letters and the number of its format.
+with a directory for each log. `lock` says who has the directory; on Windows, where nobody can read a locked file, `lock.holder`
+does. Every other file begins with four letters and the number of its format.
 
 Early development: any release may break, and nobody should depend on it yet.
 

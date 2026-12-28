@@ -263,11 +263,12 @@ fn a_failed_group_commit_is_reported_at_once() {
     disk.fail_at(disk.ops() + 1);
     rt.advance_by(Duration::from_millis(100), 1_000_000);
     let health = face.health.get().unwrap().unwrap_or_default();
+    let journal = std::path::absolute("/s/journal").unwrap();
     assert!(
         health
             .error
             .as_deref()
-            .is_some_and(|e| e.contains("could not sync /s/journal")),
+            .is_some_and(|e| e.contains(&format!("could not sync {}", journal.display()))),
         "{health:?}"
     );
     // Later ticks keep saying so while puts are refused.
