@@ -1,0 +1,34 @@
+[package]
+name = "funga-stroma-host"
+description = "Loads WebAssembly modules into a funga-stroma runtime: permissions, limits, swap and supervision."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Another engine than Wasmtime, for a host that runs in a browser. What an ordinary plugin can reach stays the same:
+# every hook asks for an `EngineCap`, which only the maker of the runtime gets.
+custom-engine = ["funga-stroma/host", "funga-stroma-core/browser-rt"]
+
+[dependencies]
+async-task.workspace = true
+funga-stroma.workspace = true
+funga-stroma-core.workspace = true
+funga-stroma-wire = { workspace = true, features = ["reader"] }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libc = "0.2"
+wasmtime.workspace = true
+
+[dev-dependencies]
+wasmparser.workspace = true
+wat.workspace = true
+
+[lints]
+workspace = true

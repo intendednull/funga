@@ -1,0 +1,25 @@
+error[E0277]: `funga_stroma::To<Ping>` cannot be stored inside a State: states hold plain data, never handles
+  --> tests/ui/state_with_btreemap_handle.rs:10:14
+   |
+10 |     targets: BTreeMap<String, To<Ping>>,
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot live inside a State (handles like `To<M>`, `Read<S>`, `Emit<E>`, `StateSlot<S>`, or `ActorRef` are forbidden in State)
+   |
+   = help: the trait `StateData` is not implemented for `funga_stroma::To<Ping>`
+   = note: store plain data or keys in State and wire handles directly through handler parameters or setup; a state is written out and read back for every handler, so what can only be moved in a message (`funga_stroma::MovedData`) has no place in it either
+   = help: the following other types implement trait `StateData`:
+             ()
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             (A,)
+             ActorFactsEntry
+             ActorFactsReq
+             ActorFactsState
+           and $N others
+   = note: required for `BTreeMap<String, funga_stroma::To<Ping>>` to implement `StateData`
+note: required by a bound in `_::__stroma_assert_state_data`
+  --> tests/ui/state_with_btreemap_handle.rs:8:10
+   |
+ 8 | #[derive(State, Clone)]
+   |          ^^^^^ required by this bound in `__stroma_assert_state_data`
+   = note: this error originates in the derive macro `State` (in Nightly builds, run with -Z macro-backtrace for more info)

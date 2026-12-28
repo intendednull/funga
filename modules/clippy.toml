@@ -1,0 +1,9 @@
+# Library code does not panic: what can fail returns an error. Tests are free to assert.
+disallowed-macros = [
+    { path = "core::assert", reason = "library code returns an error instead of asserting" },
+    { path = "core::assert_eq", reason = "library code returns an error instead of asserting" },
+    { path = "core::assert_ne", reason = "library code returns an error instead of asserting" },
+    { path = "std::assert", reason = "library code returns an error instead of asserting" },
+    { path = "std::assert_eq", reason = "library code returns an error instead of asserting" },
+    { path = "std::assert_ne", reason = "library code returns an error instead of asserting" },
+]

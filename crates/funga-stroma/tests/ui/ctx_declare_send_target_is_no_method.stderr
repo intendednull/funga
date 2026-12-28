@@ -1,0 +1,5 @@
+error[E0599]: no method named `declare_send_target` found for struct `funga_stroma::Ctx` in the current scope
+ --> tests/ui/ctx_declare_send_target_is_no_method.rs:9:9
+  |
+9 |     ctx.declare_send_target(&to);
+  |         ^^^^^^^^^^^^^^^^^^^ method not found in `funga_stroma::Ctx`

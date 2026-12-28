@@ -1,0 +1,23 @@
+[package]
+name = "module-tests"
+description = "The modules of modules/ in a host: run as plugins and as WebAssembly, and what a host does with modules."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+funga-stroma.workspace = true
+funga-stroma-core.workspace = true
+funga-stroma-host.workspace = true
+
+[dev-dependencies]
+example-clock = { path = "../../modules/clock" }
+example-make-call = { path = "../../modules/make-call" }
+example-read-state = { path = "../../modules/read-state" }
+example-use-timer = { path = "../../modules/use-timer" }
+example-watch-family = { path = "../../modules/watch-family" }
+
+[lints]
+workspace = true

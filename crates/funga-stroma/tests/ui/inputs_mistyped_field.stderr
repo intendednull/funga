@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+  --> tests/ui/inputs_mistyped_field.rs:27:24
+   |
+27 |                 scale: temp.read_only(),
+   |                        ^^^^^^^^^^^^^^^^ expected `Read<Scale>`, found `Read<Temp>`
+   |
+   = note: expected struct `funga_stroma::Read<Scale>`
+              found struct `funga_stroma::Read<Temp>`

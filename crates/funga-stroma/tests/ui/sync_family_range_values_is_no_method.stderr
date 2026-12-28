@@ -1,0 +1,17 @@
+error[E0599]: no method named `range_values` found for struct `FamilyRead<S>` in the current scope
+  --> tests/ui/sync_family_range_values_is_no_method.rs:13:20
+   |
+13 |     let rows = fam.range_values(..);
+   |                    ^^^^^^^^^^^^
+   |
+help: there is a method `range_values_rev` with a similar name, but with different arguments
+  --> src/handles.rs
+   |
+   |     pub fn range_values_rev<R: RangeBounds<S::Key>>(self, bounds: R, limit: usize) -> FamFut<Vec<(S::Key, S)>> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `entries` found for struct `funga_stroma::WatchFamily<Row>` in the current scope
+  --> tests/ui/sync_family_range_values_is_no_method.rs:18:16
+   |
+18 |     let _ = wf.entries();
+   |                ^^^^^^^ method not found in `funga_stroma::WatchFamily<Row>`

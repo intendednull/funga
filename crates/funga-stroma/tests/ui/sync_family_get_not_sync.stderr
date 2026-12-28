@@ -1,0 +1,10 @@
+error[E0308]: mismatched types
+  --> tests/ui/sync_family_get_not_sync.rs:13:29
+   |
+13 |     let v: Option<GetRow> = fam.get(m.0);
+   |            --------------   ^^^^^^^^^^^^ expected `Option<GetRow>`, found `FamFut<Option<GetRow>>`
+   |            |
+   |            expected due to this
+   |
+   = note: expected enum `Option<GetRow>`
+            found struct `FamFut<Option<GetRow>>`

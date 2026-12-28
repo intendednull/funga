@@ -1,0 +1,26 @@
+error[E0277]: `funga_stroma::Read<B>` cannot be used as the output state slot here (expected `StateSlot<B>`)
+  --> tests/ui/read_as_out.rs:20:34
+   |
+20 |         s.actor_to(double, (a,), b_read);
+   |           --------               ^^^^^^ output slot must be a writable `StateSlot<S>` passed by value, not a `Read<S>` or mismatched state kind
+   |           |
+   |           required by a bound introduced by this call
+   |
+   = help: the trait `OutSlotWire<StateSlot<B>>` is not implemented for `funga_stroma::Read<B>`
+   = note: pass the `StateSlot<S>` returned by `s.state::<S>(...)` / `s.state_with::<S>(...)` by value
+help: the following other types implement trait `OutSlotWire<Target>`
+  --> src/params.rs
+   |
+   | impl OutSlotWire<()> for () {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `()` implements `OutSlotWire<()>`
+...
+   | impl<S: StateKind> OutSlotWire<StateSlot<S>> for StateSlot<S> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `StateSlot<S>` implements `OutSlotWire<StateSlot<S>>`
+note: required by a bound in `Setup::actor_to`
+  --> src/plugin.rs
+   |
+   |     pub fn actor_to<M: 'static, W, WM, F, OW>(&mut self, f: F, wiring: W, out: OW) -> ActorRef
+   |            -------- required by a bound in this associated function
+...
+   |         OW: OutSlotWire<<F::Ret as Ret>::OutSlot>,
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Setup::actor_to`

@@ -1,0 +1,5 @@
+error: a state cannot hold what can only be moved: it is written out and read back for every handler. Keep the value beside the state, in the plugin's configuration, and a number for it in the state
+ --> tests/ui/state_that_says_moved.rs:6:5
+  |
+6 |     #[moved]
+  |     ^

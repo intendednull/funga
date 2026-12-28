@@ -1,0 +1,30 @@
+[package]
+name = "funga-stroma-wire"
+description = "The format in which a funga-stroma module says what it is, needs and offers, and its reader."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Reads and checks a module's declaration, for hosts.
+reader = ["dep:serde", "dep:serde_json", "dep:wasmparser"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+wasmparser = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+wasmparser.workspace = true
+wat.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "strict_decl_gate"
+required-features = ["reader"]

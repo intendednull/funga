@@ -1,0 +1,38 @@
+# Funga
+
+Crates for building applications out of actors, in Rust.
+
+The first of them is **Stroma**, a runtime and actor library. An application is a list of plugins. A plugin declares
+slots (states, messages, events) and wires small functions to them; the runtime owns the slots and runs the functions.
+What a handler writes and sends is held back until it returns, and dropped if it fails. The same code can run natively or
+as a WebAssembly module, and a runtime can be stepped by a test, with its own clock and a seed.
+
+**This is early.** Anything may change in any release, and nobody should depend on it yet.
+
+| Crate | What it is |
+|---|---|
+| [`funga-stroma`](crates/funga-stroma) | what applications, plugins and modules are written against |
+| [`funga-stroma-host`](crates/funga-stroma-host) | loads WebAssembly modules: permissions, limits, swap, supervision |
+| [`funga-stroma-core`](crates/funga-stroma-core) | the engine behind it: slots, scheduler, commits, the stepped runtime |
+| [`funga-stroma-macros`](crates/funga-stroma-macros) | the derives and `#[module]` |
+| [`funga-stroma-wire`](crates/funga-stroma-wire) | how a module says what it is, needs and offers |
+
+`modules/` holds small example modules that can also run as plugins of a native program; tests hold the two against each
+other. `apps/` holds applications that drive the libraries. The first is a relay server for a group chat, which passes frames
+on without looking into them. There is no client for it here yet:
+
+    cargo run -p chat-relay-server -- --listen 127.0.0.1:0
+
+## Checks
+
+`checks/` has one script for each job of the CI. They need Linux with Bash, Git and the Rust
+version of `rust-toolchain.toml`:
+
+    checks/lint.sh && checks/test.sh && checks/modules.sh
+
+## Licence
+
+Either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Code that came from others is listed
+in [THIRD-PARTY.md](THIRD-PARTY.md).
+
+Unless you say otherwise, any contribution that you hand in for inclusion is licensed the same way, without further terms.

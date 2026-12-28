@@ -1,0 +1,39 @@
+# Test and example modules. A workspace of its own, because a module is built with other settings than a program.
+[workspace]
+resolver = "3"
+members = ["clock", "make-call", "read-state", "use-timer", "watch-family"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+funga-stroma = { path = "../crates/funga-stroma" }
+
+# Library code does not panic: what can fail returns an error.
+[workspace.lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+disallowed_macros = "deny"
+fallible_impl_from = "deny"
+string_slice = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+# `strip = true` would also take the section in which a module says what it needs, and then no host loads it.
+strip = "debuginfo"
+
+# As Cargo builds a release when nobody says otherwise. A host has to load that too.
+[profile.ordinary]
+inherits = "release"
+opt-level = 3
+lto = false
+codegen-units = 16

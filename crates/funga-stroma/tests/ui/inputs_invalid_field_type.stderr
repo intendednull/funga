@@ -1,0 +1,57 @@
+error[E0277]: `In<Ping>` cannot be used as a field in a `#[derive(Inputs)]` bundle
+  --> tests/ui/inputs_invalid_field_type.rs:13:11
+   |
+13 |     ping: In<Ping>,
+   |           ^^ unsupported `Inputs` bundle field type
+   |
+   = help: the trait `BundleField` is not implemented for `In<Ping>`
+   = note: an `Inputs` bundle may contain `Watch<S>`, `Dep<S>`, `Opt<S>`, `Read<S>`, `To<M>`, `Emit<E>`, or nested `Inputs` bundles
+   = note: pass `In<M>`, `Batch<M>`, `Local<T>`, or `Ctx` as separate handler parameters outside the bundle
+   = help: the following other types implement trait `BundleField`:
+             BadBundle
+             FamilyRead<S>
+             FamilySlot<S>
+             GrantedInstancesDep<K>
+             LogRead<S>
+             LogSlot<S>
+             Opt<S>
+             OptWatch<S>
+           and $N others
+
+error[E0277]: `In<Ping>` cannot be used as a field in a `#[derive(Inputs)]` bundle
+  --> tests/ui/inputs_invalid_field_type.rs:10:10
+   |
+10 | #[derive(Inputs)]
+   |          ^^^^^^ unsupported `Inputs` bundle field type
+   |
+   = help: the trait `BundleField` is not implemented for `In<Ping>`
+   = note: an `Inputs` bundle may contain `Watch<S>`, `Dep<S>`, `Opt<S>`, `Read<S>`, `To<M>`, `Emit<E>`, or nested `Inputs` bundles
+   = note: pass `In<M>`, `Batch<M>`, `Local<T>`, or `Ctx` as separate handler parameters outside the bundle
+   = help: the following other types implement trait `BundleField`:
+             BadBundle
+             FamilyRead<S>
+             FamilySlot<S>
+             GrantedInstancesDep<K>
+             LogRead<S>
+             LogSlot<S>
+             Opt<S>
+             OptWatch<S>
+           and $N others
+   = note: this error originates in the derive macro `Inputs` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: could not combine trigger modes across `#[derive(Inputs)]` fields
+  --> tests/ui/inputs_invalid_field_type.rs:10:10
+   |
+10 | #[derive(Inputs)]
+   |          ^^^^^^ check earlier field error — every `Inputs` field must be `Watch<S>`, `Dep<S>`, `Opt<S>`, `Read<S>`, `To<M>`, `Emit<E>`, or a nested `Inputs` bundle
+   |
+   = help: the trait `funga_stroma::params::CombineBundleMode<<In<Ping> as BundleField>::FieldMode>` is not implemented for `funga_stroma::params::StateTrigger`
+help: `funga_stroma::params::StateTrigger` implements trait `funga_stroma::params::CombineBundleMode<Rhs>`
+  --> src/params.rs
+   |
+   | impl CombineBundleMode<Passive> for StateTrigger {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `funga_stroma::params::CombineBundleMode<funga_stroma::params::Passive>`
+...
+   | impl CombineBundleMode<StateTrigger> for StateTrigger {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `funga_stroma::params::CombineBundleMode<funga_stroma::params::StateTrigger>`
+   = note: this error originates in the derive macro `Inputs` (in Nightly builds, run with -Z macro-backtrace for more info)

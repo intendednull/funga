@@ -1,0 +1,20 @@
+error[E0277]: `FamilySlot<Card>` cannot be placed in a `#[derive(Face)]` struct
+ --> tests/ui/face_with_writable_family.rs:9:12
+  |
+9 |     cards: FamilySlot<Card>,
+  |            ^^^^^^^^^^^^^^^^ unsupported `Face` field type (writable collection handles are private to their declaring plugin)
+  |
+  = help: the trait `FaceField` is not implemented for `FamilySlot<Card>`
+  = note: a `Face` exposes read/call/subscribe capabilities (`Read<S>`, `To<M>`, `EventRead<E>`, `FamilyRead<S>`, `ToFamily<M>`, or `LogRead<S>`)
+  = note: if this field is `FamilySlot<S>` or `LogSlot<S>`, expose `slot.read_only()` (`FamilyRead<S>` / `LogRead<S>`) instead and accept commands via `To<Cmd>`
+  = note: if this field is a nested `Face`, flatten only the needed read/call handles directly into this `Face`
+  = note: if this field is optional (`Option<...>`), use a no-op actor or a separate `Face` instead
+  = help: the following other types implement trait `FaceField`:
+            EventRead<E>
+            FamilyRead<S>
+            LogRead<S>
+            StateSlot<S>
+            ToFamily<M>
+            funga_stroma::Emit<E>
+            funga_stroma::Read<S>
+            funga_stroma::To<M>

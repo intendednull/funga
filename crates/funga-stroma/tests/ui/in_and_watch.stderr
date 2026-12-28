@@ -1,0 +1,29 @@
+error[E0277]: `fn(In<Inc>, funga_stroma::Watch<Count>) {bad_handler}` is not a valid actor handler function
+  --> tests/ui/in_and_watch.rs:16:17
+   |
+16 |         s.actor(bad_handler, (inc, c));
+   |           ----- ^^^^^^^^^^^ cannot be registered as an actor handler
+   |           |
+   |           required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_>` is not implemented for fn item `fn(In<Inc>, funga_stroma::Watch<Count>) {bad_handler}`
+   = note: pass a `fn` or `async fn` taking either one `In<M>`/`Batch<M>` or one-or-more `Watch<S>` parameters (or a `#[derive(Inputs)]` bundle), never mixing `In`/`Batch` with `Watch`
+   = note: allowed non-triggering parameters: `Dep<S>`, `Opt<S>`, `To<M>`, `Emit<E>`, `Read<S>`, `Local<T>`, `Ctx`; allowed returns: `()`, `Out<S>`, `Reply<R>`, `(Out<S>, Reply<R>)`, `Option<...>`, `Result<..., E>`
+note: required by a bound in `Setup::actor`
+  --> src/plugin.rs
+   |
+   |     pub fn actor<M: 'static, W, WM, F>(&mut self, f: F, wiring: W) -> ActorRef
+   |            ----- required by a bound in this associated function
+   |     where
+   |         F: Handler<M>,
+   |            ^^^^^^^^^^ required by this bound in `Setup::actor`
+
+error[E0277]: `fn(In<Inc>, funga_stroma::Watch<Count>) {bad_handler}` is not a valid actor handler function
+  --> tests/ui/in_and_watch.rs:16:9
+   |
+16 |         s.actor(bad_handler, (inc, c));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot be registered as an actor handler
+   |
+   = help: the trait `Handler<_>` is not implemented for fn item `fn(In<Inc>, funga_stroma::Watch<Count>) {bad_handler}`
+   = note: pass a `fn` or `async fn` taking either one `In<M>`/`Batch<M>` or one-or-more `Watch<S>` parameters (or a `#[derive(Inputs)]` bundle), never mixing `In`/`Batch` with `Watch`
+   = note: allowed non-triggering parameters: `Dep<S>`, `Opt<S>`, `To<M>`, `Emit<E>`, `Read<S>`, `Local<T>`, `Ctx`; allowed returns: `()`, `Out<S>`, `Reply<R>`, `(Out<S>, Reply<R>)`, `Option<...>`, `Result<..., E>`

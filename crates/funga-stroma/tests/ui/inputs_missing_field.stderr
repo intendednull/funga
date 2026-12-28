@@ -1,0 +1,5 @@
+error[E0063]: missing field `scale` in initializer of `ReadingInputsWiring`
+  --> tests/ui/inputs_missing_field.rs:23:29
+   |
+23 |         s.actor(on_reading, ReadingInputsWiring { temp: temp.read_only() });
+   |                             ^^^^^^^^^^^^^^^^^^^ missing `scale`
