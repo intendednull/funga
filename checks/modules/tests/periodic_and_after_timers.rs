@@ -221,7 +221,7 @@ fn setup_every_commits_periodically_and_uncommitted_periodic_waits_fail() {
                         let n = st.ticks;
                         let _ = fam.put(format!("n{n}"), NatPeriodicWorkItem { tick: n });
                         let _ = ev.emit(NatPeriodicWorkEv { tick: n });
-                        let _ = p.tell(PeriodicWorkPing { tick: n });
+                        let _ = p.try_send(PeriodicWorkPing { tick: n });
                     },
                     (work_fam, work_ev, ping_slot),
                 )
@@ -235,7 +235,7 @@ fn setup_every_commits_periodically_and_uncommitted_periodic_waits_fail() {
             s.actor(
                 |_m: In<NatBadMsgLoop>, fam: FamilySlot<BadLoopItem>, p: To<PeriodicWorkPing>| async move {
                     let _ = fam.put("bad".to_string(), BadLoopItem { tick: 777 });
-                    let _ = p.tell(PeriodicWorkPing { tick: 777 });
+                    let _ = p.try_send(PeriodicWorkPing { tick: 777 });
                     funga_stroma::sleep_periodic(Duration::from_millis(50)).await?;
                     Ok::<Reply<Result<(), CallError>>, CallError>(Reply(Ok(())))
                 },
@@ -261,7 +261,7 @@ fn setup_every_commits_periodically_and_uncommitted_periodic_waits_fail() {
                         if w.0 == 0 {
                             return Ok::<(), CallError>(());
                         }
-                        let _ = p.tell(PeriodicWorkPing { tick: 888 });
+                        let _ = p.try_send(PeriodicWorkPing { tick: 888 });
                         let _ = ev.emit(NatPeriodicWorkEv { tick: 888 });
                         if let Err(e) = funga_stroma::sleep_periodic(Duration::from_millis(50)).await {
                             *we.lock() = Some(e.to_string());
@@ -609,7 +609,7 @@ fn oneshot_sleep_with_staged_writes_fails_while_after_and_asks_work() {
             s.group(st).on(bad_group, on_bad_group).finish();
             s.actor(
                 |_m: In<BadMsgSleep>, sink: To<HostileSinkMsg>| async move {
-                    sink.tell(HostileSinkMsg(9999))?;
+                    sink.try_send(HostileSinkMsg(9999))?;
                     funga_stroma::sleep(Duration::from_millis(10)).await?;
                     Ok::<_, CallError>(Reply(()))
                 },
@@ -639,7 +639,7 @@ fn oneshot_sleep_with_staged_writes_fails_while_after_and_asks_work() {
             );
             s.actor(
                 |m: In<SendAskAsk>, sink: To<HostileSinkMsg>, hold: To<HostileHoldReq>| async move {
-                    sink.tell(HostileSinkMsg(7000))?;
+                    sink.try_send(HostileSinkMsg(7000))?;
                     let mut sum = 0u64;
                     for i in 0..m.0 {
                         sum += hold.ask(HostileHoldReq(u64::from(i))).await?;
@@ -742,7 +742,7 @@ fn oneshot_sleep_with_staged_writes_fails_while_after_and_asks_work() {
             );
             s.actor(
                 |m: In<SlowAskLoop>, sink: To<HostileSinkMsg>, sh: To<SlowHold>| async move {
-                    sink.tell(HostileSinkMsg(7002))?;
+                    sink.try_send(HostileSinkMsg(7002))?;
                     let mut sum = 0u64;
                     for i in 0..m.0 {
                         sum += sh.ask(SlowHold(u64::from(i))).await?;

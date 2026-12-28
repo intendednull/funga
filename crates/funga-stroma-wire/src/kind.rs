@@ -250,6 +250,44 @@ impl<
     }
 }
 
+/// A request mailbox has `places` entries and `bytes` bytes of encoded payload.
+/// Every entry gets the same share. No payload buffers are allocated at setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Queue {
+    pub places: usize,
+    pub bytes: usize,
+}
+impl Queue {
+    /// 64 messages of up to 8 MiB each. Large streams should set their own limits.
+    pub const DEFAULT: Self = Self {
+        places: 64,
+        bytes: 64 * (8 << 20),
+    };
+
+    /// Maximum encoded size of one message. Setup rejects a zero result.
+    pub const fn per_message(self) -> usize {
+        match self.bytes.checked_div(self.places) {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
+    /// Validate before publishing a slot or allowing any reservations.
+    pub fn validate(self) -> Result<(), String> {
+        if self.per_message() == 0 || self.places > usize::MAX / 100 {
+            return Err(format!(
+                "invalid queue ({self:?}): allow at least one place and one byte per place"
+            ));
+        }
+        Ok(())
+    }
+}
+impl Default for Queue {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Shape markers.
 pub struct StateShape;
 pub struct EventShape;
@@ -304,6 +342,8 @@ macro_rules! define_kinds {
         pub trait EventKind: Kind<Shape = $crate::EventShape> {}
         pub trait RequestKind: Kind<Shape = $crate::RequestShape> {
             type Reply: Send + 'static;
+            /// Mailbox limits unless the receiver overrides them at setup.
+            const QUEUE: $crate::Queue = $crate::Queue::DEFAULT;
         }
 
         /// The runtime chooses which backing types it can serve.

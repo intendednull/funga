@@ -175,7 +175,7 @@ impl SteppedHostHarness {
     }
 
     pub fn refresh_facts(&self) {
-        let _ = self.sup_cmd.tell(SupervisionCmd::Tick);
+        let _ = self.sup_cmd.try_send(SupervisionCmd::Tick);
         let _ = self.rt.block_on(self.slot_facts_req.ask(SlotFactsReq));
         let _ = self.rt.block_on(self.actor_facts_req.ask(ActorFactsReq));
         self.settle();

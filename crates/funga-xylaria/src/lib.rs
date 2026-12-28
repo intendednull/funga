@@ -568,7 +568,7 @@ async fn supervise(
     let mut say = async |what: Output| {
         seq += 1;
         deliver
-            .send_async(ProcessEvent {
+            .send(ProcessEvent {
                 name: name.clone(),
                 seq,
                 what,
@@ -586,7 +586,7 @@ async fn supervise(
             .is_ok()
         {
             let _ = ended
-                .send_async(Ended {
+                .send(Ended {
                     name: name.clone(),
                     exit: None,
                 })
@@ -617,7 +617,7 @@ async fn supervise(
             );
             if say(Output::SpawnFailed(why)).await.is_ok() {
                 let _ = ended
-                    .send_async(Ended {
+                    .send(Ended {
                         name: name.clone(),
                         exit: None,
                     })
@@ -659,7 +659,7 @@ async fn supervise(
         drop(escort);
         if say(Output::Exited(exit)).await.is_ok() {
             let _ = ended
-                .send_async(Ended {
+                .send(Ended {
                     name: name.clone(),
                     exit: Some(exit),
                 })

@@ -299,7 +299,7 @@ pub enum StagedFamilyOp {
 }
 
 /// Staged one-way send/emit inside a `WriteTxn`:
-/// holds a `MailPermit` (for `To::tell`) so dropping on abort/panic/trap
+/// holds a `MailPermit` (for `To::try_send`) so dropping on abort/panic/trap
 /// releases the target mailbox reservation automatically; commit failures (e.g. target gone
 /// between send and commit) return `Err` and are counted and logged against the sender.
 pub struct DeferredSend {
@@ -3927,7 +3927,7 @@ impl System {
                 self.forward_core_log(
                     "native",
                     &format!(
-                        "`{}` sent to `{}`, was answered Full and {what_it_did}: a handler never waits for a place, `send_async` included. Decline the input (`send_or_decline`, \
+                        "`{}` sent to `{}`, was answered Full and {what_it_did}: a handler never waits for a place. Decline the input (`send_or_decline`, \
                          `Setup::forward`), or keep the message and send it later",
                         pair.0, pair.1
                     ),
@@ -4506,6 +4506,9 @@ impl System {
             return;
         };
         self.attach_request(core, &mb);
+        if T::MOVED {
+            return;
+        }
         *core.erased.lock() = Some(Arc::new(Erased::Req(Arc::new(ReqBridge::<T>::new(
             mb,
             Arc::downgrade(core),
@@ -5172,6 +5175,7 @@ impl System {
     where
         T::Reply: Codec,
     {
+        T::QUEUE.validate()?;
         self.check_kind_shape_fp(kind, ns, T::KIND_FP)?;
         let kb = key.encode_key();
         if let Some(c) = self.lookup_ns(kind, ns, &kb) {
@@ -5198,7 +5202,7 @@ impl System {
             true,
             false,
             move |_, _, _, _| {
-                let mb = Mailbox::<T, T::Reply>::new(DEFAULT_MAILBOX, Overload::TellSender, l);
+                let mb = Mailbox::<T, T::Reply>::bounded(T::QUEUE, Overload::TellSender, l);
                 mb.set_reserve_share_pct(share);
                 mb.set_reserve_total_share_pct(total_share);
                 Box::new(mb)
@@ -5308,18 +5312,20 @@ impl System {
         Ok(core)
     }
 
+    /// Declare the receiver's limits. Only a vacant import may adopt different limits.
     pub fn declare_request_core<T: RequestKind + Codec>(
         &self,
         owner: ScopeId,
         vis: Visibility,
         ns: &[u8],
         key: T::Key,
-        cap: usize,
+        queue: funga_stroma_wire::Queue,
         ov: Overload,
     ) -> Result<Arc<SlotCore>, String>
     where
         T::Reply: Codec,
     {
+        queue.validate()?;
         if vis == Visibility::Exported {
             self.check_kind_shape_fp(T::NAME, ns, T::KIND_FP)?;
         }
@@ -5339,7 +5345,7 @@ impl System {
             false,
             false,
             move |_, _, _, _| {
-                let mb = Mailbox::<T, T::Reply>::new(cap, ov, l);
+                let mb = Mailbox::<T, T::Reply>::bounded(queue, ov, l);
                 mb.set_reserve_share_pct(share);
                 mb.set_reserve_total_share_pct(total_share);
                 Box::new(mb)
@@ -5352,10 +5358,20 @@ impl System {
         if let Err((existing, incoming)) = core.check_or_set_shape_fp(T::KIND_FP) {
             return Err(Self::format_shape_fp_mismatch(T::NAME, existing, incoming));
         }
+        if T::MOVED && !core.chan.is::<Arc<Mailbox<T, T::Reply>>>() {
+            return Err(format!(
+                "{} carries moved fields and needs a typed native slot",
+                T::NAME
+            ));
+        }
         if let Some(mb) = core.chan.downcast_ref::<Arc<Mailbox<T, T::Reply>>>().cloned() {
             // Also for a slot that was made in another way.
             self.attach_request(&core, &mb);
         }
+        // Decide under the same queue lock used by senders, before transferring ownership.
+        core.mail()
+            .ok_or_else(|| format!("missing request queue for {}", T::NAME))?
+            .declare(queue, core.placeholder.load(Ordering::Acquire))?;
         if !created && core.placeholder.swap(false, Ordering::AcqRel) {
             self.adopt(&core, owner, vis);
             if matches!(core.status(), Status::Failed(_)) {
@@ -6458,6 +6474,9 @@ impl System {
     where
         T::Reply: Codec,
     {
+        if T::MOVED {
+            return;
+        }
         self.bridges.lock().insert(
             T::NAME.into(),
             (
@@ -6621,7 +6640,11 @@ impl System {
                     }
                     "event" => Box::new(EventChan::<Bytes>::new()),
                     _ => {
-                        let mb = Mailbox::<Bytes, Bytes>::new(DEFAULT_MAILBOX, Overload::TellSender, l);
+                        let mb = Mailbox::<Bytes, Bytes>::bounded(
+                            funga_stroma_wire::Queue::DEFAULT,
+                            Overload::TellSender,
+                            l,
+                        );
                         mb.set_reserve_share_pct(share);
                         mb.set_reserve_total_share_pct(total_share);
                         Box::new(mb)

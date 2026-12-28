@@ -78,7 +78,7 @@ async fn on_do(
     })?;
     st.0 = n;
     rows.put(n, Row(n))?;
-    note.send(Note(format!("sent by {n}")))?;
+    note.try_send(Note(format!("sent by {n}")))?;
     match how {
         How::Ends => {}
         How::Fails => return Err(HandlerErr::Text("on purpose".into())),
@@ -95,7 +95,7 @@ async fn on_do(
                     matches!(&refused, Err(CallError::Refused(r)) if r.reason == funga_stroma::RefusalReason::NotOwner)
                 ));
                 said.lock()
-                    .push(format!("send: {:?}", note.send(Note("sent in the commit".into()))));
+                    .push(format!("send: {:?}", note.try_send(Note("sent in the commit".into()))));
             })?;
         }
         How::Nests => {
@@ -229,7 +229,7 @@ fn a_crash_at_any_wait_drops_it() {
 fn a_handler_that_is_stopped_before_its_commit_drops_it() {
     let rig = Rig::stepped();
     let todo = rig.face.todo;
-    let asked = rig.rt.block_on(async move { todo.send(Do(How::Waits)) }).unwrap();
+    let asked = rig.rt.block_on(async move { todo.try_send(Do(How::Waits)) }).unwrap();
     assert_eq!(asked, Ok(()));
     let _ = rig.rt.run_until_settled(10_000);
     assert_eq!(
@@ -248,10 +248,10 @@ fn a_decline_drops_it_and_the_run_that_succeeds_says_it_once() {
     let rig = Rig::stepped();
     let (full, todo) = (rig.face.full, rig.face.todo);
     rig.rt
-        .block_on(async move { while full.send(Unserved).is_ok() {} })
+        .block_on(async move { while full.try_send(Unserved).is_ok() {} })
         .unwrap();
     rig.rt
-        .block_on(async move { todo.send(Do(How::Declines)) })
+        .block_on(async move { todo.try_send(Do(How::Declines)) })
         .unwrap()
         .unwrap();
     assert_eq!(rig.said(), Vec::<String>::new());
@@ -476,7 +476,7 @@ fn what_is_said_is_what_was_committed() {
         let how = if n % 3 == 0 { How::Fails } else { How::Ends };
         rig.rt
             .block_on(async move {
-                while todo.send(Do(how)) == Err(CallError::Full) {
+                while todo.try_send(Do(how)) == Err(CallError::Full) {
                     funga_stroma::sleep(Duration::from_micros(200)).await.unwrap();
                 }
             })

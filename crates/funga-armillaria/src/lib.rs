@@ -278,10 +278,16 @@ pub struct Connection {
     pub admitted: bool,
 }
 
+// Allow the transport's largest default message plus its connection id and framing.
+const FRAME_QUEUE: funga_stroma::Queue = funga_stroma::Queue {
+    places: 64,
+    bytes: (DEFAULT_MAX_MESSAGE_SIZE + 64).saturating_mul(64),
+};
+
 /// A frame that arrived on a connection. The consumer declares the slot, one per connection
 /// keyed by its id; the transport sends.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "transport/Inbound@2", key = u64, reply = ())]
+#[message(name = "transport/Inbound@2", key = u64, reply = (), queue = FRAME_QUEUE)]
 pub struct Inbound {
     pub conn: ConnId,
     pub frame: Frame,
@@ -290,7 +296,7 @@ pub struct Inbound {
 /// What a consumer asks of one connection. Requests to one connection are carried out in order,
 /// except [`Outbound::Terminate`] which cuts the socket immediately.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "transport/Outbound@3", key = u64, reply = ())]
+#[message(name = "transport/Outbound@3", key = u64, reply = (), queue = FRAME_QUEUE)]
 pub enum Outbound {
     Frame(Frame),
     /// End the connection after everything sent before it, using a wire-safe [`CloseKind`].

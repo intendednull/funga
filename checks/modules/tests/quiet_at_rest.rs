@@ -384,8 +384,8 @@ fn a_crash_is_counted_at_once() {
     let ((one, tell_one), (two, tell_two)) = (rig.load(&eng, "one"), rig.load(&eng, "two"));
     for n in 1..=2 {
         let gens = (one.m.instance_gen(), two.m.instance_gen());
-        tell_one.send(Do::Crash).unwrap();
-        tell_two.send(Do::Crash).unwrap();
+        tell_one.try_send(Do::Crash).unwrap();
+        tell_two.try_send(Do::Crash).unwrap();
         until("both crashes to be counted", || {
             rig.failures("one") >= n && rig.failures("two") >= n
         });
@@ -418,7 +418,7 @@ fn a_slow_call_is_seen_when_it_becomes_one() {
     let (m, tell) = rig.load(&eng, "one");
     for looked_at_early in [false, true] {
         rig.rests("before the call");
-        tell.send(Do::Spin).unwrap();
+        tell.try_send(Do::Spin).unwrap();
         if looked_at_early {
             // Triggering an early look while the call is young must still measure from the call's start.
             until("the call to begin", || m.m.health().in_call_since_ns != 0);

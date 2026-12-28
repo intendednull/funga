@@ -486,7 +486,7 @@ fn periodic_and_oneshot_timers_report_separately_in_stepped_settle() {
         )
         .expect("TimerPlugin");
 
-    let _ = kick_o.tell(KickOneShot);
+    let _ = kick_o.try_send(KickOneShot);
 
     let o0 = rt.run_until_settled(1_000);
     assert!(

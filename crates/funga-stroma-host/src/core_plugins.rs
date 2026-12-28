@@ -171,7 +171,7 @@ impl Plugin for TimePlugin {
         let sq_for_wake = sync_queued;
         let sf_for_wake = sync_send_failures.clone();
         spawn_notify_forwarder(&sys, scope, "time-clock-facts", ledger.notify(), move || {
-            if !sq_for_wake.swap(true, Ordering::AcqRel) && sync_tx.tell(SyncClockFacts).is_err() {
+            if !sq_for_wake.swap(true, Ordering::AcqRel) && sync_tx.try_send(SyncClockFacts).is_err() {
                 sq_for_wake.store(false, Ordering::Release);
                 sf_for_wake.fetch_add(1, Ordering::Relaxed);
             }
@@ -384,7 +384,7 @@ where
         while !readers.any() {
             changed.changed().await;
         }
-        match to.tell(tick.clone()) {
+        match to.try_send(tick.clone()) {
             Ok(()) | Err(CallError::Full | CallError::DroppedOldest | CallError::Superseded) => {}
             Err(_) => return,
         }
@@ -578,7 +578,7 @@ impl Plugin for LogPlugin {
         let sq_for_wake = sync_queued;
         let sf_for_wake = sync_send_failures.clone();
         spawn_notify_forwarder(&sys, scope, "log-drop-sync", ledger.notify.clone(), move || {
-            if !sq_for_wake.swap(true, Ordering::AcqRel) && sync_drops.tell(SyncLogDrops).is_err() {
+            if !sq_for_wake.swap(true, Ordering::AcqRel) && sync_drops.try_send(SyncLogDrops).is_err() {
                 sq_for_wake.store(false, Ordering::Release);
                 sf_for_wake.fetch_add(1, Ordering::Relaxed);
             }
@@ -737,7 +737,7 @@ impl Plugin for ModuleLoaderPlugin {
             "loader-binding-facts",
             host_arc.registry.binding_notify.clone(),
             move || {
-                if !sq_wake.swap(true, Ordering::AcqRel) && sync_bindings.tell(SyncBindingFacts).is_err() {
+                if !sq_wake.swap(true, Ordering::AcqRel) && sync_bindings.try_send(SyncBindingFacts).is_err() {
                     sq_wake.store(false, Ordering::Release);
                     sf_wake.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1206,15 +1206,15 @@ impl SupRuntime {
 
     fn write_modules(&self, to: &To<UpdateModuleFacts>, facts: ModuleFactsState) {
         self.work.writes.fetch_add(1, Ordering::Relaxed);
-        let _ = to.send(UpdateModuleFacts(facts));
+        let _ = to.try_send(UpdateModuleFacts(facts));
     }
     fn write_slots(&self, to: &To<UpdateSlotFacts>, facts: SlotFactsState) {
         self.work.writes.fetch_add(1, Ordering::Relaxed);
-        let _ = to.send(UpdateSlotFacts(facts));
+        let _ = to.try_send(UpdateSlotFacts(facts));
     }
     fn write_actors(&self, to: &To<UpdateActorFacts>, facts: ActorFactsState) {
         self.work.writes.fetch_add(1, Ordering::Relaxed);
-        let _ = to.send(UpdateActorFacts(facts));
+        let _ = to.try_send(UpdateActorFacts(facts));
     }
 
     /// After a command: all facts, whoever reads them.

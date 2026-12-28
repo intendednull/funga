@@ -336,7 +336,64 @@ fn gen_sort_decode_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
+// The outer message still satisfies the runtime's Codec bound. A moved field has no
+// wire representation, so measure ordinary fields and reject every byte crossing.
+fn moved_message(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let ident = &input.ident;
+    let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
+    let arm = |variant: TokenStream2, fields: &Fields| {
+        let mut patterns = Vec::new();
+        let mut sizes = Vec::new();
+        for (i, f) in fields.iter().enumerate() {
+            let var = format_ident!("__field_{i}");
+            let binding = if is_moved(f) {
+                quote!(_)
+            } else {
+                sizes.push(quote!(.checked_add(::funga_stroma::Codec::encoded_len(#var)?)?));
+                quote!(#var)
+            };
+            patterns.push(if let Some(name) = &f.ident {
+                quote!(#name: #binding)
+            } else {
+                binding
+            });
+        }
+        let pattern = match fields {
+            Fields::Named(_) => quote!({#(#patterns),*}),
+            Fields::Unnamed(_) => quote!((#(#patterns),*)),
+            Fields::Unit => quote!(),
+        };
+        quote!(#variant #pattern => Some(::core::mem::size_of::<Self>() #(#sizes)*))
+    };
+    let arms = match &input.data {
+        Data::Enum(data) => data
+            .variants
+            .iter()
+            .map(|v| {
+                let name = &v.ident;
+                arm(quote!(Self::#name), &v.fields)
+            })
+            .collect::<Vec<_>>(),
+        Data::Struct(data) => vec![arm(quote!(Self), &data.fields)],
+        Data::Union(_) => return Err(syn::Error::new(input.span(), "a union cannot carry moved fields")),
+    };
+    Ok(quote! {
+        impl #impl_g ::funga_stroma::Codec for #ident #ty_g #where_g {
+            const MOVED: bool = true;
+            const SHAPE_FP:u64 = ::funga_stroma::fp_tag(concat!("native:moved:",module_path!(),"::",stringify!(#ident)));
+            fn message_size(&self)->::core::option::Option<usize> {match self {#(#arms),*}}
+            fn encode(&self,_:&mut ::std::vec::Vec<u8>) {}
+            fn decode(_:&mut ::funga_stroma::Reader<'_>)->::core::result::Result<Self,::funga_stroma::DecodeError> {
+                Err(::funga_stroma::DecodeError("a moved message has no wire representation".into()))
+            }
+        }
+    })
+}
+
 fn gen_codec_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    if collect_fields(input).into_iter().any(is_moved) {
+        return moved_message(input);
+    }
     let ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
@@ -684,8 +741,25 @@ fn gen_state_data_impl(input: &DeriveInput, check_fields: bool) -> TokenStream2 
     let ident = &input.ident;
     let (_, ty_generics, _) = input.generics.split_for_impl();
     let mut generics_sd = input.generics.clone();
-    for param in generics_sd.type_params_mut() {
-        param.bounds.push(syn::parse_quote!(::funga_stroma::StateData));
+    if collect_fields(input).into_iter().any(is_moved) {
+        for f in collect_fields(input) {
+            let ty = &f.ty;
+            let bound = if is_moved(f) {
+                quote!(MovedData)
+            } else {
+                quote!(StateData)
+            };
+            if !input.generics.params.is_empty() {
+                generics_sd
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(#ty: ::funga_stroma::#bound));
+            }
+        }
+    } else {
+        for param in generics_sd.type_params_mut() {
+            param.bounds.push(syn::parse_quote!(::funga_stroma::StateData));
+        }
     }
     let (impl_g, _, where_g) = generics_sd.split_for_impl();
     let check_block = if check_fields {
@@ -841,6 +915,7 @@ struct KindAttrs {
     key: Option<Type>,
     reply: Option<Type>,
     backing: Option<Ident>,
+    queue: Option<syn::Expr>,
     manual_codec: bool,
 }
 
@@ -857,6 +932,8 @@ fn parse_kind_attrs(attrs: &[Attribute], attr_name: &str) -> syn::Result<KindAtt
                 out.key = Some(meta.value()?.parse()?);
             } else if meta.path.is_ident("reply") {
                 out.reply = Some(meta.value()?.parse()?);
+            } else if attr_name == "message" && meta.path.is_ident("queue") {
+                out.queue = Some(meta.value()?.parse()?);
             } else if meta.path.is_ident("backing") {
                 out.backing = Some(meta.value()?.parse()?);
             } else if meta.path.is_ident("manual_codec") {
@@ -994,6 +1071,7 @@ fn expand_message(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let name_expr = kind_name_expr(ident, &attrs.name);
     let key_ty: Type = attrs.key.unwrap_or_else(|| syn::parse_quote!(::funga_stroma::Key));
     let reply_ty: Type = attrs.reply.unwrap_or_else(|| syn::parse_quote!(()));
+    let queue = attrs.queue.map(|q| quote! { const QUEUE: ::funga_stroma::Queue = #q; });
     // Check every field of a Message is plain `StateData` before conferring `StateData`
     // (prevents smuggling handles into `State` via a `Message`-derived field).
     let sd_impl = if attrs.manual_codec {
@@ -1036,6 +1114,7 @@ fn expand_message(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
         impl #impl_g ::funga_stroma::RequestKind for #ident #ty_g #where_g {
             type Reply = #reply_ty;
+            #queue
         }
         impl #impl_g ::funga_stroma::InKind for #ident #ty_g #where_g {
             const IS_EVENT: bool = false;

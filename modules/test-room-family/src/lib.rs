@@ -99,7 +99,7 @@ async fn on_room_cmd(
                     return Reply(Err(e));
                 }
                 if broadcast_net
-                    && let Err(e) = net_send.send(NetSend {
+                    && let Err(e) = net_send.try_send(NetSend {
                         to: "room-broadcast".into(),
                         class: FrameClass::Durable,
                         payload: text.into_bytes(),
@@ -133,7 +133,7 @@ async fn on_room_cmd(
             ) {
                 return Reply(Err(e));
             }
-            if let Err(e) = net_send.send(NetSend {
+            if let Err(e) = net_send.try_send(NetSend {
                 to: peer,
                 class: FrameClass::Durable,
                 payload: text.into_bytes(),

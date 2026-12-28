@@ -30,7 +30,7 @@ fn on_flood_multi_start(cmd: In<LogFloodMultiCmd>, st: &mut LogFloodProgress, st
         finished: req.chunks == 0,
     };
     if req.chunks > 0 {
-        let _ = step_tx.tell(FloodStep {
+        let _ = step_tx.try_send(FloodStep {
             remaining_chunks: req.chunks,
             lines_per_chunk: req.lines_per_chunk,
             byte_len: req.byte_len,
@@ -56,7 +56,7 @@ fn on_flood_step(m: In<FloodStep>, st: &mut LogFloodProgress, step_tx: To<FloodS
     st.chunks_done = st.chunks_done.saturating_add(1);
     st.lines_emitted = st.lines_emitted.saturating_add(step.lines_per_chunk);
     if step.remaining_chunks > 1 {
-        let _ = step_tx.tell(FloodStep {
+        let _ = step_tx.try_send(FloodStep {
             remaining_chunks: step.remaining_chunks - 1,
             lines_per_chunk: step.lines_per_chunk,
             byte_len: step.byte_len,

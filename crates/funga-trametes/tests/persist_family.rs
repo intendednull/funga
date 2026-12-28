@@ -489,6 +489,9 @@ fn nothing_is_deleted_while_a_member_cannot_be_read() {
     #[state(name = "test/Shy@1", key = u64, manual_codec)]
     struct Written(String);
     impl Codec for Written {
+        fn encoded_len(&self) -> Option<usize> {
+            self.0.encoded_len()
+        }
         fn encode(&self, out: &mut Vec<u8>) {
             self.0.encode(out);
         }
@@ -500,6 +503,9 @@ fn nothing_is_deleted_while_a_member_cannot_be_read() {
     #[state(name = "test/Shy@1", key = u64, manual_codec)]
     struct Shy(String);
     impl Codec for Shy {
+        fn encoded_len(&self) -> Option<usize> {
+            self.0.encoded_len()
+        }
         fn encode(&self, out: &mut Vec<u8>) {
             self.0.encode(out);
         }
@@ -613,7 +619,7 @@ fn members_that_change_places_while_all_are_read_cost_no_other_member() {
     let churn = std::thread::spawn(move || {
         for n in 0..80 {
             let goes = if n == 0 { 599 } else { 1_000 + n - 1 };
-            let _ = swaps.tell(Many::Swap { goes, comes: 1_000 + n });
+            let _ = swaps.try_send(Many::Swap { goes, comes: 1_000 + n });
             std::thread::sleep(Duration::from_millis(1));
         }
     });
@@ -674,7 +680,7 @@ fn a_member_removed_right_after_it_came_back_is_deleted() {
                 for (k, row) in m.into_inner().0 {
                     rows.put(k, row)?;
                 }
-                expire.send(Expire(1))?;
+                expire.try_send(Expire(1))?;
                 Ok(Reply(()))
             };
             let on_expire =
@@ -752,7 +758,7 @@ fn a_member_removed_before_the_first_save_is_deleted_whatever_the_number_of_chan
                 if self.at_once {
                     rows.remove(1)?;
                 }
-                work.send(Work)?;
+                work.try_send(Work)?;
                 Ok(Reply(()))
             };
             let on_work = move |_: In<Work>, _: &mut Turns, rows: FamilySlot<Row>| -> Result<(), CallError> {
@@ -864,10 +870,10 @@ fn a_change_at_any_moment_of_the_start_is_saved() {
                 let (_, store) = rt.add(StorePlugin::with_sync_backing(held.clone()), "main").unwrap();
                 let (_, app) = rt.add(Half(store.api), ()).unwrap();
                 let settled = rt.run_until_settled(moment).steps() < moment;
-                app.many.tell(Many::Put(vec![0, 99], "changed".into())).unwrap();
+                app.many.try_send(Many::Put(vec![0, 99], "changed".into())).unwrap();
                 if let Some(steps) = back_after {
                     rt.run_until_settled(steps);
-                    app.many.tell(Many::Put(vec![0], "row".into())).unwrap();
+                    app.many.try_send(Many::Put(vec![0], "row".into())).unwrap();
                 }
                 rt.advance_by(Duration::from_secs(1), 100_000);
                 flush(&rt, &app).unwrap();

@@ -122,7 +122,7 @@ fn behind(cursor: LogCursor, rows: &[(String, LogHead)]) -> bool {
 fn on_head(w: Window<LogHead>, st: &mut WatchState, cfg: W) -> Result<(), CallError> {
     if behind(st.cursor, w.rows()) {
         cfg.again.soon();
-        cfg.pull.tell(Pull)?;
+        cfg.pull.try_send(Pull)?;
     }
     Ok(())
 }
@@ -131,7 +131,7 @@ fn on_tick(_: In<Tick>, st: &WatchState, head: WindowDep<LogHead>, cfg: W) -> Re
     if behind(st.cursor, head.rows()) {
         // Also if the queue is full.
         cfg.again.soon();
-        cfg.pull.tell(Pull)?;
+        cfg.pull.try_send(Pull)?;
     }
     Ok(())
 }
@@ -170,7 +170,7 @@ async fn on_pull(_: In<Pull>, st: &mut WatchState, cfg: W) -> Result<(), CallErr
                 page.stamps.into_iter().filter(|s| s.position <= c.position).collect();
             if taken_already.is_empty() {
                 st.cursor.stamps = upto;
-                let _ = cfg.pull.tell(Pull);
+                let _ = cfg.pull.try_send(Pull);
                 return Ok(());
             }
             (
@@ -261,7 +261,7 @@ async fn on_pull(_: In<Pull>, st: &mut WatchState, cfg: W) -> Result<(), CallErr
     };
     if complete {
         // There may be more. If the queue is full the tick offers it; the cursor must not go back for that.
-        let _ = cfg.pull.tell(Pull);
+        let _ = cfg.pull.try_send(Pull);
     }
     Ok(())
 }

@@ -205,13 +205,17 @@ fn one_way_drops_are_reported_not_silent() {
         .request_in::<Q>(sys.root, Visibility::Exported, 3, 2, Overload::DropOldest)
         .as_sender(42);
     for i in 0..5 {
-        r.tell(Q(i)).unwrap();
+        r.try_send(Q(i)).unwrap();
     }
     assert_eq!(r.my_dropped(), 3, "per-sender drop counter");
     assert_eq!(r.mb.dead_letters.lock().len(), 3, "dead-letter log");
     let tell = sys.request_in::<Q>(sys.root, Visibility::Exported, 4, 1, Overload::TellSender);
-    tell.tell(Q(1)).unwrap();
-    assert_eq!(tell.tell(Q(2)), Err(CallError::Full), "refusal reported synchronously");
+    tell.try_send(Q(1)).unwrap();
+    assert_eq!(
+        tell.try_send(Q(2)),
+        Err(CallError::Full),
+        "refusal reported synchronously"
+    );
     sys.actor("srv3").spawn(double, (r.clone(),)).unwrap();
     sys.actor("srv4").spawn(double, (tell.clone(),)).unwrap();
     ex.run_until_idle(10_000);
@@ -219,8 +223,8 @@ fn one_way_drops_are_reported_not_silent() {
     // Fault injection: switch off drop reporting; the invariant check must catch the loss.
     sys.ledger.tell_dropped.store(false, Ordering::SeqCst);
     let r5 = sys.request_in::<Q>(sys.root, Visibility::Exported, 5, 1, Overload::DropOldest);
-    r5.tell(Q(1)).unwrap();
-    r5.tell(Q(2)).unwrap();
+    r5.try_send(Q(1)).unwrap();
+    r5.try_send(Q(2)).unwrap();
     let inv = sys.check_invariants();
     sys.ledger.tell_dropped.store(true, Ordering::SeqCst);
     assert!(
@@ -745,8 +749,8 @@ fn many_seeds_invariants_and_replay() {
 fn call_wait_on_closing_mailbox_settles_ledger_once() {
     let (sys, rt, mut ex) = sys(16);
     let q = sys.request_in::<Q>(sys.root, Visibility::Exported, 99, 2, Overload::TellSender);
-    q.tell(Q(1)).unwrap();
-    q.tell(Q(2)).unwrap();
+    q.try_send(Q(1)).unwrap();
+    q.try_send(Q(2)).unwrap();
 
     let got = Arc::new(parking_lot::Mutex::new(None));
     let got2 = got.clone();
@@ -784,8 +788,8 @@ fn cancelled_tell_wait_and_call_wait_settle_ledger_once() {
 
     let (sys, _rt, _ex) = sys(17);
     let q = sys.request_in::<Q>(sys.root, Visibility::Exported, 100, 2, Overload::TellSender);
-    q.tell(Q(1)).unwrap();
-    q.tell(Q(2)).unwrap();
+    q.try_send(Q(1)).unwrap();
+    q.try_send(Q(2)).unwrap();
 
     let mut cx = Context::from_waker(Waker::noop());
     {

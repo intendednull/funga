@@ -1,5 +1,5 @@
 //! Passing messages on without losing any. `Setup::forward` declines while its target is full;
-//! the same relay written as `let _ = to.send_async(..).await` in an actor loses messages, and the
+//! the same relay written as `let _ = to.try_send(..)` in an actor loses messages, and the
 //! runtime tells on it.
 use funga_stroma::{
     Batch, CallError, Config, Emit, Face, HandlerErr, In, Key, Message, Out, Plugin, Read, Runtime, Setup, SetupError,
@@ -56,7 +56,7 @@ struct ChainFace {
 }
 
 async fn careless(m: In<Item>, to: To<Passed>) {
-    let _ = to.send_async(Passed(m.into_inner().0)).await;
+    let _ = to.try_send(Passed(m.into_inner().0));
 }
 
 impl Plugin for Chain {
@@ -81,7 +81,7 @@ impl Plugin for Chain {
         s.native_tasks()
             .spawn("producer", async move {
                 for n in 1..=items {
-                    if item.send_async(Item(n)).await.is_err() {
+                    if item.send(Item(n)).await.is_err() {
                         return;
                     }
                 }
@@ -193,7 +193,7 @@ fn a_full_answer_passed_over_is_counted() {
 /// A handler that returns the error, or keeps the message, has seen it: only a run that ends well counts.
 struct Honest;
 async fn honest(m: In<Item>, to: To<Passed>) -> Result<(), CallError> {
-    to.send_async(Passed(m.into_inner().0)).await
+    to.try_send(Passed(m.into_inner().0))
 }
 impl Plugin for Honest {
     type Face = To<Item>;
@@ -244,7 +244,7 @@ fn two_forwarders_in_a_ring_are_refused_not_stuck() {
             "nothing was refused: {:?}",
             rt.decline_counts()
         );
-        let _ = rt.block_on(async move { (ring.a.send(Item(n)), ring.b.send(Passed(n))) });
+        let _ = rt.block_on(async move { (ring.a.try_send(Item(n)), ring.b.try_send(Passed(n))) });
         n += 1;
     }
     assert!(
@@ -265,7 +265,7 @@ fn fill(_: In<Item>, st: &mut Taken, to: To<Passed>) {
     st.agreed = true;
     for n in 0..100 {
         let room = to.has_room();
-        let sent = to.send(Passed(n)).is_ok();
+        let sent = to.try_send(Passed(n)).is_ok();
         st.agreed &= room == sent;
         st.sent += u64::from(sent);
     }
@@ -328,7 +328,7 @@ struct Derived;
 
 async fn meet(what: Meets, full: To<Passed>) -> Result<(), HandlerErr> {
     match what {
-        Meets::Send => full.send(Passed(0))?,
+        Meets::Send => full.try_send(Passed(0))?,
         Meets::Ask => full.ask(Passed(0)).await?,
         Meets::AskWithin => full.ask_timeout(Passed(0), Duration::from_secs(1)).await?,
         Meets::AskIgnored => {
@@ -343,7 +343,7 @@ fn meet_now(what: Meets, full: To<Passed>) -> Result<(), HandlerErr> {
     match what {
         Meets::Decline => full.send_or_decline(Passed(0)),
         Meets::Other => Err(HandlerErr::Text("on purpose".into())),
-        _ => Ok(full.send(Passed(0))?),
+        _ => Ok(full.try_send(Passed(0))?),
     }
 }
 
@@ -426,15 +426,15 @@ impl Plugin for Kinds {
 fn try_one(kind: &'static str, what: Meets, asked: bool) -> (u64, Option<Result<(), CallError>>) {
     let rt = Runtime::stepped(8);
     let (_, f) = rt.add(Kinds(kind), "kinds").unwrap();
-    rt.block_on(async move { while f.full.send(Passed(0)).is_ok() {} })
+    rt.block_on(async move { while f.full.try_send(Passed(0)).is_ok() {} })
         .unwrap();
     let heard = rt
         .block_on(async move {
             match kind.split(',').next().unwrap() {
                 "message" if asked => return Some(f.msg.ask(Try(what)).await),
-                "message" => f.msg.send(Try(what)).unwrap(),
+                "message" => f.msg.try_send(Try(what)).unwrap(),
                 "event" => f.event.emit(TryEvent(what)).unwrap(),
-                _ => f.set.send(SetTry(what)).unwrap(),
+                _ => f.set.try_send(SetTry(what)).unwrap(),
             }
             None
         })

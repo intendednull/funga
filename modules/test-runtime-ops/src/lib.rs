@@ -45,7 +45,7 @@ async fn on_atomic_cmd(
             if let Some(rk) = remove_key {
                 let _ = fam.remove(&rk);
             }
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             Ok(Reply(Ok(n)))
         }
@@ -53,7 +53,7 @@ async fn on_atomic_cmd(
             state.n = n;
             state.tag = format!("fail:{n}");
             let _ = fam.put("v".to_string(), AtomicItem { n });
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             Err(CallError::Failed("deliberate-sync-err".into()))
         }
@@ -61,14 +61,14 @@ async fn on_atomic_cmd(
             state.n = n;
             state.tag = format!("trap:{n}");
             let _ = fam.put("v".to_string(), AtomicItem { n });
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             trigger_wasm_trap();
             Err(CallError::Failed("native-no-trap".into()))
         }
         AtomicCmd::AsyncCommit { n } => {
             let _ = fam.put("v".to_string(), AtomicItem { n });
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             let got = slow.ask(AtomicSlow { v: n }).await?;
             state.n = got;
@@ -77,7 +77,7 @@ async fn on_atomic_cmd(
         }
         AtomicCmd::AsyncFailAfterAwait { n } => {
             let _ = fam.put("v".to_string(), AtomicItem { n });
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             let _ = slow.ask(AtomicSlow { v: n }).await;
             state.n = n;
@@ -86,7 +86,7 @@ async fn on_atomic_cmd(
         }
         AtomicCmd::AsyncTrapAfterAwait { n } => {
             let _ = fam.put("v".to_string(), AtomicItem { n });
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             let _ = slow.ask(AtomicSlow { v: n }).await;
             state.n = n;
@@ -112,7 +112,7 @@ fn on_atomic_sync_cmd(
             if let Some(rk) = remove_key {
                 let _ = fam.remove(&rk);
             }
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             Ok(Reply(Ok(n)))
         }
@@ -120,7 +120,7 @@ fn on_atomic_sync_cmd(
             state.n = n;
             state.tag = format!("sync-fail:{n}");
             let _ = fam.put("v".to_string(), AtomicItem { n });
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             Err(CallError::Failed("deliberate-sync-handler-err".into()))
         }
@@ -128,7 +128,7 @@ fn on_atomic_sync_cmd(
             state.n = n;
             state.tag = format!("sync-trap:{n}");
             let _ = fam.put("v".to_string(), AtomicItem { n });
-            let _ = ping.tell(AtomicPing { n });
+            let _ = ping.try_send(AtomicPing { n });
             let _ = notify.emit(AtomicNotify { n });
             trigger_wasm_trap();
             Err(CallError::Failed("native-no-trap".into()))
@@ -213,7 +213,7 @@ async fn on_timer_cmd(msg: In<TimerCmd>, bump: To<TimerBump>) -> Reply<()> {
                     {
                         break;
                     }
-                    let _ = b.send_async(TimerBump::Periodic).await;
+                    let _ = b.try_send_dynamic(TimerBump::Periodic).await;
                 }
             });
             #[cfg(not(target_arch = "wasm32"))]
@@ -227,7 +227,7 @@ async fn on_timer_cmd(msg: In<TimerCmd>, bump: To<TimerBump>) -> Reply<()> {
             #[cfg(target_arch = "wasm32")]
             funga_stroma::spawn_guest_task(async move {
                 if funga_stroma::sleep(Duration::from_millis(delay_ms)).await.is_ok() {
-                    let _ = b.send_async(TimerBump::OneShot).await;
+                    let _ = b.try_send_dynamic(TimerBump::OneShot).await;
                 }
             });
             #[cfg(not(target_arch = "wasm32"))]
@@ -286,7 +286,7 @@ async fn on_fam_test_cmd(
 
 fn on_net_test_cmd(msg: In<NetTestCmd>, net_send: To<NetSend>) -> Reply<()> {
     let m = msg.into_inner();
-    let _ = net_send.tell(NetSend {
+    let _ = net_send.try_send(NetSend {
         to: m.to,
         class: tag_to_frame_class(m.class_tag),
         payload: m.payload,

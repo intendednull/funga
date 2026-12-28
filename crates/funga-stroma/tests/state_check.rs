@@ -249,12 +249,6 @@ fn what_cannot_be_compared_is_no_fault_and_is_named() {
 /// What only means something while it is moved, in a message that says so: the handler has the very same one.
 #[derive(Debug, Clone, Default)]
 struct Debt(Arc<AtomicU64>);
-impl Codec for Debt {
-    fn encode(&self, _: &mut Vec<u8>) {}
-    fn decode(_: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Debt::default())
-    }
-}
 impl MovedData for Debt {}
 #[derive(Debug, Clone, Message)]
 #[message(name = "state_check/Pay@1", key = (), reply = ())]

@@ -53,7 +53,7 @@ struct SinkFace {
 
 async fn consume_slowly(e: In<Relayed>, record: To<Recorded>, delay_ms: Config<u64>) -> Result<(), CallError> {
     funga_stroma::sleep(Duration::from_millis(*delay_ms)).await?;
-    record.send_async(Recorded(e.into_inner().0)).await
+    record.try_send(Recorded(e.into_inner().0))
 }
 
 fn on_recorded(e: In<Recorded>, seen: &mut Seen) {
@@ -117,7 +117,7 @@ fn on_item(m: In<Item>, st: &mut RelayState, out: To<Relayed>) -> Result<(), Han
 
 fn on_item_plain(m: In<Item>, st: &mut RelayState, out: To<Relayed>) -> Result<(), CallError> {
     let n = m.into_inner().0;
-    out.send(Relayed(n))?;
+    out.try_send(Relayed(n))?;
     st.relayed += 1;
     st.log.push(format!("i{n}"));
     Ok(())
@@ -182,14 +182,14 @@ impl Plugin for Producer {
         } = self;
         let started = s.native_tasks().spawn("decline-producer", async move {
             for i in from..to {
-                if let Err(e) = item.send_async(Item(i)).await {
+                if let Err(e) = item.send(Item(i)).await {
                     *failed.lock() = Some(format!("item {i}: {e:?}"));
                     return;
                 }
                 sent.fetch_add(1, Ordering::SeqCst);
             }
             for n in notes {
-                if let Err(e) = note.send_async(Note(n)).await {
+                if let Err(e) = note.send(Note(n)).await {
                     *failed.lock() = Some(format!("note {n}: {e:?}"));
                     return;
                 }
@@ -500,7 +500,7 @@ impl<M: funga_stroma::RequestKind<Reply = ()> + funga_stroma::Codec + Copy + Sen
         s.native_tasks()
             .spawn("decline-flood", async move {
                 for _ in 0..n {
-                    if to.send_async(msg).await.is_err() {
+                    if to.send(msg).await.is_err() {
                         return;
                     }
                     sent.fetch_add(1, Ordering::SeqCst);
@@ -673,10 +673,10 @@ struct Feeds(u64);
 fn on_feed(m: In<Feed>, f: &mut Feeds, item: To<Item>, note: To<Note>) -> Result<(), CallError> {
     let Feed { from, to, note: n } = m.into_inner();
     for i in from..to {
-        item.send(Item(i))?;
+        item.try_send(Item(i))?;
     }
     if n != 0 {
-        note.send(Note(n))?;
+        note.try_send(Note(n))?;
     }
     f.0 += 1;
     Ok(())
@@ -707,7 +707,7 @@ struct Kicks(u64);
 
 fn on_kick(_: In<Kick>, k: &mut Kicks, note: To<Note>) -> Result<(), CallError> {
     for n in 1..=10 {
-        note.send(Note(n))?;
+        note.try_send(Note(n))?;
     }
     k.0 += 1;
     Ok(())

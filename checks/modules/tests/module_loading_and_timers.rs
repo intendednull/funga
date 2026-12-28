@@ -471,7 +471,7 @@ async fn on_old_loop(
     let period = Duration::from_millis(m.0.max(1));
     let mut i = 1u64;
     loop {
-        let _ = sink.tell(NativeOldLoopSink(i));
+        let _ = sink.try_send(NativeOldLoopSink(i));
         funga_stroma::sleep_periodic(period).await?;
         i = i.saturating_add(1);
     }
@@ -503,7 +503,7 @@ fn old_periodic_sleep_loop_fails_visibly_natively_and_in_a_module() {
         assert_eq!(s_init.refused_timer_waits(), 0);
         assert!(!s_init.has_refused_timer_waits());
 
-        let _ = start_to.tell(NativeOldLoopStart(50));
+        let _ = start_to.try_send(NativeOldLoopStart(50));
         let s_after = rt.advance_by(Duration::from_millis(100), 4_000);
 
         assert!(s_after.refused_timer_waits() > 0 && s_after.has_refused_timer_waits());
@@ -576,7 +576,7 @@ fn old_periodic_sleep_loop_fails_visibly_natively_and_in_a_module() {
         }
         let (h_br, start_cmd) = rt.add(StartLoopBridge, ()).expect("StartLoopBridge");
 
-        let _ = start_cmd.tell(StartOldLoopCmd { period_ms: 50 });
+        let _ = start_cmd.try_send(StartOldLoopCmd { period_ms: 50 });
         let s_after = rt.advance_by(Duration::from_millis(100), 10_000);
 
         assert!(s_after.refused_timer_waits() > 0 && s_after.has_refused_timer_waits());

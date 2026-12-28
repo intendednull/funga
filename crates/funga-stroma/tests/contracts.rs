@@ -273,10 +273,10 @@ fn group_preserves_cross_type_order_and_commits_batch_once() {
     assert!(init.items.is_empty());
 
     // Queue interleaved messages across types before stepping the runtime.
-    face.a.tell(PushA(1)).unwrap();
-    face.b.tell(PushB(2)).unwrap();
-    face.a.tell(PushA(3)).unwrap();
-    face.b.tell(PushB(4)).unwrap();
+    face.a.try_send(PushA(1)).unwrap();
+    face.b.try_send(PushB(2)).unwrap();
+    face.a.try_send(PushA(3)).unwrap();
+    face.b.try_send(PushB(4)).unwrap();
     rt.run_until_idle(200);
     let after_ab = face.log.get().unwrap().unwrap();
     assert_eq!(after_ab.items, vec!["A:1", "B:2", "A:3", "B:4"]);
@@ -284,7 +284,7 @@ fn group_preserves_cross_type_order_and_commits_batch_once() {
     // Queue four batch messages before stepping: drained in one handler call, published once.
     let ver_before = face.log.meta().unwrap().version;
     for i in 10..14u32 {
-        face.batch.tell(PushBatch(i)).unwrap();
+        face.batch.try_send(PushBatch(i)).unwrap();
     }
     rt.run_until_idle(200);
     let after_batch = face.log.get().unwrap().unwrap();
@@ -459,7 +459,7 @@ fn bounded_mailbox_flood_returns_full_without_hiding() {
         Err(e) => e,
     };
     assert_eq!(err3, CallError::Full, "bounded mailbox flood reports CallError::Full");
-    assert_eq!(bounded.tell(FloodPing(4)), Err(CallError::Full));
+    assert_eq!(bounded.try_send(FloodPing(4)), Err(CallError::Full));
     drop((rx1, rx2));
     rt.run_until_idle(50);
 }
@@ -481,7 +481,7 @@ struct DetRecord(String);
 
 async fn det_worker(req: In<DetStep>, out: To<DetRecord>) -> Reply<u32> {
     let _ = funga_stroma::sleep(Duration::from_millis(req.delay_ms)).await;
-    let _ = out.send(DetRecord(req.tag.clone()));
+    let _ = out.try_send(DetRecord(req.tag.clone()));
     Reply(req.delay_ms as u32)
 }
 
@@ -519,19 +519,19 @@ fn run_deterministic_scenario(seed: u64) -> (Vec<String>, u64, Vec<usize>) {
     let t0 = rt.now().0;
     rt.enable_trace(true);
     let (_h, f) = rt.add(DetPlugin, "sim").expect("mount det");
-    let _ = f.step_a.send(DetStep {
+    let _ = f.step_a.try_send(DetStep {
         tag: "slow-50ms".into(),
         delay_ms: 50,
     });
-    let _ = f.step_b.send(DetStep {
+    let _ = f.step_b.try_send(DetStep {
         tag: "fast-10ms".into(),
         delay_ms: 10,
     });
-    let _ = f.step_a.send(DetStep {
+    let _ = f.step_a.try_send(DetStep {
         tag: "after-slow-5ms".into(),
         delay_ms: 5,
     });
-    let _ = f.step_b.send(DetStep {
+    let _ = f.step_b.try_send(DetStep {
         tag: "mid-20ms".into(),
         delay_ms: 20,
     });

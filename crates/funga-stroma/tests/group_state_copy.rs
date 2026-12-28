@@ -115,7 +115,7 @@ async fn look_long(m: In<LookLong>, st: &Big) -> Reply<u64> {
 }
 /// Only its writes to others are committed.
 fn look_and_tell(m: In<LookAndTell>, st: &Big, to: To<Tell>) -> Result<Reply<u64>, CallError> {
-    to.send(Tell(m.0))?;
+    to.try_send(Tell(m.0))?;
     Ok(Reply(st.n()))
 }
 fn fail(m: In<Fail>, st: &mut Big) -> Result<Reply<u64>, String> {

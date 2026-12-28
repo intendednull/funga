@@ -7,7 +7,7 @@ use test_abi_types::{NetSend, RecorderSend, RecorderTranscript, WrongShapeSend};
 fn on_recorder_send(msg: In<RecorderSend>, st: &mut RecorderTranscript, downstream: To<NetSend>) -> Reply<()> {
     let f = msg.into_inner();
     st.recorded_frames.push((f.to.clone(), f.class, f.payload.clone()));
-    let _ = downstream.send(NetSend {
+    let _ = downstream.try_send(NetSend {
         to: f.to,
         class: f.class,
         payload: f.payload,

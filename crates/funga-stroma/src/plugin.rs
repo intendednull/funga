@@ -232,52 +232,116 @@ impl Setup {
         slot
     }
 
-    /// Declare a message / request slot owned by this plugin.
+    /// Declare a request slot using [`RequestKind::QUEUE`]. Without a kind default
+    /// this permits 64 messages of up to 8 MiB each. A kind may set its default with
+    /// `#[message(queue = Queue { places: 128, bytes: 131072 })]`.
+    /// Use [`Self::message_with`] to override its limits.
     pub fn message<M: RequestKind + Codec>(&mut self, key: impl IntoKey<M::Key>) -> To<M>
     where
         M::Reply: Codec,
     {
-        let k = key.into_key();
+        self.message_with::<M>(key, M::QUEUE)
+    }
+
+    /// Declare a request slot with a fixed share of the byte budget per place.
+    /// Zero-sized places, conflicting declarations and resizing a busy import fail setup.
+    /// The current guest interface only supports the default limits.
+    pub fn message_with<M: RequestKind + Codec>(&mut self, key: impl IntoKey<M::Key>, queue: crate::Queue) -> To<M>
+    where
+        M::Reply: Codec,
+    {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            self.imp.message::<M>(k, false, &mut self.errors)
+            self.imp.message::<M>(key.into_key(), false, queue, &mut self.errors)
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
-            self.imp.message::<M>(k, false, &mut self.errors)
+            if queue != crate::Queue::DEFAULT || M::MOVED {
+                self.errors.push(SetupError::new(
+                    M::NAME,
+                    "a module needs a wire message and default queue limits",
+                    "use a native receiver for custom queues or moved fields",
+                ));
+            }
+            self.imp.message::<M>(key.into_key(), false, &mut self.errors)
         }
     }
 
-    /// Declare a scoped message / request slot owned by this plugin (matches [`Setup::to_family_in`]).
+    /// Declare a scoped request slot using [`RequestKind::QUEUE`].
+    /// Use [`Self::message_in_with`] to override its limits.
     pub fn message_in<M: RequestKind + Codec>(&mut self, scope: impl Into<Key>, key: impl IntoKey<M::Key>) -> To<M>
     where
         M::Reply: Codec,
     {
+        self.message_in_with::<M>(scope, key, M::QUEUE)
+    }
+
+    /// Declare a scoped request slot with a fixed share of the byte budget per place.
+    /// Zero-sized places, conflicting declarations and resizing a busy import fail setup.
+    /// The current guest interface only supports the default limits.
+    pub fn message_in_with<M: RequestKind + Codec>(
+        &mut self,
+        scope: impl Into<Key>,
+        key: impl IntoKey<M::Key>,
+        queue: crate::Queue,
+    ) -> To<M>
+    where
+        M::Reply: Codec,
+    {
         let scope = scope.into();
-        let k = key.into_key();
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            self.imp.message_in::<M>(&scope, k, false, &mut self.errors)
+            self.imp
+                .message_in::<M>(&scope, key.into_key(), false, queue, &mut self.errors)
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
-            self.imp.message_in::<M>(&scope, k, false, &mut self.errors)
+            if queue != crate::Queue::DEFAULT || M::MOVED {
+                self.errors.push(SetupError::new(
+                    M::NAME,
+                    "a module needs a wire message and default queue limits",
+                    "use a native receiver for custom queues or moved fields",
+                ));
+            }
+            self.imp
+                .message_in::<M>(&scope, key.into_key(), false, &mut self.errors)
         }
     }
 
-    /// Declare a private message / request slot.
+    /// Declare a private request slot using [`RequestKind::QUEUE`].
+    /// Use [`Self::private_message_with`] to override its limits.
     pub fn private_message<M: RequestKind + Codec>(&mut self, key: impl IntoKey<M::Key>) -> To<M>
     where
         M::Reply: Codec,
     {
-        let k = key.into_key();
+        self.private_message_with::<M>(key, M::QUEUE)
+    }
+
+    /// Declare a private request slot with a fixed share of the byte budget per place.
+    /// Zero-sized places, conflicting declarations and resizing a busy import fail setup.
+    /// The current guest interface only supports the default limits.
+    pub fn private_message_with<M: RequestKind + Codec>(
+        &mut self,
+        key: impl IntoKey<M::Key>,
+        queue: crate::Queue,
+    ) -> To<M>
+    where
+        M::Reply: Codec,
+    {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            self.imp.message::<M>(k, true, &mut self.errors)
+            self.imp.message::<M>(key.into_key(), true, queue, &mut self.errors)
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
-            self.imp.message::<M>(k, true, &mut self.errors)
+            if queue != crate::Queue::DEFAULT || M::MOVED {
+                self.errors.push(SetupError::new(
+                    M::NAME,
+                    "a module needs a wire message and default queue limits",
+                    "use a native receiver for custom queues or moved fields",
+                ));
+            }
+            self.imp.message::<M>(key.into_key(), true, &mut self.errors)
         }
     }
 
@@ -692,7 +756,7 @@ impl Setup {
     /// Declare an additional synchronous `To<M>` send target on `actor` at setup.
     ///
     /// Use when `actor` holds a `To<M>` inside `Config<T>` or `Face` rather than as a direct `To<M>`
-    /// handler parameter. For handles arriving dynamically after setup, await `to.send_async(msg).await`.
+    /// handler parameter. For handles arriving dynamically after setup, await `to.try_send_dynamic(msg).await`.
     pub fn declare_send_target<M: RequestKind + Codec>(&mut self, actor: ActorRef, target: &To<M>)
     where
         M::Reply: Codec,

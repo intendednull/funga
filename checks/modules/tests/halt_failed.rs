@@ -407,7 +407,7 @@ fn halt_failed_drains_queued_request_waiters_immediately() {
             .expect("cmd_to");
 
         // 1. Trigger `Boot` so actor 1 suspends inside `HoldGate` (`busy == true`).
-        boot_to.tell(Boot).expect("tell Boot");
+        boot_to.try_send(Boot).expect("tell Boot");
         if stepped {
             let _ = rt.run_until_settled(4_000);
             assert_eq!(gate_entered.load(Ordering::SeqCst), 1);

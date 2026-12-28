@@ -734,12 +734,12 @@ struct PairCounters {
 }
 
 fn on_pool_ping(m: In<PoolPing>, back: To<PoolPong>) {
-    let _ = back.send(PoolPong(m.0));
+    let _ = back.try_send(PoolPong(m.0));
 }
 fn on_pool_pong(m: In<PoolPong>, ping: To<PoolPing>, c: Config<Arc<PairCounters>>) {
     c.round_trips.fetch_add(1, Ordering::Relaxed);
     if !c.stop.load(Ordering::Relaxed) {
-        let _ = ping.send(PoolPing(m.0.wrapping_add(1)));
+        let _ = ping.try_send(PoolPing(m.0.wrapping_add(1)));
     }
 }
 
@@ -801,7 +801,7 @@ fn native_load_stays_off_guest_pool_and_spinners_never_starve_native() {
     let c = Arc::new(PairCounters::default());
     let (h_pp, kick) = app.add(PoolPairs(64, c.clone()), "p").expect("pairs");
     for k in &kick {
-        k.send(PoolPong(0)).expect("kick");
+        k.try_send(PoolPong(0)).expect("kick");
     }
     wait_until(
         "native pairs beside 4 spinners on 2 module workers",

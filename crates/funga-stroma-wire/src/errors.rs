@@ -16,7 +16,7 @@ pub enum RefusalReason {
     PrivateSlot,
     /// The kind's wire-shape fingerprint does not match the other side's.
     ShapeFingerprintMismatch,
-    /// Synchronous `To::send` called on a WASM handle that was not declared via `s.declare_send_target`.
+    /// Synchronous `To::try_send` called on a WASM handle that was not declared via `s.declare_send_target`.
     UndeclaredSendTarget,
 }
 
@@ -142,6 +142,9 @@ pub enum CallError {
     Refused(Refusal),
     /// Mailbox full; the sender was told at send time.
     Full,
+    /// This message cannot fit even in an empty queue. Sizes are in bytes.
+    /// The current module protocol conveys this as a Failed diagnostic.
+    TooLarge { size: usize, limit: usize },
     /// Pushed out by a newer message (drop-oldest).
     DroppedOldest,
     /// Replaced by a newer message with the same key (newest-per-key).
@@ -184,6 +187,7 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::Refused(r) => write!(f, "{r}"),
+            CallError::TooLarge { size, limit } => write!(f, "message too large: {size} bytes, limit {limit}"),
             CallError::Full => write!(f, "mailbox full: retry later or raise mailbox capacity"),
             CallError::DroppedOldest => write!(f, "message dropped (drop-oldest overload policy)"),
             CallError::Superseded => write!(f, "message superseded by a newer message with the same key"),
@@ -210,6 +214,11 @@ impl Codec for CallError {
             CallError::Refused(r) => {
                 0u8.encode(out);
                 r.encode(out);
+            }
+            CallError::TooLarge { size, limit } => {
+                14u8.encode(out);
+                size.encode(out);
+                limit.encode(out);
             }
             CallError::Full => {
                 1u8.encode(out);
@@ -259,6 +268,7 @@ impl Codec for CallError {
     }
     fn encoded_len(&self) -> Option<usize> {
         match self {
+            CallError::TooLarge { .. } => Some(17),
             CallError::Refused(r) => 1usize.checked_add(r.encoded_len()?),
             CallError::Crashed(s)
             | CallError::Gone(s)
@@ -291,6 +301,10 @@ impl Codec for CallError {
             11 => Ok(CallError::Decode(String::decode(r)?)),
             12 => Ok(CallError::InvalidHandle),
             13 => Ok(CallError::OutOfMemory),
+            14 => Ok(CallError::TooLarge {
+                size: usize::decode(r)?,
+                limit: usize::decode(r)?,
+            }),
             t => Err(DecodeError(format!("unknown CallError tag {t}"))),
         }
     }

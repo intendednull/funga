@@ -1,5 +1,0 @@
-error[E0599]: no method named `send` found for struct `ToFamily<M>` in the current scope
-  --> tests/ui/sync_to_family_send_is_no_method.rs:13:22
-   |
-13 |     let _ = children.send(m.0, ChildMsg(1));
-   |                      ^^^^ method not found in `ToFamily<ChildMsg>`

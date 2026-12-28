@@ -1634,7 +1634,7 @@ impl Ctx {
     }
 
     /// Open a handle to a message/request slot exported by a dynamically discovered `instance`
-    /// (for example from [`GrantedInstances`]; use `to.send_async(msg).await` or `to.ask(msg).await`).
+    /// (for example from [`GrantedInstances`]; use `to.try_send_dynamic(msg).await` or `to.ask(msg).await`).
     pub fn import_message_from<M: RequestKind + Codec>(&self, instance: &str, key: impl IntoKey<M::Key>) -> To<M>
     where
         M::Reply: Codec,

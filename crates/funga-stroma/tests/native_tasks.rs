@@ -1,9 +1,9 @@
-//! Native tasks owned by a plugin (`Setup::native_tasks`) and waiting `send_async` from outside
+//! Native tasks owned by a plugin (`Setup::native_tasks`) and waiting `send` from outside
 //! any handler:
 //!
 //! - `Setup::native_tasks`: a plugin starts native tasks it owns (for example, I/O pumps). A task
 //!   starts only once `build` succeeds and is dropped when the plugin is removed.
-//! - `To::send_async` and `ToFamily::send_async` from outside any handler wait for a place in the
+//! - `To::send` and `ToFamily::send` from outside any handler wait for a place in the
 //!   target's mailbox and fail with `Gone` if the target goes while waiting.
 
 use funga_stroma::{
@@ -44,7 +44,7 @@ impl Plugin for Sender {
         let Sender { to, sent, outcome } = self;
         let started = s.native_tasks().spawn("task-sender", async move {
             for i in 0..10_000u64 {
-                if let Err(e) = to.send_async(Ping(i)).await {
+                if let Err(e) = to.send(Ping(i)).await {
                     *outcome.lock() = Some(format!("{e:?}"));
                     return;
                 }
@@ -57,7 +57,7 @@ impl Plugin for Sender {
 }
 
 #[test]
-fn send_async_from_a_task_waits_for_a_place_and_fails_gone_when_the_target_goes() {
+fn send_from_a_task_waits_for_a_place_and_fails_gone_when_the_target_goes() {
     let rt = Runtime::stepped(7);
     let (sink_h, sink) = rt.add(Unserved, "sink").expect("sink");
     let sent = Arc::new(AtomicU64::new(0));
@@ -249,7 +249,7 @@ fn spawn_after_the_plugin_is_removed_is_refused() {
     );
 }
 
-// ToFamily::send_async
+// ToFamily::send
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, State)]
 #[state(name = "native_tasks/Member@1", key = u64)]
@@ -326,7 +326,7 @@ impl Plugin for FamilySender {
         } = self;
         let started = s.native_tasks().spawn("family-sender", async move {
             for i in 0..10_000u64 {
-                if let Err(e) = to.send_async(target_key, MemberPing(i)).await {
+                if let Err(e) = to.send(target_key, MemberPing(i)).await {
                     *outcome.lock() = Some(format!("{e:?}"));
                     return;
                 }
@@ -338,15 +338,15 @@ impl Plugin for FamilySender {
     }
 }
 
-/// `ToFamily::send_async` from outside any handler (a native task) waits for a place in the target
+/// `ToFamily::send` from outside any handler (a native task) waits for a place in the target
 /// member's mailbox and fails `Gone` if that member goes while it waits, leaving other family
 /// members unaffected.
 #[test]
-fn to_family_send_async_from_a_task_waits_for_a_place_and_fails_gone_when_the_target_goes() {
+fn to_family_send_from_a_task_waits_for_a_place_and_fails_gone_when_the_target_goes() {
     let rt = Runtime::stepped(17);
     let (_fam_h, fam) = rt.add(UnservedFamily, "fam").expect("fam");
-    fam.op.send(FamilyOp::Add(1)).expect("add 1");
-    fam.op.send(FamilyOp::Add(2)).expect("add 2");
+    fam.op.try_send(FamilyOp::Add(1)).expect("add 1");
+    fam.op.try_send(FamilyOp::Add(2)).expect("add 2");
     let _ = rt.run_until_settled(100_000);
 
     let sent = Arc::new(AtomicU64::new(0));
@@ -369,16 +369,16 @@ fn to_family_send_async_from_a_task_waits_for_a_place_and_fails_gone_when_the_ta
     assert_eq!(
         *outcome.lock(),
         None,
-        "a ToFamily::send_async from a task to a full member mailbox must wait, not fail (it got through {filled})"
+        "a ToFamily::send from a task to a full member mailbox must wait, not fail (it got through {filled})"
     );
 
     // Removing member 1 closes its mailbox and wakes the waiting sender with Gone.
-    fam.op.send(FamilyOp::Remove(1)).expect("remove 1");
+    fam.op.try_send(FamilyOp::Remove(1)).expect("remove 1");
     let _ = rt.run_until_settled(100_000);
     let got = outcome.lock().clone();
     assert!(
         matches!(got.as_deref(), Some(s) if s.starts_with("Gone")),
-        "a waiting ToFamily::send_async whose member goes must fail Gone, got {got:?}"
+        "a waiting ToFamily::send whose member goes must fail Gone, got {got:?}"
     );
     assert_eq!(
         sent.load(Ordering::SeqCst),
@@ -388,7 +388,7 @@ fn to_family_send_async_from_a_task_waits_for_a_place_and_fails_gone_when_the_ta
 
     // Member 2 is still live and accepts sends.
     let res = rt
-        .block_on(async move { fam.pings.send_async(2u64, MemberPing(99)).await })
+        .block_on(async move { fam.pings.send(2u64, MemberPing(99)).await })
         .expect("block_on settled");
     assert_eq!(res, Ok(()), "sibling member 2 must remain unaffected");
 }

@@ -8,11 +8,17 @@ use std::fmt::Debug;
 pub struct BoundedEncoder {
     buf: Vec<u8>,
     limit: usize,
+    // For a streaming codec without an exact length, count its writes without keeping them.
+    counted: Option<usize>,
 }
 
 impl BoundedEncoder {
     pub fn with_limit(limit: usize) -> Self {
-        Self { buf: Vec::new(), limit }
+        Self {
+            buf: Vec::new(),
+            limit,
+            counted: None,
+        }
     }
 
     pub fn limit(&self) -> usize {
@@ -20,11 +26,11 @@ impl BoundedEncoder {
     }
 
     pub fn len(&self) -> usize {
-        self.buf.len()
+        self.counted.unwrap_or(self.buf.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.len() == 0
     }
 
     pub fn capacity(&self) -> usize {
@@ -37,6 +43,9 @@ impl BoundedEncoder {
         if needed > self.limit {
             return Err(CallError::OutOfMemory);
         }
+        if self.counted.is_some() {
+            return Ok(());
+        }
         if needed > self.buf.capacity() {
             let extra = needed.saturating_sub(self.buf.len());
             self.buf.try_reserve_exact(extra).map_err(|_| CallError::OutOfMemory)?;
@@ -46,6 +55,10 @@ impl BoundedEncoder {
 
     /// Append `bytes`, returning `Err(CallError::OutOfMemory)` before growing past `self.limit`.
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CallError> {
+        if let Some(total) = &mut self.counted {
+            *total = total.checked_add(bytes.len()).ok_or(CallError::OutOfMemory)?;
+            return Ok(());
+        }
         let needed = self.buf.len().checked_add(bytes.len()).ok_or(CallError::OutOfMemory)?;
         if needed > self.limit {
             return Err(CallError::OutOfMemory);
@@ -75,6 +88,9 @@ impl BoundedEncoder {
     #[doc(hidden)]
     pub fn patch_u32(&mut self, offset: usize, v: u32) -> Result<(), CallError> {
         let end = offset.checked_add(4).ok_or(CallError::OutOfMemory)?;
+        if matches!(self.counted,Some(n) if n>=end) {
+            return Ok(());
+        }
         let dst = self.buf.get_mut(offset..end).ok_or(CallError::OutOfMemory)?;
         dst.copy_from_slice(&v.to_le_bytes());
         Ok(())
@@ -99,6 +115,21 @@ pub trait Codec: Sized {
     /// Lower bound for one encoded value. A manual codec may consume no bytes.
     #[doc(hidden)]
     const MIN_BYTES: usize = 0;
+    /// A value that can only travel intact between native handlers.
+    #[doc(hidden)]
+    const MOVED: bool = false;
+    /// Charge a native message without serializing a moved field.
+    #[doc(hidden)]
+    fn message_size(&self) -> Option<usize> {
+        self.encoded_len().or_else(|| {
+            let mut counter = BoundedEncoder {
+                buf: Vec::new(),
+                limit: usize::MAX,
+                counted: Some(0),
+            };
+            self.encode_bounded(&mut counter).ok()?.then(|| counter.len())
+        })
+    }
     /// True only for `Result<T, E>` (guards against nested `Result` request replies).
     const IS_RESULT_REPLY: bool = false;
     fn encode(&self, out: &mut Vec<u8>);

@@ -559,7 +559,7 @@ fn active_turn_send_places_undeclared_refusal_and_keyed_async() {
     let _ = rt.run_until_settled(2_000);
     assert_eq!(counters.setup_decl_rx.load(Ordering::Relaxed), 4);
 
-    // `send_async` reserves at `.await`, rolls back on error, and commits on success.
+    // `try_send_dynamic` reserves at `.await`, rolls back on error, and commits on success.
     let async_rb = rt
         .block_on(face.rb_cmd.ask(AsyncSendRollbackMsg {
             count: 3,
@@ -572,7 +572,7 @@ fn active_turn_send_places_undeclared_refusal_and_keyed_async() {
     assert_eq!(
         counters.undecl_rx.load(Ordering::Relaxed),
         0,
-        "aborted turn must release send_async reservations with 0 delivered messages"
+        "aborted turn must release try_send_dynamic reservations with 0 delivered messages"
     );
 
     let async_ok = rt
@@ -582,12 +582,12 @@ fn active_turn_send_places_undeclared_refusal_and_keyed_async() {
         }))
         .expect("block")
         .expect("ask")
-        .expect("send_async commit");
+        .expect("try_send_dynamic commit");
     assert_eq!(async_ok, SuiteReply::OkCount(3));
     let _ = rt.run_until_settled(2_000);
     assert_eq!(counters.undecl_rx.load(Ordering::Relaxed), 3);
 
-    // `ToFamily::send_async` rollback, commit, and per-sender cap enforcement.
+    // `ToFamily::try_send_dynamic` rollback, commit, and per-sender cap enforcement.
     let keyed_rb = rt
         .block_on(face.rb_cmd.ask(AsyncSendRollbackMsg {
             count: 4,
@@ -606,7 +606,7 @@ fn active_turn_send_places_undeclared_refusal_and_keyed_async() {
         }))
         .expect("block")
         .expect("ask")
-        .expect("keyed send_async");
+        .expect("keyed try_send_dynamic");
     assert_eq!(keyed_ok, SuiteReply::OkCount(4));
     let _ = rt.run_until_settled(2_000);
     assert_eq!(counters.child_rx.load(Ordering::Relaxed), 4);
@@ -1032,7 +1032,7 @@ fn ingress_oversized_retained_buffer_repairs_on_small_alloc() {
 }
 
 /// A synchronous `Watch` pass-node actor watching external state inside a WebAssembly module
-/// must be able to `.send()` to its declared `To<M>` target without hitting `UndeclaredSendTarget`.
+/// must be able to `.try_send()` to its declared `To<M>` target without hitting `UndeclaredSendTarget`.
 #[test]
 fn external_watch_sync_actor_sends_to_declared_target() {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
@@ -1122,7 +1122,7 @@ fn external_watch_sync_actor_sends_to_declared_target() {
         } => {
             assert_eq!(
                 refused, 0,
-                "every .send() from a sync external Watch actor must be declared (got refused={refused})"
+                "every .try_send() from a sync external Watch actor must be declared (got refused={refused})"
             );
             assert!(delivered >= 3, "expected >= 3 delivered sends, got {delivered}");
             assert_eq!(last_epoch, 3, "bridge must observe the final external epoch");

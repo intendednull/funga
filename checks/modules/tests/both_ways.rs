@@ -164,7 +164,7 @@ fn a_state_is_read_and_followed() {
 
         let first = rig.look(&face.summary);
         assert_eq!((first.effective_milli, first.bonus_active), (22_000, true), "{way:?}");
-        set.tell(SetReading(25_000)).unwrap();
+        set.try_send(SetReading(25_000)).unwrap();
         rig.settle();
         assert_eq!(rig.look(&face.summary).effective_milli, 25_500, "{way:?}");
     }
@@ -184,7 +184,7 @@ fn a_family_is_followed_through_a_window() {
             }
         });
 
-        put.tell(PutPeer("peer-3".into(), true)).unwrap();
+        put.try_send(PutPeer("peer-3".into(), true)).unwrap();
         rig.settle();
         let roster = rig.look(&face.roster);
         assert_eq!(roster.online_peers, ["peer-1", "peer-3"], "{way:?}");

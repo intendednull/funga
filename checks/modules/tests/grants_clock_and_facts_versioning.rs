@@ -1160,9 +1160,9 @@ fn observability_outside_txn_survives_rollback_and_grant_target_hygiene() {
                     obs_to: To<UpdateObs>,
                 ) -> Result<Reply<u32>, String> {
                     st.0 = 999;
-                    let _ = side_to.tell(SideTell(77));
+                    let _ = side_to.try_send(SideTell(77));
                     funga_stroma_core::seam::publish_observability_outside_txn(|| {
-                        let _ = obs_to.tell(UpdateObs(1));
+                        let _ = obs_to.try_send(UpdateObs(1));
                     });
                     Err("intentional handler failure".into())
                 }

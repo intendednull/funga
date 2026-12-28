@@ -16,12 +16,12 @@ use std::time::Duration;
 /// The post from one plugin to one target, made with [`crate::Setup::post`]. Copies are the same
 /// post. Give it to handlers in a `Config` or a `Local`.
 ///
-/// Use this when a handler cannot drop messages (`let _ = to.send(msg)`) and cannot wait or
+/// Use this when a handler cannot drop messages (`let _ = to.try_send(msg)`) and cannot wait or
 /// decline. `send` needs no place at the target: a task of the plugin delivers the messages one
 /// after another, waiting for room each time.
 ///
 /// - Delivered with the commit of the handler, like every send; not at all if the handler fails.
-/// - Ordered for everything sent through this post. A plain `send` to the same target takes its
+/// - Ordered for everything sent through this post. A direct `try_send` to the same target takes its
 ///   place at once and bypasses messages waiting here, so use one way per target.
 /// - Bounded: below the limit, `send` never returns `Full`. At the limit it returns an error
 ///   naming the post, and the handler should fail with it (`?`): the target is not keeping up.
@@ -29,7 +29,7 @@ use std::time::Duration;
 ///   dropped too, and the next one is tried. Both are counted in [`PostFacts::dropped`] and
 ///   `Runtime::commit_send_failures`, and the first in a row is logged.
 ///
-/// For frames and other data whose size matters, use a byte-bounded queue. Where the sender can
+/// The post limits its count separately from the target queue. Budget both when sending large frames. Where the sender can
 /// be slowed down, [`crate::Setup::forward`] or declining is better: they buffer nothing.
 pub struct Post<M: Send + 'static>(Arc<Inner<M>>);
 
@@ -52,6 +52,7 @@ struct Inner<M> {
     sys: std::sync::Weak<funga_stroma_core::system::Sys>,
     from: String,
     to: String,
+    target: funga_stroma_core::slot::HandleId,
     max: usize,
     queue: Mutex<Queue<M>>,
     /// Taken in the queue, by a handler that still runs, or in the task's hand.
@@ -152,7 +153,9 @@ impl<M: Send + 'static> Drop for Place<M> {
 
 impl<M: RequestKind + Codec + Send + 'static> Post<M> {
     /// Send `msg` with the commit of the handler that runs (where there is none, at once). Never `Full`. `Failed` at the post's limit,
-    /// `Gone` when the plugin that made it has been removed.
+    /// `Gone` when the plugin that made it has been removed. A message larger than the
+    /// current target's per-place limit gives `TooLarge` before taking a place in the post.
+    /// Removal or replacement before delivery may still cause a counted drop.
     pub fn send(&self, msg: M) -> Result<(), CallError> {
         let post = &self.0;
         if post.queue.lock().ended {
@@ -160,6 +163,17 @@ impl<M: RequestKind + Codec + Send + 'static> Post<M> {
                 "the post to `{}` ended with the plugin that made it, {}",
                 post.to, post.from
             )));
+        }
+        if let Ok((_, core)) = funga_stroma_core::system::resolve_follow_handle(post.target)
+            && let Some(limits) = core.queue_limits()
+        {
+            let limit = limits.queue.per_message();
+            let size = msg
+                .message_size()
+                .ok_or_else(|| CallError::Failed("cannot measure posted message".into()))?;
+            if size > limit {
+                return Err(CallError::TooLarge { size, limit });
+            }
         }
         if post.taken.fetch_add(1, Ordering::SeqCst) >= post.max {
             post.taken.fetch_sub(1, Ordering::SeqCst);
@@ -194,6 +208,7 @@ impl<M: RequestKind + Codec + Send + 'static> Post<M> {
             sys: Arc::downgrade(&sys.0),
             from,
             to: core.label(),
+            target: to.id,
             max,
             queue: Mutex::new(Queue {
                 waiting: VecDeque::new(),
@@ -250,7 +265,7 @@ impl<M: RequestKind + Codec + Send + 'static> End<M> {
                 came.changed().await;
                 continue;
             };
-            let sent = imp::send_from_post(to.id, msg).await;
+            let sent = imp::send_wait(imp::Destination::Named(to.id), msg).await;
             post.queue.lock().leaving = None;
             match sent {
                 Ok(()) => {

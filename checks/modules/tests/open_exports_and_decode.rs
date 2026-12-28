@@ -208,6 +208,9 @@ fn refuse_open_exports_post_load_revokes_existing_modules_immediately() {
 struct WrongShapeWasmCmd(u8);
 
 impl Codec for WrongShapeWasmCmd {
+    fn encoded_len(&self) -> Option<usize> {
+        self.0.encoded_len()
+    }
     const SHAPE_FP: u64 = <WasmRecvCmd as Codec>::SHAPE_FP;
     fn encode(&self, w: &mut Vec<u8>) {
         self.0.encode(w);
@@ -379,7 +382,9 @@ fn receiver_decode_failures_are_counted_and_logged_natively_and_in_module() {
     assert!(rt.slot_decode_failures("hostile-dec/BadEv@1") >= 1);
 
     // Part C: native -> module wrong-shape request (tell and ask) and state.
-    cli.bad_wasm_cmd.tell(WrongShapeWasmCmd(5)).expect("tell bad wasm cmd");
+    cli.bad_wasm_cmd
+        .try_send(WrongShapeWasmCmd(5))
+        .expect("tell bad wasm cmd");
     let _ = rt.run_until_settled(5_000);
     assert_eq!(rt.slot_decode_failures("hostile-dec/WasmCmd@1"), 1);
 

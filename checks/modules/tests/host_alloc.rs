@@ -230,6 +230,6 @@ fn host_apply_single_alloc_per_retained_write() {
         .expect("send 16");
     assert_eq!(
         send_rep.warm_allocs, 0,
-        "To::send must perform 0 warm guest heap allocations across 16 sends"
+        "To::try_send must perform 0 warm guest heap allocations across 16 sends"
     );
 }

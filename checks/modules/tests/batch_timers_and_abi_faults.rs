@@ -124,7 +124,7 @@ fn mixed_sender_batch_items_native_stepped_and_wasmtime() {
     });
     h.settle();
     nat_mix_to
-        .tell(MixBatchMsg {
+        .try_send(MixBatchMsg {
             tag: "from-native".into(),
         })
         .expect("native tell");
@@ -181,8 +181,8 @@ fn mixed_sender_batch_items_native_stepped_and_wasmtime() {
         }
     }
     let (_hnb, (np_to, np_out)) = h.rt.add(NatBatchPlugin, ()).unwrap();
-    np_to.tell(NatCheck("x".into())).unwrap();
-    np_to.tell(NatCheck("y".into())).unwrap();
+    np_to.try_send(NatCheck("x".into())).unwrap();
+    np_to.try_send(NatCheck("y".into())).unwrap();
     h.settle();
     assert_eq!(
         np_out.get().unwrap().unwrap().0,
@@ -301,7 +301,7 @@ fn mixed_sender_batch_items_native_stepped_and_wasmtime() {
             .app
             .block_on(r_cmd_a.ask(PermReqCmd::SendMixBatch(vec!["ra".into()])))
             .unwrap();
-        rm_msg.tell(MixBatchMsg { tag: "rnat".into() }).unwrap();
+        rm_msg.try_send(MixBatchMsg { tag: "rnat".into() }).unwrap();
         let _ = env
             .app
             .block_on(r_cmd_b.ask(PermReqCmd::SendMixBatch(vec!["rb".into()])))
@@ -997,7 +997,7 @@ fn author_helpers_and_ungranted_optional_examples() {
         let sum_wasm = wasm_sum_rd.get().unwrap().unwrap();
         assert_eq!(sum_wasm.effective_milli, 21_500);
         assert!(!sum_wasm.bonus_active);
-        let _ = set_sensor.tell(SetSensor(25_000));
+        let _ = set_sensor.try_send(SetSensor(25_000));
         h.settle();
         assert_eq!(wasm_sum_rd.get().unwrap().unwrap().effective_milli, 25_000);
     }
@@ -1087,7 +1087,7 @@ fn author_helpers_and_ungranted_optional_examples() {
                 "wasm-watch-fam",
             )
             .unwrap();
-        let _ = put_peer.tell(PutPeer("carol".into(), true));
+        let _ = put_peer.try_send(PutPeer("carol".into(), true));
         h.settle();
         let r_wasm = wasm_roster.get().unwrap().unwrap();
         assert_eq!(r_wasm.online_peers, vec!["alice".to_string(), "carol".to_string()]);
@@ -1149,18 +1149,18 @@ fn watcher_gated_order_seq_late_attach_exporter_rebirth_and_table_bridge() {
         }
         let (_hc, set_checked) = h.rt.add(CheckedPub, "checked-pub").unwrap();
         let erased_st = funga_stroma_host::native::state(&sys, "rebirth/CheckedState@1", &[]).expect("state");
-        set_checked.tell(SetCheckedVal(42)).unwrap();
+        set_checked.try_send(SetCheckedVal(42)).unwrap();
         h.settle();
         assert_eq!(erased_st.order_seq(), 0);
         erased_st.add_order_seq_watcher();
         let cs1 = erased_st.order_seq();
         assert!(cs1 > 0);
-        set_checked.tell(SetCheckedVal(99)).unwrap();
+        set_checked.try_send(SetCheckedVal(99)).unwrap();
         h.settle();
         let cs2 = erased_st.order_seq();
         assert!(cs2 > cs1);
         erased_st.remove_order_seq_watcher();
-        set_checked.tell(SetCheckedVal(123)).unwrap();
+        set_checked.try_send(SetCheckedVal(123)).unwrap();
         h.settle();
         assert_eq!(erased_st.order_seq(), cs2);
     }
@@ -1285,8 +1285,8 @@ fn watcher_gated_order_seq_late_attach_exporter_rebirth_and_table_bridge() {
         });
         h.settle();
 
-        nat_msg.tell(NatMsg("m1".into())).unwrap();
-        wasm_msg.tell(MixBatchMsg { tag: "msg:m1".into() }).unwrap();
+        nat_msg.try_send(NatMsg("m1".into())).unwrap();
+        wasm_msg.try_send(MixBatchMsg { tag: "msg:m1".into() }).unwrap();
         h.settle();
 
         h_exp1.remove();
@@ -1464,7 +1464,7 @@ fn watcher_gated_order_seq_late_attach_exporter_rebirth_and_table_bridge() {
             }
 
             for i in 0..16u32 {
-                lw_msg.tell(StressMsg(i)).unwrap();
+                lw_msg.try_send(StressMsg(i)).unwrap();
             }
 
             let kind_str = if use_shared {
@@ -1480,9 +1480,9 @@ fn watcher_gated_order_seq_late_attach_exporter_rebirth_and_table_bridge() {
             let set_sh_c = set_shared;
             env.app.spawn_background("concurrent-writer", async move {
                 if use_shared {
-                    let _ = set_sh_c.tell(SetShared(base_v + 1));
+                    let _ = set_sh_c.try_send(SetShared(base_v + 1));
                 } else {
-                    let _ = set_sn_c.tell(SetSnap(base_v + 1));
+                    let _ = set_sn_c.try_send(SetSnap(base_v + 1));
                 }
             });
 

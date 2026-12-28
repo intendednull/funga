@@ -169,16 +169,16 @@ async fn on_async_send_rollback(
     if m.keyed {
         for idx in 0..m.count {
             inp.keyed_children
-                .send_async(idx, KeyedChildMsg(u64::from(idx)))
+                .try_send_dynamic(idx, KeyedChildMsg(u64::from(idx)))
                 .await?;
         }
     } else {
         for idx in 0..m.count {
-            dyn_cfg.undeclared.send_async(UndeclSink(u64::from(idx))).await?;
+            dyn_cfg.undeclared.try_send_dynamic(UndeclSink(u64::from(idx))).await?;
         }
     }
     if m.fail_after {
-        return Err(CallError::Failed("intentional rollback after send_async".into()));
+        return Err(CallError::Failed("intentional rollback after try_send_dynamic".into()));
     }
     Ok(Reply(m.count))
 }
@@ -200,7 +200,7 @@ fn on_stage_batch(
     local_cnt.runs = local_cnt.runs.saturating_add(1);
     st.val = m.state_val;
     inp.batch_ev.emit(BatchEv(m.emit_val))?;
-    inp.decl_sink.send(SinkMsg(m.send_val))?;
+    inp.decl_sink.try_send(SinkMsg(m.send_val))?;
     inp.batch_fam.put(
         m.fam_key,
         BatchRow {
@@ -259,7 +259,7 @@ async fn on_suite_cmd(
         }
         SuiteCmd::BurstDeclaredSend(n) => {
             for i in 0..n {
-                if let Err(e) = inp.decl_sink.send(SinkMsg(u64::from(i))) {
+                if let Err(e) = inp.decl_sink.try_send(SinkMsg(u64::from(i))) {
                     return Reply(Err(e));
                 }
             }
@@ -267,38 +267,40 @@ async fn on_suite_cmd(
         }
         SuiteCmd::BurstSetupDeclaredSend(n) => {
             for i in 0..n {
-                if let Err(e) = dyn_cfg.setup_declared.send(SetupDeclSink(u64::from(i))) {
+                if let Err(e) = dyn_cfg.setup_declared.try_send(SetupDeclSink(u64::from(i))) {
                     return Reply(Err(e));
                 }
             }
             Ok(SuiteReply::OkCount(n))
         }
-        SuiteCmd::TrySyncUndeclaredSend(v) => match dyn_cfg.undeclared.send(UndeclSink(v)) {
+        SuiteCmd::TrySyncUndeclaredSend(v) => match dyn_cfg.undeclared.try_send(UndeclSink(v)) {
             Ok(()) => Ok(SuiteReply::OkCount(1)),
             Err(e) => Err(e),
         },
         SuiteCmd::TryAsyncUndeclaredSend { count, fail_after } => {
             for i in 0..count {
-                if let Err(e) = dyn_cfg.undeclared.send_async(UndeclSink(u64::from(i))).await {
+                if let Err(e) = dyn_cfg.undeclared.try_send_dynamic(UndeclSink(u64::from(i))).await {
                     return Reply(Err(e));
                 }
             }
             if fail_after {
-                return Reply(Err(CallError::Failed("intentional rollback after send_async".into())));
+                return Reply(Err(CallError::Failed(
+                    "intentional rollback after try_send_dynamic".into(),
+                )));
             }
             Ok(SuiteReply::OkCount(count))
         }
         SuiteCmd::KeyedSendAsync { keys, fail_after } => {
             let mut sent = 0u32;
             for (idx, k) in keys.into_iter().enumerate() {
-                if let Err(e) = inp.keyed_children.send_async(k, KeyedChildMsg(idx as u64)).await {
+                if let Err(e) = inp.keyed_children.try_send_dynamic(k, KeyedChildMsg(idx as u64)).await {
                     return Reply(Err(e));
                 }
                 sent = sent.saturating_add(1);
             }
             if fail_after {
                 return Reply(Err(CallError::Failed(
-                    "intentional rollback after keyed send_async".into(),
+                    "intentional rollback after keyed try_send_dynamic".into(),
                 )));
             }
             Ok(SuiteReply::OkCount(sent))
@@ -325,7 +327,7 @@ async fn on_suite_cmd(
             if let Err(e) = inp.batch_ev.emit(BatchEv(emit_val)) {
                 return Reply(Err(e));
             }
-            if let Err(e) = inp.decl_sink.send(SinkMsg(send_val)) {
+            if let Err(e) = inp.decl_sink.try_send(SinkMsg(send_val)) {
                 return Reply(Err(e));
             }
             if let Err(e) = inp.batch_fam.put(
@@ -473,7 +475,7 @@ fn on_ext_watch(
     mut counters: Local<ExtWatchCounters>,
 ) -> Out<ExtWatchOutcome> {
     let epoch = state.epoch;
-    match sink.send(ExtWatchSink(epoch)) {
+    match sink.try_send(ExtWatchSink(epoch)) {
         Ok(()) => counters.delivered = counters.delivered.saturating_add(1),
         Err(_) => counters.refused = counters.refused.saturating_add(1),
     }

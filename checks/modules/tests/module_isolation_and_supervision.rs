@@ -87,7 +87,7 @@ fn default_ticker_and_direct_interrupts_stop_spinning_modules() {
             .expect("running");
 
         let (h_cli, cli) = rt.add(SpinAndTrapClient, ()).expect("SpinAndTrapClient");
-        cli.spin.send(SpinReq).unwrap();
+        cli.spin.try_send(SpinReq).unwrap();
         let dl = Instant::now() + Duration::from_secs(10);
         while loaded.m.health().in_call_since_ns == 0 {
             assert!(Instant::now() < dl, "spinner never entered guest call");
@@ -105,7 +105,7 @@ fn default_ticker_and_direct_interrupts_stop_spinning_modules() {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        cli.spin.send(SpinReq).unwrap();
+        cli.spin.try_send(SpinReq).unwrap();
         let dl3 = Instant::now() + Duration::from_secs(10);
         while loaded.m.health().in_call_since_ns == 0 {
             assert!(Instant::now() < dl3);
@@ -171,7 +171,7 @@ fn requested_restarts_never_hit_crash_limit_and_unload_interrupts_backoff() {
 
     // Trigger a crash into 5s backoff and unload immediately: unload must not wait out backoff.
     let (h_tcli, tcli) = rt.add(SpinAndTrapClient, ()).expect("SpinAndTrapClient");
-    let _ = tcli.trap.send(TrapReq);
+    let _ = tcli.trap.try_send(TrapReq);
     host.wait_status(
         &loaded.m,
         |s| matches!(s, ModStatus::Restarting),
@@ -1099,7 +1099,7 @@ fn asking_private_failed_or_gone_module_targets_fails_immediately() {
         .unwrap();
     assert!(matches!(res_priv_to, Err(CallError::Refused(ref r)) if r.reason == RefusalReason::PrivateSlot));
 
-    let res_priv_send = priv_inc.send(PrivIncReq(7));
+    let res_priv_send = priv_inc.try_send(PrivIncReq(7));
     assert!(matches!(res_priv_send, Err(CallError::Refused(ref r)) if r.reason == RefusalReason::PrivateSlot));
 
     // Cross-module call to a private message fails with PrivateSlot even with Dir::Call granted.

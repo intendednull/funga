@@ -42,8 +42,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `Runtime::builder().build()` is the real thing; a test steps the same plugins, with a clock of its own.
     let rt = Runtime::stepped(42);
     let (_plugin, counter) = rt.add(Counter, ())?;
-    counter.add.tell(Add(2))?;
-    counter.add.tell(Add(3))?;
+    counter.add.try_send(Add(2))?;
+    counter.add.try_send(Add(3))?;
     rt.run_until_settled(1_000);
     assert_eq!(counter.count.get(), Ok(Some(Count(5))));
     Ok(())

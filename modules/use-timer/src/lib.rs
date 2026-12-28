@@ -80,7 +80,7 @@ pub fn wire_use_timer(s: &mut Setup, period: Duration) -> UseTimerFace {
 
     s.actor(on_arm_reminder, (arm_reminder, reminder_fired));
     s.every(period, tick, PeriodicTick);
-    let _ = boot.tell(BootMark {
+    let _ = boot.try_send(BootMark {
         restarted: funga_stroma::was_restarted(),
     });
 

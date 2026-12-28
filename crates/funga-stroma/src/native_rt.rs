@@ -1338,7 +1338,7 @@ impl ErasedGroupMailbox {
             peek_fn: Box::new(move || mb1.peek_seq()),
             recv_one_fn: Box::new(move || mb2.try_recv().map(raw)),
             recv_if_fn: None,
-            decline: Some(DeclineSource {
+            decline: (!M::MOVED).then(|| DeclineSource {
                 give_back: Box::new(move |seq| mb9.give_back(seq)),
                 start_copy: Box::new(move |seq| {
                     let (bytes, mut p) = mb5.start_on_copy(seq, |e| {
@@ -3347,7 +3347,7 @@ fn start_actor_task<F: Future<Output = ()> + Send + 'static>(
 /// provider plugin, which wait on the outside world and so cannot be handlers.
 ///
 /// A task runs on the runtime's native workers (the stepped runtime's executor on a stepped
-/// runtime), with the runtime bound so handles work in it: a `send_async` from a task waits for a
+/// runtime), with the runtime bound so handles work in it: a `send` from a task waits for a
 /// place. It starts once the plugin's `build` has succeeded, and it is dropped, wherever it is
 /// waiting, when the plugin is removed. Each task counts as an actor of the plugin.
 #[derive(Clone)]
@@ -3718,6 +3718,7 @@ impl NativeSetupInner {
         &mut self,
         key: M::Key,
         private: bool,
+        queue: crate::Queue,
         errors: &mut Vec<SetupError>,
     ) -> To<M>
     where
@@ -3738,14 +3739,10 @@ impl NativeSetupInner {
             }
             self.note_existing_placeholder(M::NAME, &[], &kb);
         }
-        match self.sys.declare_request_core::<M>(
-            self.scope,
-            vis,
-            &[],
-            key,
-            funga_stroma_core::system::DEFAULT_MAILBOX,
-            Overload::TellSender,
-        ) {
+        match self
+            .sys
+            .declare_request_core::<M>(self.scope, vis, &[], key, queue, Overload::TellSender)
+        {
             Ok(core) => {
                 if let Status::Failed(reason) = core.status() {
                     errors.push(SetupError::new(
@@ -3780,6 +3777,7 @@ impl NativeSetupInner {
         scope: &Key,
         key: M::Key,
         private: bool,
+        queue: crate::Queue,
         errors: &mut Vec<SetupError>,
     ) -> To<M>
     where
@@ -3795,14 +3793,10 @@ impl NativeSetupInner {
             let kb = funga_stroma_core::Key::encode_key(&key);
             self.note_existing_placeholder(M::NAME, &ns, &kb);
         }
-        match self.sys.declare_request_core::<M>(
-            self.scope,
-            vis,
-            &ns,
-            key,
-            funga_stroma_core::system::DEFAULT_MAILBOX,
-            Overload::TellSender,
-        ) {
+        match self
+            .sys
+            .declare_request_core::<M>(self.scope, vis, &ns, key, queue, Overload::TellSender)
+        {
             Ok(core) => {
                 if let Status::Failed(reason) = core.status() {
                     errors.push(SetupError::new(
@@ -3902,7 +3896,7 @@ impl NativeSetupInner {
         M::Reply: Codec,
     {
         let prev = errors.len();
-        let slot = self.message::<M>(key, false, errors);
+        let slot = self.message::<M>(key, false, M::QUEUE, errors);
         if errors.len() > prev { None } else { Some(slot) }
     }
 
@@ -6119,7 +6113,7 @@ impl NativeSetupInner {
                     let _rt = funga_stroma_core::seam::enter_rt_ref(&sys.rt);
                     let _sg = funga_stroma_core::seam::enter_sys(sys.sys_key());
                     let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-                    target.tell(msg.clone())
+                    target.try_send(msg.clone())
                 };
                 match sent {
                     Ok(()) | Err(CallError::Full | CallError::DroppedOldest | CallError::Superseded) => {}
@@ -6192,6 +6186,13 @@ impl NativeSetupInner {
         // Per-handler `Local<T>` on a group handler is a SetupError;
         // declare shared group-local state once via `.local_default::<L>()` / `.local_with(f)`.
         for m in &members {
+            if !m.declines_on.is_empty() && m.native_mb.as_ref().is_some_and(|mb| mb.decline.is_none()) {
+                errors.push(SetupError::new(
+                    m.kind,
+                    "a moved message cannot be copied for decline",
+                    "use a wire message or handle Full explicitly",
+                ));
+            }
             if m.extra_metas.iter().any(|meta| matches!(meta, ParamMeta::Local)) {
                 let msg = format!("per-handler `Local<T>` is not allowed on group handler `{}`", m.kind);
                 errors.push(SetupError::new(
@@ -9364,7 +9365,7 @@ where
                         let _rt = funga_stroma_core::seam::enter_rt_ref(&sys.rt);
                         let _sg = funga_stroma_core::seam::enter_sys(sys.sys_key());
                         let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-                        target.tell(msg)
+                        target.try_send(msg)
                     };
                     if let Err(e) = sent
                         && !matches!(e, CallError::Stopped | CallError::Gone(_))
@@ -9429,7 +9430,7 @@ where
                         let _rt = funga_stroma_core::seam::enter_rt_ref(&sys.rt);
                         let _sg = funga_stroma_core::seam::enter_sys(sys.sys_key());
                         let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-                        target.tell(msg)
+                        target.try_send(msg)
                     };
                     if let Err(e) = sent
                         && !matches!(e, CallError::Stopped | CallError::Gone(_))

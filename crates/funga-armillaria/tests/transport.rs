@@ -52,73 +52,62 @@ async fn echo(m: In<Inbound>, send: ToFamily<Outbound>) -> Result<(), CallError>
     let Inbound { conn, frame } = m.into_inner();
     if let Frame::Text(t) = &frame {
         if t == "close" {
-            return send
-                .send_async(
-                    conn,
-                    Outbound::Close(CloseKind::Closed {
-                        code: 4000,
-                        reason: "bye".into(),
-                    }),
-                )
-                .await;
+            return send.try_send(
+                conn,
+                Outbound::Close(CloseKind::Closed {
+                    code: 4000,
+                    reason: "bye".into(),
+                }),
+            );
         }
         if t == "close_no_code" {
-            return send.send_async(conn, Outbound::Close(CloseKind::ClosedNoCode)).await;
+            return send.try_send(conn, Outbound::Close(CloseKind::ClosedNoCode));
         }
         if t == "close_1005" {
-            return send
-                .send_async(
-                    conn,
-                    Outbound::Close(CloseKind::Closed {
-                        code: 1005,
-                        reason: "ignored".into(),
-                    }),
-                )
-                .await;
+            return send.try_send(
+                conn,
+                Outbound::Close(CloseKind::Closed {
+                    code: 1005,
+                    reason: "ignored".into(),
+                }),
+            );
         }
         if t == "close_1006" {
-            return send
-                .send_async(
-                    conn,
-                    Outbound::Close(CloseKind::Closed {
-                        code: 1006,
-                        reason: "abnormal".into(),
-                    }),
-                )
-                .await;
+            return send.try_send(
+                conn,
+                Outbound::Close(CloseKind::Closed {
+                    code: 1006,
+                    reason: "abnormal".into(),
+                }),
+            );
         }
         if t == "close_1015" {
-            return send
-                .send_async(
-                    conn,
-                    Outbound::Close(CloseKind::Closed {
-                        code: 1015,
-                        reason: "tls".into(),
-                    }),
-                )
-                .await;
+            return send.try_send(
+                conn,
+                Outbound::Close(CloseKind::Closed {
+                    code: 1015,
+                    reason: "tls".into(),
+                }),
+            );
         }
         if t == "close_long_utf8" {
             let reason = "é".repeat(80); // 160 bytes; must truncate on char boundary to 122 bytes
-            return send
-                .send_async(conn, Outbound::Close(CloseKind::Closed { code: 4001, reason }))
-                .await;
+            return send.try_send(conn, Outbound::Close(CloseKind::Closed { code: 4001, reason }));
         }
         if t == "terminate" {
-            return send.send_async(conn, Outbound::Terminate).await;
+            return send.try_send(conn, Outbound::Terminate);
         }
         let mut words = t.split(' ');
         if words.next() == Some("flood") {
             let count: usize = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
             let bytes: usize = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
             for _ in 0..count {
-                send.send_async(conn, Outbound::Frame(Frame::Binary(vec![7u8; bytes])))
-                    .await?;
+                send.try_send(conn, Outbound::Frame(Frame::Binary(vec![7u8; bytes])))?;
             }
             return Ok(());
         }
     }
-    send.send_async(conn, Outbound::Frame(frame)).await
+    send.try_send(conn, Outbound::Frame(frame))
 }
 
 // Helpers
@@ -1011,7 +1000,7 @@ fn websocket_config_size_limits() {
     async_io::block_on(
         cli_face
             .send
-            .send_async(conn_id, Outbound::Frame(Frame::Binary(payload.clone()))),
+            .send(conn_id, Outbound::Frame(Frame::Binary(payload.clone()))),
     )
     .expect("send 17 MiB");
     let got = cli_rx.recv_blocking().expect("echoed 17 MiB");
@@ -1055,7 +1044,7 @@ impl Plugin for Lets {
                         Frame::Text(text) => format!("{} bytes", text.len()),
                         Frame::Binary(bytes) => format!("{} bytes", bytes.len()),
                     };
-                    send.send_async(conn, Outbound::Frame(Frame::Text(said))).await
+                    send.try_send(conn, Outbound::Frame(Frame::Text(said)))
                 }
             };
             sub.actor(on_frame, (frames, face.send));
@@ -1395,10 +1384,10 @@ fn ws_client_memory_echo_and_slow_reader_high_water() {
     // Text and binary echo.
     let send = cli_face.send;
     run(&rt, async move {
-        send.send_async(fast, Outbound::Frame(Frame::Text("hello".into())))
+        send.send(fast, Outbound::Frame(Frame::Text("hello".into())))
             .await
             .expect("send text");
-        send.send_async(fast, Outbound::Frame(Frame::Binary(vec![1, 2, 3, 4])))
+        send.send(fast, Outbound::Frame(Frame::Binary(vec![1, 2, 3, 4])))
             .await
             .expect("send bin");
     });
@@ -1423,7 +1412,7 @@ fn ws_client_memory_echo_and_slow_reader_high_water() {
     run(&rt, async move {
         for _ in 0..8 {
             let _ = send
-                .send_async(slow, Outbound::Frame(Frame::Binary(vec![9u8; 256 * 1024])))
+                .send(slow, Outbound::Frame(Frame::Binary(vec![9u8; 256 * 1024])))
                 .await;
         }
     });
@@ -1437,7 +1426,7 @@ fn ws_client_memory_echo_and_slow_reader_high_water() {
 
     // Fast sibling still echoes.
     run(&rt, async move {
-        send.send_async(fast, Outbound::Frame(Frame::Text("still ok".into())))
+        send.send(fast, Outbound::Frame(Frame::Text("still ok".into())))
             .await
             .expect("send");
     });
@@ -1492,12 +1481,7 @@ fn ws_client_tcp_echo_and_ping_pong_keepalive() {
     assert!(got_pong, "expected WebSocket Pong event from keepalive ping");
 
     // Echo still works alongside pings.
-    async_io::block_on(
-        cli_face
-            .send
-            .send_async(conn_id, Outbound::Frame(Frame::Text("hi".into()))),
-    )
-    .expect("send");
+    async_io::block_on(cli_face.send.send(conn_id, Outbound::Frame(Frame::Text("hi".into())))).expect("send");
     assert_eq!(
         frames_rx.recv_blocking().ok(),
         Some((conn_id, Frame::Text("hi".into())))
@@ -1556,7 +1540,7 @@ async fn ack_big(m: In<Inbound>, send: ToFamily<Outbound>) -> Result<(), CallErr
         Frame::Binary(b) => Frame::Text(format!("ack:{}", b.len())),
         other => other,
     };
-    send.send_async(conn, Outbound::Frame(reply)).await
+    send.try_send(conn, Outbound::Frame(reply))
 }
 
 fn client_crash_case(crash: Option<(AwaitPointKind, u64)>) -> (u64, u64) {
@@ -1630,7 +1614,7 @@ fn client_crash_case(crash: Option<(AwaitPointKind, u64)>) -> (u64, u64) {
     let big_len = 4 * funga_armillaria::PIPE_CAPACITY;
     let big = vec![7u8; big_len];
     run(&rt, async move {
-        let _ = send.send_async(b, Outbound::Frame(Frame::Binary(big))).await;
+        let _ = send.send(b, Outbound::Frame(Frame::Binary(big))).await;
     });
     let _ = rt.run_until_settled(1_000_000);
     rt.clear_await_hook();
@@ -1650,10 +1634,10 @@ fn client_crash_case(crash: Option<(AwaitPointKind, u64)>) -> (u64, u64) {
 
     // Siblings `a` and `c` stay alive and echo cleanly.
     run(&rt, async move {
-        send.send_async(a, Outbound::Frame(Frame::Text("a ok".into())))
+        send.send(a, Outbound::Frame(Frame::Text("a ok".into())))
             .await
             .expect("a");
-        send.send_async(c, Outbound::Frame(Frame::Text("c ok".into())))
+        send.send(c, Outbound::Frame(Frame::Text("c ok".into())))
             .await
             .expect("c");
     });
@@ -1740,7 +1724,7 @@ fn transport_and_client_buffered_bytes_track_live_queue_drain_and_close() {
     let send = srv_face.send;
     run(&rt, async move {
         for _ in 0..frame_count {
-            send.send_async(srv_conn, Outbound::Frame(Frame::Binary(vec![0x5a; frame_bytes])))
+            send.send(srv_conn, Outbound::Frame(Frame::Binary(vec![0x5a; frame_bytes])))
                 .await
                 .expect("queue");
         }
@@ -1809,7 +1793,7 @@ fn transport_and_client_buffered_bytes_track_live_queue_drain_and_close() {
     run(&rt, async move {
         for _ in 0..frame_count {
             cli_send
-                .send_async(cli_conn, Outbound::Frame(Frame::Binary(vec![0x3c; frame_bytes])))
+                .send(cli_conn, Outbound::Frame(Frame::Binary(vec![0x3c; frame_bytes])))
                 .await
                 .expect("cli queue");
         }
@@ -1837,7 +1821,7 @@ fn transport_and_client_buffered_bytes_track_live_queue_drain_and_close() {
 
     // Terminate client connection -> None.
     run(&rt, async move {
-        let _ = cli_send.send_async(cli_conn, Outbound::Terminate).await;
+        let _ = cli_send.send(cli_conn, Outbound::Terminate).await;
     });
     let _ = rt.run_until_settled(200_000);
     assert_eq!(cli_buffers.buffered_bytes(cli_conn), None);
@@ -2013,12 +1997,7 @@ fn ws_client_dials_a_host_by_its_name() {
     };
     let conn = dial("localhost", port);
     wait_for_open(&cli_face, 1);
-    async_io::block_on(
-        cli_face
-            .send
-            .send_async(conn, Outbound::Frame(Frame::Text("hi".into()))),
-    )
-    .expect("send");
+    async_io::block_on(cli_face.send.send(conn, Outbound::Frame(Frame::Text("hi".into())))).expect("send");
     assert_eq!(
         frames_rx.recv_blocking().expect("echo"),
         (conn, Frame::Text("hi".into()))
@@ -2072,7 +2051,6 @@ fn fault_sweep_memory_echo_with_a_late_frame_answer() {
 
 #[cfg(feature = "faults")]
 #[test]
-#[ignore = "known fault: Consumer ignores Full between checking room and starting the frame request"]
 fn fault_sweep_first_frame_is_not_lost_if_admission_races_the_room_check() {
     use funga_stroma::faults::{Fault, Plan, sweep};
     sweep(0..1, [Plan::default().once("transport/Inbound@2", Fault::Full)], |rt| {

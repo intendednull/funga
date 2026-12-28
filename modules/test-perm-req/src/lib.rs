@@ -32,7 +32,7 @@ async fn on_req_cmd(
                 let now = funga_stroma::try_now_ns()?;
                 let rand_bytes = funga_stroma::random_bytes_async(8).await?;
                 let reply = backend.ask(ReqBackendPing(v)).await?;
-                let _ = rec.tell(RecordRun {
+                let _ = rec.try_send(RecordRun {
                     reply,
                     now_ns: now,
                     rand_len: rand_bytes.len() as u32,
@@ -42,7 +42,7 @@ async fn on_req_cmd(
             PermReqCmd::SendMixBatch(tags) => {
                 let n = tags.len() as u64;
                 for tag in tags {
-                    mix.tell(MixBatchMsg { tag })?;
+                    mix.try_send(MixBatchMsg { tag })?;
                 }
                 Ok(n)
             }

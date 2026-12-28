@@ -382,12 +382,12 @@ fn handler_group_events_and_messages_run_in_arrival_order_native_and_module() {
             .expect("MixedGroupPlugin");
         let _ = rt.run_until_settled(2_000);
 
-        gf.msg.tell(GroupMixMsg { seq: 1 }).unwrap();
+        gf.msg.try_send(GroupMixMsg { seq: 1 }).unwrap();
         ev_tx.emit(GroupMixEv { seq: 2 }).unwrap();
-        gf.msg.tell(GroupMixMsg { seq: 3 }).unwrap();
+        gf.msg.try_send(GroupMixMsg { seq: 3 }).unwrap();
         ev_tx.emit(GroupMixEv { seq: 4 }).unwrap();
         ev_tx.emit(GroupMixEv { seq: 5 }).unwrap();
-        gf.msg.tell(GroupMixMsg { seq: 6 }).unwrap();
+        gf.msg.try_send(GroupMixMsg { seq: 6 }).unwrap();
         let _ = rt.run_until_settled(5_000);
 
         let log = gf.log.get().unwrap().unwrap();
@@ -430,12 +430,12 @@ fn handler_group_events_and_messages_run_in_arrival_order_native_and_module() {
         }
         let (h_cli, (msg_tx, log_r)) = rt.add(MixCli, "mix-cli").expect("MixCli");
 
-        msg_tx.tell(GroupMixMsg { seq: 1 }).unwrap();
+        msg_tx.try_send(GroupMixMsg { seq: 1 }).unwrap();
         ev_tx.emit(GroupMixEv { seq: 2 }).unwrap();
-        msg_tx.tell(GroupMixMsg { seq: 3 }).unwrap();
+        msg_tx.try_send(GroupMixMsg { seq: 3 }).unwrap();
         ev_tx.emit(GroupMixEv { seq: 4 }).unwrap();
         ev_tx.emit(GroupMixEv { seq: 5 }).unwrap();
-        msg_tx.tell(GroupMixMsg { seq: 6 }).unwrap();
+        msg_tx.try_send(GroupMixMsg { seq: 6 }).unwrap();
         let _ = rt.run_until_settled(5_000);
 
         let log = log_r.get().unwrap().unwrap();

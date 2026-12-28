@@ -468,7 +468,7 @@ fn no_reader_holds_past_versions_open() {
         ModStatus::Running
     );
     let (h_cli, ctl_to) = rt.add(ContractCli, ()).expect("ContractCli");
-    ctl_to.send(ContractCmd::SpinForever).expect("send spin");
+    ctl_to.try_send(ContractCmd::SpinForever).expect("send spin");
     let dl = Instant::now() + Duration::from_secs(5);
     while loaded.m.health().in_call_since_ns == 0 {
         assert!(Instant::now() < dl, "spinner never entered module call");

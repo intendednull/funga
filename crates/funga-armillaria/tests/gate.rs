@@ -46,8 +46,7 @@ async fn echo(
     let Inbound { conn, frame } = m.into_inner();
     let Frame::Text(text) = frame else { return Ok(()) };
     let Connection { path, admitted, .. } = member.get()?.unwrap_or_default();
-    send.send_async(conn, Outbound::Frame(Frame::Text(format!("{text} {path} {admitted}"))))
-        .await
+    send.try_send(conn, Outbound::Frame(Frame::Text(format!("{text} {path} {admitted}"))))
 }
 
 struct Rig {

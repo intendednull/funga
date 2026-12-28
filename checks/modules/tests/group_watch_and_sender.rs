@@ -220,7 +220,7 @@ fn module_group_watch_coalesces_suppresses_equal_and_stops_on_revoke() {
     // 3. Coalescing while module async group handler is busy: pause around 20 updates, or hold busy
     //    for 150ms while sending 20 updates and an event.
     imp.group_call
-        .tell(SvcGroupCall {
+        .try_send(SvcGroupCall {
             label: "busy".into(),
             sleep_ms: 150,
         })
@@ -538,9 +538,9 @@ fn sender_module_name_survives_caller_unload_while_in_flight() {
 
     // Hold service group busy for 50ms from caller-a, queue a call from caller-b behind it, then
     // unload caller-b before the 50ms sleep completes.
-    ca.tell(CallerCmd::CallGroup("hold-a".into(), 50)).unwrap();
+    ca.try_send(CallerCmd::CallGroup("hold-a".into(), 50)).unwrap();
     let _ = rt.run_until_settled(2_000);
-    cb.tell(CallerCmd::CallGroup("queued-b".into(), 0)).unwrap();
+    cb.try_send(CallerCmd::CallGroup("queued-b".into(), 0)).unwrap();
     let _ = rt.run_until_settled(2_000);
     {
         let h = host.clone();
@@ -716,13 +716,13 @@ fn batch_sender_identity_matches_between_native_and_module() {
 
     host.pause(&svc_mod);
     svc.batch_item
-        .tell(SvcBatchItem {
+        .try_send(SvcBatchItem {
             label: "n1".into(),
             fail_on_err: false,
         })
         .unwrap();
     svc.batch_item
-        .tell(SvcBatchItem {
+        .try_send(SvcBatchItem {
             label: "n2".into(),
             fail_on_err: false,
         })
@@ -756,7 +756,7 @@ fn batch_sender_identity_matches_between_native_and_module() {
         CallerReply::Ack
     );
     svc.batch_item
-        .tell(SvcBatchItem {
+        .try_send(SvcBatchItem {
             label: "mix-wn".into(),
             fail_on_err: false,
         })
@@ -793,7 +793,7 @@ fn batch_sender_identity_matches_between_native_and_module() {
     let wasm_obs = svc.state.get().unwrap().unwrap().batch_obs;
 
     // Part B: native plugin Batch<NatBatchItem> across the same five scenarios.
-    nat.hold.tell(NatHold(50)).unwrap();
+    nat.hold.try_send(NatHold(50)).unwrap();
     let _ = rt.run_until_settled(2_000);
     assert_eq!(
         rt.block_on(ca.ask(CallerCmd::SendNatBatch(vec!["a1".into(), "a2".into()])))
@@ -804,16 +804,16 @@ fn batch_sender_identity_matches_between_native_and_module() {
     let _ = rt.advance_by(Duration::from_millis(60), 5_000);
     let _ = rt.run_until_settled(5_000);
 
-    nat.hold.tell(NatHold(50)).unwrap();
+    nat.hold.try_send(NatHold(50)).unwrap();
     let _ = rt.run_until_settled(2_000);
     nat.batch
-        .tell(NatBatchItem {
+        .try_send(NatBatchItem {
             label: "n1".into(),
             fail_on_err: false,
         })
         .unwrap();
     nat.batch
-        .tell(NatBatchItem {
+        .try_send(NatBatchItem {
             label: "n2".into(),
             fail_on_err: false,
         })
@@ -821,7 +821,7 @@ fn batch_sender_identity_matches_between_native_and_module() {
     let _ = rt.advance_by(Duration::from_millis(60), 5_000);
     let _ = rt.run_until_settled(5_000);
 
-    nat.hold.tell(NatHold(50)).unwrap();
+    nat.hold.try_send(NatHold(50)).unwrap();
     let _ = rt.run_until_settled(2_000);
     assert_eq!(
         rt.block_on(ca.ask(CallerCmd::SendNatBatch(vec!["mix-a".into()])))
@@ -838,7 +838,7 @@ fn batch_sender_identity_matches_between_native_and_module() {
     let _ = rt.advance_by(Duration::from_millis(60), 5_000);
     let _ = rt.run_until_settled(5_000);
 
-    nat.hold.tell(NatHold(50)).unwrap();
+    nat.hold.try_send(NatHold(50)).unwrap();
     let _ = rt.run_until_settled(2_000);
     assert_eq!(
         rt.block_on(ca.ask(CallerCmd::SendNatBatch(vec!["mix-wa".into()])))
@@ -847,7 +847,7 @@ fn batch_sender_identity_matches_between_native_and_module() {
         CallerReply::Ack
     );
     nat.batch
-        .tell(NatBatchItem {
+        .try_send(NatBatchItem {
             label: "mix-wn".into(),
             fail_on_err: false,
         })
@@ -855,7 +855,7 @@ fn batch_sender_identity_matches_between_native_and_module() {
     let _ = rt.advance_by(Duration::from_millis(60), 5_000);
     let _ = rt.run_until_settled(5_000);
 
-    nat.hold.tell(NatHold(50)).unwrap();
+    nat.hold.try_send(NatHold(50)).unwrap();
     let _ = rt.run_until_settled(2_000);
     let fa_nat = ca.ask(CallerCmd::AskNatBatch {
         label: "fail-a".into(),

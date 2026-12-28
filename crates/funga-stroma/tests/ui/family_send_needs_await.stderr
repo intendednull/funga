@@ -1,0 +1,12 @@
+error[E0308]: mismatched types
+  --> tests/ui/family_send_needs_await.rs:13:28
+   |
+13 |     let _: Result<(), _> = children.send(m.0, ChildMsg(1));
+   |            -------------   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<(), _>`, found future
+   |            |
+   |            expected due to this
+   |
+help: try wrapping the expression in `Err`
+   |
+13 |     let _: Result<(), _> = Err(children.send(m.0, ChildMsg(1)));
+   |                            ++++                               +

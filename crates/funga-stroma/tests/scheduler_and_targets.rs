@@ -46,7 +46,7 @@ struct Counters {
 fn on_tick(m: In<Tick>, me: To<Tick>, c: Config<Arc<Counters>>) {
     c.ticks.fetch_add(1, Ordering::Relaxed);
     if !c.stop.load(Ordering::Relaxed) {
-        let _ = me.send(Tick(m.0.wrapping_add(1)));
+        let _ = me.try_send(Tick(m.0.wrapping_add(1)));
     }
 }
 
@@ -61,12 +61,12 @@ impl Plugin for SelfSender {
 }
 
 fn on_ping(m: In<Ping>, back: To<Pong>) {
-    let _ = back.send(Pong(m.0));
+    let _ = back.try_send(Pong(m.0));
 }
 fn on_pong(m: In<Pong>, ping: To<Ping>, c: Config<Arc<Counters>>) {
     c.round_trips.fetch_add(1, Ordering::Relaxed);
     if !c.stop.load(Ordering::Relaxed) {
-        let _ = ping.send(Ping(m.0.wrapping_add(1)));
+        let _ = ping.try_send(Ping(m.0.wrapping_add(1)));
     }
 }
 
@@ -107,12 +107,12 @@ fn self_sending_actor_yields_its_only_worker() {
     let c = Arc::new(Counters::default());
     let (_h1, tick) = rt.add(SelfSender(c.clone()), "s").expect("self-sender");
     let (_h2, kick) = rt.add(Pairs(1, c.clone()), "p").expect("pair");
-    tick.send(Tick(0)).expect("start self-sender");
+    tick.try_send(Tick(0)).expect("start self-sender");
     wait_until("the self-sender to start", Duration::from_secs(10), || {
         c.ticks.load(Ordering::Relaxed) > 1000
     });
     for k in &kick {
-        k.send(Pong(0)).expect("start pair");
+        k.try_send(Pong(0)).expect("start pair");
     }
     wait_until(
         "the pair to make progress beside the self-sender",
@@ -132,9 +132,9 @@ fn self_sending_actor_ends_every_stepped_step() {
         let c = Arc::new(Counters::default());
         let (_h1, tick) = rt.add(SelfSender(c.clone()), "s").expect("self-sender");
         let (_h2, kick) = rt.add(Pairs(1, c.clone()), "p").expect("pair");
-        let _ = tick.send(Tick(0));
+        let _ = tick.try_send(Tick(0));
         for k in &kick {
-            let _ = k.send(Pong(0));
+            let _ = k.try_send(Pong(0));
         }
         let steps = rt.run_ready(2_000);
         let _ = tx.send((
@@ -274,7 +274,7 @@ fn long_work_on_stepped_runtime_produces_identical_trace() {
             rt.add(Pairs(4, c.clone()), "p").expect("pairs").1
         };
         for k in &kick {
-            let _ = k.send(Pong(0));
+            let _ = k.try_send(Pong(0));
         }
         rt.run_ready(3_000);
         c.stop.store(true, Ordering::Relaxed);
@@ -299,7 +299,7 @@ type SendLog = Arc<Mutex<Vec<Result<(), CallError>>>>;
 fn on_kick(m: In<Kick>, target: To<SinkMsg>, out: Config<SendLog>) {
     let mut v = Vec::new();
     for i in 0..m.0 {
-        v.push(target.send(SinkMsg(i)));
+        v.push(target.try_send(SinkMsg(i)));
     }
     if let Ok(mut g) = out.lock() {
         g.extend(v);
@@ -339,7 +339,7 @@ fn resolved_target_that_is_gone_fails_immediately() {
     let (h_t, t) = rt.add(Target(seen.clone()), "t").expect("target");
     let res: SendLog = Arc::default();
     let (_h_s, kick) = rt.add(Sender(t, res.clone()), "s").expect("sender");
-    kick.send(Kick(1)).expect("kick");
+    kick.try_send(Kick(1)).expect("kick");
     wait_until(
         "the first send (which resolves the target)",
         Duration::from_secs(10),
@@ -347,7 +347,7 @@ fn resolved_target_that_is_gone_fails_immediately() {
     );
     assert!(take(&res).iter().all(|r| r.is_ok()));
     rt.remove(h_t);
-    kick.send(Kick(1)).expect("kick");
+    kick.try_send(Kick(1)).expect("kick");
     wait_until("the send to the removed target", Duration::from_secs(10), || {
         res.lock().map(|g| !g.is_empty()).unwrap_or(false)
     });
@@ -367,12 +367,12 @@ fn reservation_caps_hold_on_fast_path() {
     let (_h_t, t) = rt.add(Target(seen.clone()), "t").expect("target");
     let res: SendLog = Arc::default();
     let (_h_s, kick) = rt.add(Sender(t, res.clone()), "s").expect("sender");
-    kick.send(Kick(1)).expect("warm the resolved target");
+    kick.try_send(Kick(1)).expect("warm the resolved target");
     wait_until("warm-up send", Duration::from_secs(10), || {
         seen.load(Ordering::Relaxed) == 1
     });
     take(&res);
-    kick.send(Kick(40)).expect("kick");
+    kick.try_send(Kick(40)).expect("kick");
     wait_until("the 40 sends", Duration::from_secs(10), || {
         res.lock().map(|g| g.len() == 40).unwrap_or(false)
     });
@@ -408,7 +408,7 @@ fn on_inner(_m: In<InnerMsg>, outer: Config<To<SinkMsg>>, seen: Config<Arc<Inner
     seen.now_ns.store(funga_stroma::now_ns(), Ordering::SeqCst);
     seen.ran.store(true, Ordering::SeqCst);
     if let Ok(mut g) = seen.outer_send.lock() {
-        *g = Some(outer.send(SinkMsg(0)));
+        *g = Some(outer.try_send(SinkMsg(0)));
     }
 }
 struct InnerPlugin(To<SinkMsg>, Arc<InnerSeen>);
@@ -428,8 +428,8 @@ fn on_nest(_m: In<Nest>, outer_target: To<SinkMsg>, seen: Config<Arc<InnerSeen>>
         Ok((_, f)) => f,
         Err(e) => return Reply(format!("inner add failed: {e:?}")),
     };
-    let direct = face.send(InnerMsg);
-    let entered = inner.block_on(async move { face.send(InnerMsg) });
+    let direct = face.try_send(InnerMsg);
+    let entered = inner.block_on(async move { face.try_send(InnerMsg) });
     inner.run_until_idle(1_000);
     if !matches!(direct, Err(CallError::InvalidHandle)) {
         return Reply(format!(
@@ -460,7 +460,7 @@ fn inner_runtime_driven_inside_handler_never_sees_outer_one() {
     let (_h_t, t) = outer.add(Target(seen_outer.clone()), "t").expect("outer target");
     let res: SendLog = Arc::default();
     let (_h_s, kick) = outer.add(Sender(t, res), "s").expect("sender");
-    kick.send(Kick(1)).expect("kick");
+    kick.try_send(Kick(1)).expect("kick");
     wait_until("outer warm-up", Duration::from_secs(10), || {
         seen_outer.load(Ordering::Relaxed) == 1
     });
@@ -515,9 +515,9 @@ fn shutdown_under_load_stops_every_worker_thread() {
     let (_h, kick) = rt.add(Pairs(64, c.clone()), "p").expect("pairs");
     let (_h2, tick) = rt.add(LongWork(SelfSender(c.clone())), "s").expect("long self-sender");
     for k in &kick {
-        k.send(Pong(0)).expect("kick");
+        k.try_send(Pong(0)).expect("kick");
     }
-    tick.send(Tick(0)).expect("tick");
+    tick.try_send(Tick(0)).expect("tick");
     wait_until("load", Duration::from_secs(10), || {
         c.round_trips.load(Ordering::Relaxed) > 10_000
     });
@@ -565,7 +565,7 @@ fn burst_of_ready_actors_completes_and_unwinds_cleanly() {
     let (h, inboxes) = rt.add(Many(n, done.clone()), "m").expect("100k actors");
     let mut errs = 0usize;
     for to in &inboxes {
-        if to.send(One).is_err() {
+        if to.try_send(One).is_err() {
             errs += 1;
         }
     }

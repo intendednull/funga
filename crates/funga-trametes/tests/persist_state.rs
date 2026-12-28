@@ -401,10 +401,10 @@ fn a_change_at_any_moment_of_the_start_is_saved() {
                             false => CrashAction::Continue,
                         }
                     });
-                    app.set.tell(SetDoc::To(5)).unwrap();
+                    app.set.try_send(SetDoc::To(5)).unwrap();
                     if let Some(steps) = back_after {
                         rt.run_until_settled(steps);
-                        app.set.tell(SetDoc::To(77)).unwrap();
+                        app.set.try_send(SetDoc::To(77)).unwrap();
                     }
                     rt.advance_by(Duration::from_secs(1), 100_000);
                     rt.clear_await_hook();

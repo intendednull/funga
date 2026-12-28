@@ -340,12 +340,12 @@ fn wait_real_tasks_settle(rt: &Runtime, baseline: usize, deadline: Duration) -> 
 }
 
 fn put(rt: &Runtime, owner: &FamilyOwnerFace, k: &str, v: u64) {
-    owner.put.tell(PutRow { key: k.into(), val: v }).expect("put");
+    owner.put.try_send(PutRow { key: k.into(), val: v }).expect("put");
     rt.run_until_idle(10_000);
 }
 
 fn remove(rt: &Runtime, owner: &FamilyOwnerFace, k: &str) {
-    owner.remove.tell(RemoveRow { key: k.into() }).expect("remove");
+    owner.remove.try_send(RemoveRow { key: k.into() }).expect("remove");
     rt.run_until_idle(10_000);
 }
 
@@ -754,7 +754,7 @@ fn head_tail_around_and_passive_boundary_rules() {
     assert_eq!(around_obs.last(), Some(vec![("b".into(), 2), ("f".into(), 6)]));
 
     assert_eq!(dep_obs.runs(), 0, "passive watcher stayed quiet across mutations");
-    dep_face.ping.tell(Ping).expect("ping");
+    dep_face.ping.try_send(Ping).expect("ping");
     rt.run_until_idle(10_000);
     assert_eq!(dep_obs.runs(), 1);
     assert_eq!(dep_obs.last(), Some(vec![("b".into(), 2), ("f".into(), 6)]));
@@ -791,18 +791,18 @@ fn edge_cursor_and_row_change_simultaneously() {
     // Change cursor and rows without settling between them.
     face.set_cursor
         .expect("cursor")
-        .tell(MoveCursor(WindowSpec::around("k5".into(), 0, 0)))
+        .try_send(MoveCursor(WindowSpec::around("k5".into(), 0, 0)))
         .expect("move");
     owner
         .put
-        .tell(PutRow {
+        .try_send(PutRow {
             key: "k1".into(),
             val: 11,
         })
         .expect("put k1");
     owner
         .put
-        .tell(PutRow {
+        .try_send(PutRow {
             key: "k5".into(),
             val: 55,
         })
@@ -843,7 +843,7 @@ fn edge_burst_coalesces_to_true_rows() {
             model.insert(k, i);
         }
     }
-    owner.batch.tell(BatchOps(ops)).expect("batch");
+    owner.batch.try_send(BatchOps(ops)).expect("batch");
     rt.run_until_idle(10_000);
 
     let expected = model_rows(&model, 5, &WindowSpec::tail(5));
@@ -907,7 +907,7 @@ fn edge_empty_range_that_then_fills() {
     zero_face
         .set_cursor
         .expect("cursor")
-        .tell(MoveCursor(WindowSpec::head(2)))
+        .try_send(MoveCursor(WindowSpec::head(2)))
         .expect("expand");
     rt.run_until_idle(10_000);
     assert_eq!(zero_lim_obs.last(), Some(vec![("a".into(), 1), ("b".into(), 2)]));
@@ -1111,12 +1111,12 @@ fn randomised_window_matches_plain_model() {
                 let k = keys[rng.gen_range(keys.len())].clone();
                 let v = (rng.next() % 50) + 1;
                 model.insert(k.clone(), v);
-                owner.put.tell(PutRow { key: k, val: v }).expect("put");
+                owner.put.try_send(PutRow { key: k, val: v }).expect("put");
             }
             3 => {
                 let k = keys[rng.gen_range(keys.len())].clone();
                 model.remove(&k);
-                owner.remove.tell(RemoveRow { key: k }).expect("remove");
+                owner.remove.try_send(RemoveRow { key: k }).expect("remove");
             }
             4 => {
                 if rng.gen_range(2) == 0 {
@@ -1124,14 +1124,14 @@ fn randomised_window_matches_plain_model() {
                     around_face
                         .set_cursor
                         .expect("cursor")
-                        .tell(MoveCursor(cur_spec.clone()))
+                        .try_send(MoveCursor(cur_spec.clone()))
                         .expect("move");
                 } else {
                     cur_wrap = random_spec(&mut rng, &keys);
                     wrap_face
                         .set_cursor
                         .expect("wrap cursor")
-                        .tell(MoveCursor(cur_wrap.clone()))
+                        .try_send(MoveCursor(cur_wrap.clone()))
                         .expect("move wrap");
                 }
             }
@@ -1149,12 +1149,12 @@ fn randomised_window_matches_plain_model() {
                         ops.push((k, Some(v)));
                     }
                 }
-                owner.batch.tell(BatchOps(ops)).expect("batch");
+                owner.batch.try_send(BatchOps(ops)).expect("batch");
                 cur_spec = random_spec(&mut rng, &keys);
                 around_face
                     .set_cursor
                     .expect("cursor")
-                    .tell(MoveCursor(cur_spec.clone()))
+                    .try_send(MoveCursor(cur_spec.clone()))
                     .expect("move");
             }
         }

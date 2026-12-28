@@ -41,7 +41,7 @@ async fn ask_and_wait(m: In<ReadReq>, members: ToFamily<MemberRead>) -> Result<R
 /// A desk that has the members' handles at hand, which is the cheapest a send can be.
 fn send(m: In<ReadReq>, members: Config<Vec<To<MemberRead>>>) -> Result<Reply<u64>, CallError> {
     if let Some(to) = members.get(m.0 as usize) {
-        to.send(MemberRead)?;
+        to.try_send(MemberRead)?;
     }
     Ok(Reply(0))
 }
@@ -153,7 +153,7 @@ fn cost_beside_two_sends() {
                         }
                     } else {
                         for r in batch {
-                            read.send_async(r).await.unwrap();
+                            read.send(r).await.unwrap();
                         }
                     }
                 }

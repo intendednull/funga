@@ -13,7 +13,7 @@ use async_io::Async;
 use async_tungstenite::tungstenite::Message;
 use async_tungstenite::tungstenite::error::{CapacityError, Error};
 use async_tungstenite::tungstenite::protocol::WebSocketConfig;
-use funga_stroma::{CallError, NativeTasks, Post, SetupError, Status, To, ToFamily};
+use funga_stroma::{CallError, NativeTasks, Post, SetupError, To, ToFamily};
 use futures_lite::future::or;
 use futures_lite::io::{AsyncRead, AsyncWrite};
 use futures_util::{SinkExt, StreamExt};
@@ -717,25 +717,15 @@ impl Consumer {
 
     /// Hand over a frame as soon as there is a place for it.
     async fn give(&mut self, frame: Inbound) -> Result<(), CallError> {
-        let to = self.deliver.target(self.id)?;
-        let (mut turns, mut pause) = (200_u32, Duration::from_millis(1));
-        while !to.has_room() {
-            if let Status::Gone(why) = to.status() {
-                return Err(CallError::Gone(why));
-            }
-            // Full: the oldest frame's end makes room. Nothing given yet: the child is being mounted.
-            if let Some(oldest) = self.given.pop_front() {
-                gone_only(oldest.await)?;
-            } else if turns > 0 {
-                // It is about to be there: give way to it rather than lose a millisecond.
-                turns -= 1;
-                futures_lite::future::yield_now().await;
-            } else {
-                funga_stroma::sleep(pause).await?;
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
+        // Replies have their own memory cost even when a fast consumer drains its queue.
+        // Reap the oldest at the window edge without waiting for every frame in turn.
+        if self.given.len() >= 64
+            && let Some(oldest) = self.given.pop_front()
+        {
+            gone_only(oldest.await)?;
         }
-        self.given.push_back(to.ask(frame));
+        let answer = self.deliver.start_ask(self.id, frame).await?;
+        self.given.push_back(answer);
         Ok(())
     }
 
@@ -886,7 +876,7 @@ mod tests {
 
     async fn echo(m: In<Inbound>, send: ToFamily<Outbound>) -> Result<(), CallError> {
         let Inbound { conn, frame } = m.into_inner();
-        send.send_async(conn, Outbound::Frame(frame)).await
+        send.try_send(conn, Outbound::Frame(frame))
     }
 
     type MemClient = WebSocketStream<MemoryStream>;
@@ -1280,7 +1270,7 @@ mod tests {
         b_panic.store(true, Ordering::SeqCst);
         let send = cli.send;
         let _ = run(&rt, async move {
-            send.send_async(b, Outbound::Frame(Frame::Text("boom".into()))).await
+            send.send(b, Outbound::Frame(Frame::Text("boom".into()))).await
         });
         let _ = rt.run_until_settled(1_000_000);
 
@@ -1294,7 +1284,7 @@ mod tests {
 
         // Closing sibling `a` cleanly succeeds, proving client plugin stayed healthy.
         let _ = run(&rt, async move {
-            send.send_async(a, Outbound::Close(CloseKind::ClosedNoCode)).await
+            send.send(a, Outbound::Close(CloseKind::ClosedNoCode)).await
         });
         let _ = rt.run_until_settled(200_000);
         let f = cli.facts.get().expect("r").expect("p");

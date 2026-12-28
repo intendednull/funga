@@ -62,8 +62,8 @@ impl<T> Future for FamFut<T> {
     }
 }
 
-/// Future returned by [`To::send_async`], [`ToFamily::send_async`], and [`crate::send_dynamic_slot_async`].
-/// Reserves a place in the target mailbox at the `.await` and delivers at handler commit.
+/// An attempt to send through a dynamic module binding. It may need a host
+/// round trip to make the attempt. It never waits for space.
 pub struct SendFut {
     pub(crate) inner: imp::SendFutInner,
 }
@@ -192,11 +192,26 @@ pub(crate) mod imp {
         Err(CallError::InvalidHandle)
     }
 
-    pub(crate) fn resolve_req_follow<M: RequestKind>(id: HandleId) -> Result<(System, ResolvedReq<M>), CallError> {
+    pub(crate) fn resolve_req_follow<M: RequestKind + Codec>(
+        id: HandleId,
+    ) -> Result<(System, ResolvedReq<M>), CallError> {
         let (sys, core) = funga_stroma_core::system::resolve_follow_handle(id)?;
+        resolve_request::<M>(sys, core)
+    }
+
+    fn resolve_request<M: RequestKind + Codec>(
+        sys: System,
+        core: Arc<SlotCore>,
+    ) -> Result<(System, ResolvedReq<M>), CallError> {
         if let Some(mb) = core.chan.downcast_ref::<Arc<Mailbox<M, M::Reply>>>().cloned() {
             let rt = sys.rt.clone();
             return Ok((sys, ResolvedReq::Typed(ReqRef { core, mb, rt, from: 0 })));
+        }
+        if M::MOVED {
+            return Err(CallError::Failed(format!(
+                "{} carries moved fields and needs a typed native slot",
+                M::NAME
+            )));
         }
         if let Some(Erased::Req(req)) = sys.erased(&core) {
             return Ok((sys, ResolvedReq::Erased(core, req)));
@@ -234,7 +249,7 @@ pub(crate) mod imp {
         room.is_some_and(|w| matches!(w.room_for(sender, 1), Ok(true)))
     }
 
-    /// [`To::send_or_decline`]: send as [`To::send`] does; when the target is full, end the
+    /// [`To::send_or_decline`]: send as [`To::try_send`] does; when the target is full, end the
     /// handler with a decline the group can park.
     pub(crate) fn send_or_decline_req<M: RequestKind + Codec>(id: HandleId, msg: M) -> Result<(), HandlerErr> {
         let (sys, r) = resolve_req_follow::<M>(id).map_err(HandlerErr::Call)?;
@@ -519,36 +534,86 @@ pub(crate) mod imp {
         }
     }
 
-    /// `send_async` to a typed target from outside any handler (a native task: no transaction to
-    /// deliver at) waits for a place in the target's mailbox. Inside a handler,
-    /// and for erased (module) targets, it keeps reserve-or-refuse ([`reserve_or_tell_req`]).
-    pub(crate) async fn send_async_req<M: RequestKind + Codec>(id: HandleId, msg: M) -> Result<(), CallError> {
-        let (sys, r) = resolve_req_follow::<M>(id)?;
-        match r {
-            ResolvedReq::Typed(tr) if funga_stroma_core::seam::current_txn(sys.sys_key()).is_none() => {
-                sys.check_current_perm_slot(&tr.core, "call")?;
-                if let Some(e) = sys.call_target_error(&tr.core, funga_stroma_core::seam::current_actor()) {
-                    return Err(e);
-                }
-                tr.tell_wait(msg).await
+    pub(crate) fn task_only() -> Result<(), CallError> {
+        use funga_stroma_core::seam::{current_sys, current_txn};
+        if current_txn(current_sys()).is_some() {
+            return Err(CallError::Failed(
+                "a handler cannot wait for room: use try_send or send_or_decline for a message, ask for a request"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) enum Destination {
+        Named(HandleId),
+        Member(HandleId),
+        RequestMember(HandleId, u64),
+    }
+
+    // Resolve exactly once per wait. A replacement with the same name must not
+    // inherit a pending admission or an answer owed by the previous generation.
+    async fn task_target<M: RequestKind + Codec>(target: Destination) -> Result<(System, ResolvedReq<M>), CallError> {
+        task_only()?;
+        let (sys, r) = match target {
+            Destination::Named(id) => resolve_req_follow::<M>(id)?,
+            Destination::Member(id) | Destination::RequestMember(id, _) => {
+                let (sys, core) = funga_stroma_core::system::resolve_handle(id)?;
+                resolve_request::<M>(sys, core)?
             }
-            _ => reserve_or_tell_req::<M>(id, msg),
+        };
+        let core = r.core();
+        sys.check_current_perm_slot(core, "call")?;
+        if let Some(e) = sys.call_target_error(core, funga_stroma_core::seam::current_actor()) {
+            return Err(e);
+        }
+        if let Destination::RequestMember(_, family) = target {
+            sys.wait_for_member(core, family).await?;
+        }
+        Ok((sys, r))
+    }
+
+    pub(crate) async fn send_wait<M: RequestKind + Codec>(target: Destination, msg: M) -> Result<(), CallError> {
+        let (sys, r) = task_target::<M>(target).await?;
+        match r {
+            ResolvedReq::Typed(tr) => tr.tell_wait(msg).await,
+            ResolvedReq::Erased(_, er) => {
+                er.send_wait(funga_stroma_core::Bytes::new(msg.to_bytes()), false, sys.rt.clone())
+                    .await?;
+                Ok(())
+            }
         }
     }
 
-    /// [`crate::Post`]: as a task sends, and it waits for a place also at a module's target, which other sends from a task do not.
-    pub(crate) async fn send_from_post<M: RequestKind + Codec>(id: HandleId, msg: M) -> Result<(), CallError> {
-        if matches!(resolve_req_follow::<M>(id)?, (_, ResolvedReq::Typed(_))) {
-            return send_async_req::<M>(id, msg).await;
-        }
-        let bytes = msg.to_bytes();
-        loop {
-            let again = M::from_bytes(&bytes).map_err(|e| CallError::Decode(e.0))?;
-            match send_async_req::<M>(id, again).await {
-                Err(CallError::Full) => crate::sleep(std::time::Duration::from_millis(1)).await?,
-                done => return done,
+    pub(crate) async fn start_ask<M: RequestKind + Codec>(
+        target: Destination,
+        msg: M,
+    ) -> Result<AskFut<M::Reply>, CallError>
+    where
+        M::Reply: Codec,
+    {
+        let (sys, r) = task_target::<M>(target).await?;
+        let inner = match r {
+            ResolvedReq::Typed(tr) => {
+                let rx = tr.start_ask(msg).await?;
+                let guard = funga_stroma_core::slot::SlotCallGuard::begin(tr.core, sys.rt.now().0);
+                AskFutInner::Typed(rx, Some(guard))
             }
-        }
+            ResolvedReq::Erased(core, er) => {
+                let rx = er
+                    .send_wait(funga_stroma_core::Bytes::new(msg.to_bytes()), true, sys.rt.clone())
+                    .await?
+                    .ok_or(CallError::NoReply)?;
+                AskFutInner::Pending(Box::pin(async move {
+                    let bytes = rx.await?;
+                    M::Reply::from_bytes(&bytes).map_err(|e| {
+                        core.record_decode_failure(&e.0);
+                        CallError::Decode(e.0)
+                    })
+                }))
+            }
+        };
+        Ok(AskFut { inner })
     }
 
     pub(crate) fn reserve_or_tell_req<M: RequestKind + Codec>(id: HandleId, msg: M) -> Result<(), CallError> {
@@ -571,7 +636,7 @@ pub(crate) mod imp {
                     txn_arc.lock().stage_send(target, sender_id, 0, commit_fn);
                     return Ok(());
                 }
-                tr.tell(msg)
+                tr.try_send(msg)
             }
             ResolvedReq::Erased(core, er) => {
                 sys.check_current_perm_slot(&core, "call")?;
@@ -700,14 +765,20 @@ pub(crate) mod imp {
 
     pub(crate) enum SendFutInner {
         Guest(crate::guest_rt::GuestSendFut),
+        Moved,
     }
 
     impl SendFutInner {
         pub(crate) fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), CallError>> {
             match self {
                 SendFutInner::Guest(f) => Pin::new(f).poll(cx),
+                SendFutInner::Moved => Poll::Ready(Err(moved_error())),
             }
         }
+    }
+
+    pub(crate) fn moved_error() -> CallError {
+        CallError::Failed("moved fields can only travel between typed native handlers".into())
     }
 
     pub(crate) struct PlainAsk<R: Codec + Send + 'static> {
@@ -1333,13 +1404,23 @@ impl<M: RequestKind> To<M> {
         }
     }
 
-    /// Fire-and-forget one-way send (non-blocking; reports refusal/full/gone immediately).
+    /// Configured size and staged sender and total shares for the current target.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+    pub fn queue_limits(self) -> Result<crate::QueueLimits, CallError> {
+        let (sys, core) = funga_stroma_core::system::resolve_follow_handle(self.id)?;
+        sys.check_current_perm_slot(&core, "call")?;
+        core.queue_limits().ok_or(CallError::InvalidHandle)
+    }
+
+    /// Take a place now or return the refusal immediately. A handler enqueues at commit.
+    /// `Full` is temporary. `TooLarge` means the message cannot fit even in an empty queue.
+    /// Removal after a reservation can still prevent delivery.
     ///
     /// On WASM, consumes one pre-reserved active-turn send place on a declared target
     /// (`To<M>` handler parameter or `s.declare_send_target(actor, &to)` at setup), returning
     /// `Err(CallError::Full)` immediately when places are exhausted and `RefusalReason::UndeclaredSendTarget`
     /// if the target was not declared at setup. On native, takes its place at the send under the per-sender and total reservation shares.
-    pub fn send(self, msg: M) -> Result<(), CallError>
+    pub fn try_send(self, msg: M) -> Result<(), CallError>
     where
         M: Codec,
     {
@@ -1353,16 +1434,11 @@ impl<M: RequestKind> To<M> {
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
+            if M::MOVED {
+                return Err(imp::moved_error());
+            }
             crate::guest_rt::tell_typed(self.raw, self.intern, &msg)
         }
-    }
-
-    /// Alias for [`To::send`].
-    pub fn tell(self, msg: M) -> Result<(), CallError>
-    where
-        M: Codec,
-    {
-        self.send(msg)
     }
 
     /// Send from a handler, or decline the handler's input while this target is full.
@@ -1371,7 +1447,7 @@ impl<M: RequestKind> To<M> {
     /// rolls the handler back, keeps its input first in its queue and offers it again when the
     /// target has room. Every other refusal is an ordinary error. A run that made a waited call
     /// (an `ask`) first is answered `Full` instead: run again, it would ask again. In a module
-    /// (WASM guest) this is [`To::send`] with the error wrapped: guests cannot decline yet.
+    /// (WASM guest) this is [`To::try_send`] with the error wrapped: guests cannot decline yet.
     pub fn send_or_decline(self, msg: M) -> Result<(), HandlerErr>
     where
         M: Codec,
@@ -1382,7 +1458,7 @@ impl<M: RequestKind> To<M> {
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
-            self.send(msg).map_err(HandlerErr::Call)
+            self.try_send(msg).map_err(HandlerErr::Call)
         }
     }
 
@@ -1414,9 +1490,9 @@ impl<M: RequestKind> To<M> {
         }
     }
 
-    /// Whether a send from here would find a place now, for what must not be begun unless it can also be
-    /// sent (a frame whose encryption uses up a number). Sure only if nobody else sends to this target:
-    /// another sender may take the place in between. `false` also if the target is gone. Native only.
+    /// An advisory check of the queue and reservation shares. It reserves nothing and
+    /// does not check a payload. A competing sender can take the place immediately.
+    /// Use [`Self::start_ask`] in a task to wait and submit a request in one operation.
     #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
     pub fn has_room(self) -> bool
     where
@@ -1425,45 +1501,71 @@ impl<M: RequestKind> To<M> {
         imp::has_room_req::<M>(self.id)
     }
 
-    /// In a handler this never waits for a place, `.await` or not: a full target is answered
-    /// `Err(CallError::Full)` and the message is gone unless you keep it, so `let _ = to.send_async(..).await` in an
-    /// actor loses messages under load. To pass messages on, use [`crate::plugin::Setup::forward`] or
-    /// [`To::send_or_decline`]. Only outside any handler, in a native task, does it wait.
-    ///
-    /// Awaited one-way send for dynamically discovered `To<M>` handles:
-    /// reserves the place in the target's mailbox at the `.await` (returning `Err(CallError::Full)`
-    /// at the await if full) and delivers at commit with the rest of the handler's writes.
-    /// Outside any handler (a native task, `Setup::native_tasks`), it waits for a place and
-    /// delivers at once; it fails with `Gone` if the target goes while it waits.
-    pub fn send_async(self, msg: M) -> SendFut
+    /// In a native task, wait for space, then enqueue. Cancel before admission by dropping
+    /// the future. Removal wakes waiters with `Gone`. Success does not mean the handler ran.
+    /// Handlers and guest code must use [`Self::try_send`] or [`Self::send_or_decline`].
+    pub async fn send(self, msg: M) -> Result<(), CallError>
     where
         M: Codec,
     {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            let id = self.id;
+            imp::send_wait(imp::Destination::Named(self.id), msg).await
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            let _ = msg;
+            Err(CallError::Failed(
+                "a module cannot wait for room: use try_send or try_send_dynamic".into(),
+            ))
+        }
+    }
+
+    /// In a native task, wait for space and enqueue a request. The returned future
+    /// waits for the answer separately. Dropping it does not undo admission.
+    /// Handlers and guests use [`Self::ask`], which can return `Full`.
+    pub async fn start_ask(self, msg: M) -> Result<AskFut<M::Reply>, CallError>
+    where
+        M: Codec,
+        M::Reply: Codec,
+    {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::start_ask::<M>(imp::Destination::Named(self.id), msg).await
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            let _ = msg;
+            Err(CallError::Failed("a module cannot wait for room: use ask".into()))
+        }
+    }
+
+    /// Ask the host for immediate admission to a dynamically resolved target.
+    /// In a guest this crosses the module boundary. Like [`Self::try_send`], it
+    /// returns `Full` without waiting for capacity and a handler sends at commit.
+    pub fn try_send_dynamic(self, msg: M) -> SendFut
+    where
+        M: Codec,
+    {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
             SendFut {
-                inner: imp::SendFutInner::Native(Box::pin(async move {
-                    imp::YieldOnce::new().await;
-                    imp::send_async_req::<M>(id, msg).await
-                })),
+                inner: imp::SendFutInner::Native(Box::pin(async move { self.try_send(msg) })),
             }
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
+            if M::MOVED {
+                return SendFut {
+                    inner: imp::SendFutInner::Moved,
+                };
+            }
             crate::guest_rt::send_async_handle_guest(self.raw, self.intern, &msg)
         }
     }
 
-    /// Alias for [`To::send_async`].
-    pub fn tell_async(self, msg: M) -> SendFut
-    where
-        M: Codec,
-    {
-        self.send_async(msg)
-    }
-
-    /// Send a request and await its typed reply (`Result<M::Reply, CallError>`).
+    /// Start a request immediately and return its answer future. Admission can fail with
+    /// `Full` or `TooLarge`. An ask goes out even if the calling handler later rolls back.
     pub fn ask(self, msg: M) -> AskFut<M::Reply>
     where
         M: Codec,
@@ -1551,6 +1653,11 @@ impl<M: RequestKind> To<M> {
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
+            if M::MOVED {
+                return AskFut {
+                    inner: imp::AskFutInner::Ready(Some(Err(imp::moved_error()))),
+                };
+            }
             AskFut {
                 inner: imp::AskFutInner::Plain(imp::PlainAsk {
                     raw_handle: self.raw,
@@ -1704,6 +1811,11 @@ impl<M: RequestKind> To<M> {
         M: Codec,
         M::Reply: Codec,
     {
+        if M::MOVED {
+            return AskFut {
+                inner: imp::AskFutInner::Ready(Some(Err(imp::moved_error()))),
+            };
+        }
         let ms = if deadline.is_zero() {
             0
         } else {
@@ -1728,7 +1840,10 @@ impl<M: RequestKind> To<M> {
     }
 
     #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
-    pub(crate) fn resolve_any(self) -> Result<(funga_stroma_core::System, imp::ResolvedReq<M>), CallError> {
+    pub(crate) fn resolve_any(self) -> Result<(funga_stroma_core::System, imp::ResolvedReq<M>), CallError>
+    where
+        M: Codec,
+    {
         imp::resolve_req_follow::<M>(self.id)
     }
 
@@ -2827,8 +2942,7 @@ where
 /// `Copy` keyed message handle (`ToFamily<M>`):
 /// send or ask messages of kind `M` addressed by key so state stores plain keys, never `To<M>` handles.
 ///
-/// One-way keyed sends are always awaited via [`ToFamily::send_async`], reserving the place on
-/// `key` at the `.await` and delivering at commit with the rest of the handler's writes.
+/// Use [`ToFamily::try_send`] for immediate admission or [`ToFamily::send`] to wait in a task.
 pub struct ToFamily<M: RequestKind> {
     #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
     pub(crate) id: imp::FamilyHandleId,
@@ -2924,36 +3038,65 @@ where
         }
     }
 
-    /// In a handler this never waits for a place (see [`To::send_async`]).
-    ///
-    /// Awaited one-way send to the actor serving `key`: reserves the place at the `.await` under
-    /// the `25%`/`50%` reservation shares and delivers at commit with the rest of the handler's writes.
-    /// Outside any handler (a native task, `Setup::native_tasks`), it waits for a place and
-    /// delivers at once, failing with `Gone` if the member goes while it waits.
-    pub fn send_async(self, key: impl IntoKey<M::Key>, msg: M) -> SendFut {
+    /// Try the selected member immediately. For a guest binding without a reserved
+    /// place, use [`Self::try_send_dynamic`] to make the attempt through the host.
+    pub fn try_send(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), CallError> {
+        self.target(key)?.try_send(msg)
+    }
+
+    /// Decline on a member whose [`To`] was explicitly listed in `declines_on`.
+    /// A different key is refused on saturation. A decline blocks the input kind,
+    /// so independent streams should wait in independent tasks.
+    pub fn send_or_decline(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), HandlerErr> {
+        self.target(key)?.send_or_decline(msg)
+    }
+
+    /// Wait for space at one member in a native task. A handler must use [`Self::try_send`].
+    pub async fn send(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), CallError> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::task_only()?;
+            imp::send_wait(imp::Destination::Member(self.target(key)?.id), msg).await
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            self.target(key)?.send(msg).await
+        }
+    }
+
+    /// Wait for a member being mounted and for space in its queue. Return the answer
+    /// future at admission. A member that goes away while waiting gives `Gone`.
+    pub async fn start_ask(self, key: impl IntoKey<M::Key>, msg: M) -> Result<AskFut<M::Reply>, CallError> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::task_only()?;
+            let to = self.target(key)?;
+            imp::start_ask::<M>(imp::Destination::RequestMember(to.id, self.id.fam), msg).await
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            self.target(key)?.start_ask(msg).await
+        }
+    }
+
+    /// Attempt immediate admission by key through the host. It can return `Full`.
+    pub fn try_send_dynamic(self, key: impl IntoKey<M::Key>, msg: M) -> SendFut {
         let k = key.into_key();
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            let id = self.id;
             SendFut {
-                inner: imp::SendFutInner::Native(Box::pin(async move {
-                    imp::YieldOnce::new().await;
-                    let (sys, fam) = funga_stroma_core::system::resolve_family_handle(id)?;
-                    let core = sys.import_request_core::<M>(&fam.ns, k).map_err(CallError::Failed)?;
-                    let hid = sys.handle_id(&core);
-                    imp::send_async_req::<M>(hid, msg).await
-                })),
+                inner: imp::SendFutInner::Native(Box::pin(async move { self.try_send(k, msg) })),
             }
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
+            if M::MOVED {
+                return SendFut {
+                    inner: imp::SendFutInner::Moved,
+                };
+            }
             crate::guest_rt::send_async_family_guest::<M>(self.fh, self.intern, &k, &msg)
         }
-    }
-
-    /// Alias for [`ToFamily::send_async`].
-    pub fn tell_async(self, key: impl IntoKey<M::Key>, msg: M) -> SendFut {
-        self.send_async(key, msg)
     }
 
     /// Hand the request being handled on to the member `key` ([`To::hand_on`]): one address in front of many, and
@@ -2983,7 +3126,7 @@ where
         }
     }
 
-    /// Send a request to `key` and await its typed reply.
+    /// Start an immediate request to `key`. Like [`To::ask`], it can return `Full`.
     pub fn ask(self, key: impl IntoKey<M::Key>, msg: M) -> AskFut<M::Reply> {
         match self.target(key) {
             Ok(to) => to.ask(msg),
@@ -3083,7 +3226,8 @@ impl<S: StateKind<Key = u64>> LogSlot<S> {
 }
 
 impl<S: StateKind<Key = u64> + Codec + StateData> LogSlot<S> {
-    /// Append `value` under the next host-assigned monotonic `u64` key (starting at 1).
+    /// Append `value` and return its host-assigned key. The first key is 1.
+    /// Each subsequent append takes the next key.
     pub fn append(self, value: S) -> Result<u64, CallError> {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
@@ -3382,6 +3526,10 @@ impl<K: KeyType> WindowSpec<K> {
 }
 
 impl<K: KeyType> Codec for WindowSpec<K> {
+    fn encoded_len(&self) -> Option<usize> {
+        self.to_raw_spec().encoded_len()
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         self.to_raw_spec().encode(out);
     }

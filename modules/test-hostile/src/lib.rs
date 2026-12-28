@@ -145,11 +145,18 @@ async fn on_dec_drive(
     host_state: Read<DecHostStateFull>,
 ) -> Reply<Result<String, CallError>> {
     match m.into_inner() {
-        DecDriveCmd::TellOldShape(v) => Reply(msg_short.send_async(DecMsgShort(v)).await.map(|()| "told-short".into())),
+        DecDriveCmd::TellOldShape(v) => Reply(
+            msg_short
+                .try_send_dynamic(DecMsgShort(v))
+                .await
+                .map(|()| "told-short".into()),
+        ),
         DecDriveCmd::AskOldShape(v) => Reply(msg_short.ask(DecMsgShort(v)).await.map(|()| "asked-short".into())),
-        DecDriveCmd::TellNewShape(rows, mark) => {
-            Reply(msg_full.tell(DecMsgFull { rows, mark }).map(|()| "told-full".into()))
-        }
+        DecDriveCmd::TellNewShape(rows, mark) => Reply(
+            msg_full
+                .try_send(DecMsgFull { rows, mark })
+                .map(|()| "told-full".into()),
+        ),
         DecDriveCmd::PublishShortState(v) => Reply(
             bad_state_set
                 .ask(DecStateShortSet(v))
@@ -281,7 +288,7 @@ async fn on_attack_cmd(
             let mut other = 0u32;
             for i in 0..count {
                 match sink
-                    .send_async(HostileSinkMsg(tag_base.saturating_add(u64::from(i))))
+                    .try_send_dynamic(HostileSinkMsg(tag_base.saturating_add(u64::from(i))))
                     .await
                 {
                     Ok(()) => ok = ok.saturating_add(1),
@@ -296,7 +303,7 @@ async fn on_attack_cmd(
             let mut full = 0u32;
             for i in 0..count {
                 match sink
-                    .send_async(HostileSinkMsg(tag_base.saturating_add(u64::from(i))))
+                    .try_send_dynamic(HostileSinkMsg(tag_base.saturating_add(u64::from(i))))
                     .await
                 {
                     Ok(()) => ok = ok.saturating_add(1),
@@ -310,18 +317,18 @@ async fn on_attack_cmd(
         HostileAttackCmd::TellReserveThenFail { count, tag_base } => {
             for i in 0..count {
                 let _ = sink
-                    .send_async(HostileSinkMsg(tag_base.saturating_add(u64::from(i))))
+                    .try_send_dynamic(HostileSinkMsg(tag_base.saturating_add(u64::from(i))))
                     .await;
             }
             Err(CallError::Failed("deliberate-fail-release-reservations".into()))
         }
         HostileAttackCmd::SpawnTaskThenFail { tag, trap } => {
-            let _ = sink.tell(HostileSinkMsg(tag.saturating_add(1)));
+            let _ = sink.try_send(HostileSinkMsg(tag.saturating_add(1)));
             #[cfg(target_arch = "wasm32")]
             {
                 let sink_c = sink;
                 funga_stroma::spawn_guest_task(async move {
-                    let _ = sink_c.send_async(HostileSinkMsg(tag)).await;
+                    let _ = sink_c.try_send_dynamic(HostileSinkMsg(tag)).await;
                 });
             }
             if trap {
@@ -337,7 +344,7 @@ async fn on_attack_cmd(
             {
                 let sink_c = sink;
                 funga_stroma::spawn_guest_task(async move {
-                    let _ = sink_c.send_async(HostileSinkMsg(tag)).await;
+                    let _ = sink_c.try_send_dynamic(HostileSinkMsg(tag)).await;
                 });
             }
             Ok(Reply(Ok(format!("spawned:{tag}"))))
@@ -355,7 +362,7 @@ async fn on_attack_cmd(
             Ok(Reply(Ok(format!("after:{tag}"))))
         }
         HostileAttackCmd::SendThenAsks { asks, tag } => {
-            sink.tell(HostileSinkMsg(tag))?;
+            sink.try_send(HostileSinkMsg(tag))?;
             let mut sum = 0u64;
             for i in 0..asks {
                 let v = hold.ask(HostileHoldReq(u64::from(i))).await?;
@@ -364,7 +371,7 @@ async fn on_attack_cmd(
             Ok(Reply(Ok(format!("asks:{asks},sum:{sum}"))))
         }
         HostileAttackCmd::OneShotSleepWithStagedTell { ms, tag } => {
-            sink.tell(HostileSinkMsg(tag))?;
+            sink.try_send(HostileSinkMsg(tag))?;
             match funga_stroma::sleep(Duration::from_millis(ms)).await {
                 Ok(()) => Ok(Reply(Ok("slept-unexpected".into()))),
                 Err(e) => Err(e),
@@ -628,7 +635,7 @@ async fn on_attack_cmd(
                 _m: In<FloodTrig>,
                 sink: To<HostileSinkMsg>,
             ) -> Result<Reply<Result<(), CallError>>, CallError> {
-                let _ = sink.tell(HostileSinkMsg(99_999));
+                let _ = sink.try_send(HostileSinkMsg(99_999));
                 match funga_stroma::sleep(Duration::from_millis(5)).await {
                     Ok(()) => Ok(Reply(Ok(()))),
                     Err(e) => Err(e),

@@ -238,7 +238,7 @@ impl<S: StateKind + Codec, T: Default> Restore<S, T> {
     ) {
         let Some(owner) = (self.owner)() else {
             *ready = PersistReady::Pending;
-            let _ = self.save.send(SaveNow);
+            let _ = self.save.try_send(SaveNow);
             return;
         };
         // Two restores may have been asked for before the first one began. They run one after the other, so this is sure.
@@ -255,7 +255,7 @@ impl<S: StateKind + Codec, T: Default> Restore<S, T> {
             // It went meanwhile, whatever was the answer. The next one gets it.
             *ready = PersistReady::Pending;
             known.tried = None;
-            let _ = self.save.send(SaveNow);
+            let _ = self.save.try_send(SaveNow);
             return;
         }
         *ready = match restored {
@@ -295,7 +295,7 @@ fn on_restore_now<S: StateKind + Codec, T: Default + Send + 'static>(
     if !ready.is_restored() || cfg.known.lock().to.is_some() {
         *ready = PersistReady::Pending;
     }
-    read.send(ReadStored)
+    read.try_send(ReadStored)
 }
 
 /// The slots that both plugins have.
@@ -338,8 +338,8 @@ impl Slots {
 
     /// The first restore, and a look for an owner if there is none yet.
     fn begin(&self) {
-        let _ = self.restore.send(RestoreNow);
-        let _ = self.save.send(SaveNow);
+        let _ = self.restore.try_send(RestoreNow);
+        let _ = self.save.try_send(SaveNow);
     }
 }
 
@@ -360,9 +360,9 @@ fn on_retry(
 ) -> Result<Reply<()>, CallError> {
     // If the queue is full, that is on its way already.
     let _ = match ready.value().is_restored() {
-        true => save.send(SaveNow),
+        true => save.try_send(SaveNow),
         // Also if it is pending: whoever was restoring may have crashed.
-        false => restore.send(RestoreNow),
+        false => restore.try_send(RestoreNow),
     };
     Ok(Reply(()))
 }
@@ -412,7 +412,7 @@ impl Saver {
             (PersistReady::Restored { .. }, Some(now)) if to == Some(now) => return Ok(now),
             (_, None) => {
                 if *ready != PersistReady::Pending {
-                    let _ = self.restore.send(RestoreNow);
+                    let _ = self.restore.try_send(RestoreNow);
                 }
                 let _ = funga_stroma::after(LOOK, LOOK_AFTER, self.save, SaveNow);
                 "nothing is saved while the state has no owner".to_owned()
@@ -424,7 +424,7 @@ impl Saver {
             (_, Some(now)) => {
                 if tried != Some(now) {
                     // If the queue is full, it is asked for already.
-                    let _ = self.restore.send(RestoreNow);
+                    let _ = self.restore.try_send(RestoreNow);
                 }
                 "nothing is saved before the restore has ended".to_owned()
             }
@@ -434,7 +434,7 @@ impl Saver {
 
     /// The owner has gone during an attempt. That is no failure to be told: the next attempt, asked for here, looks who the owner is.
     fn owner_gone(&self) -> String {
-        let _ = self.save.send(SaveNow);
+        let _ = self.save.try_send(SaveNow);
         "the owner has gone".to_owned()
     }
 

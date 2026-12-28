@@ -4,8 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export STROMA_SEEDS=${STROMA_SEEDS:-8} STROMA_MODULE_SEEDS=${STROMA_MODULE_SEEDS:-1}
 built=${CARGO_TARGET_DIR:-$PWD/target}/modules
-export STROMA_MODULES=${STROMA_MODULES:-"$built/wasm32-unknown-unknown/release"}
-if [[ ! -f "$STROMA_MODULES/example_make_call.wasm" ]]; then
+# Let Cargo check freshness even when another worktree left a binary here.
+if [[ -z "${STROMA_MODULES:-}" ]]; then
+    export STROMA_MODULES="$built/wasm32-unknown-unknown/release"
     CARGO_TARGET_DIR="$built" cargo build --locked --release --manifest-path modules/Cargo.toml \
         --target wasm32-unknown-unknown -p example-make-call
 fi

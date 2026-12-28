@@ -274,10 +274,10 @@ fn on_net_recv(ev: In<NetRecv>, net_send: To<NetSend>, rec: To<RecordRecv>) {
         && let Some((target, inner)) = rest.split_once(':')
     {
         let fwd_payload = format!("FROM:{}:{inner}@{now}", ev.from);
-        let _ = net_send.send(NetSend::new(target, ev.class, fwd_payload.into_bytes()));
+        let _ = net_send.try_send(NetSend::new(target, ev.class, fwd_payload.into_bytes()));
         forwarded = true;
     }
-    let _ = rec.send(RecordRecv {
+    let _ = rec.try_send(RecordRecv {
         from: ev.from,
         body,
         forwarded,
@@ -309,7 +309,7 @@ async fn on_cmd(
         PeerCmd::DrawRandom(n) => {
             let bytes = wasm_random_bytes(n as usize).await?;
             let hex = to_hex(&bytes);
-            let _ = rec_rand.send(RecordRand {
+            let _ = rec_rand.try_send(RecordRand {
                 hex: hex.clone(),
                 now_ns: funga_stroma::now_ns(),
             });
@@ -337,7 +337,7 @@ async fn on_cmd(
             let payload = format!("{body}#{nonce}");
             funga_stroma::log(&format!("send:{to}:{payload}"));
             net_send
-                .send(NetSend::durable(to, payload.into_bytes()))
+                .try_send(NetSend::durable(to, payload.into_bytes()))
                 .map_err(|e| e.to_string())?;
             Ok(Reply(nonce))
         }

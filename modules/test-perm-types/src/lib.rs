@@ -802,7 +802,7 @@ async fn on_perm_guest_cmd(cmd: In<PermGuestCmd>, deps: CmdDeps, ctx: Ctx) -> Re
             }
         }
         PermGuestCmd::StageTellThenSleep { ms } => {
-            let _ = deps.named_tick.tell(NamedTick("staged".into()));
+            let _ = deps.named_tick.try_send(NamedTick("staged".into()));
             let _ = deps
                 .store_put
                 .ask(StorePut {
@@ -936,7 +936,7 @@ pub fn wire_perm_guest(s: &mut Setup) {
     s.group(timer_st)
         .on(named_tick, on_named_tick)
         .on(restart_mark, on_restart_mark);
-    let _ = restart_mark.tell(RestartMark(funga_stroma::was_restarted()));
+    let _ = restart_mark.try_send(RestartMark(funga_stroma::was_restarted()));
 
     let own_fam = s.family_slot::<GuestOwnRow>(());
     let own_banner = s.state_with((), GuestOwnBanner(77));

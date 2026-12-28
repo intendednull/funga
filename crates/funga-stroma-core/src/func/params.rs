@@ -571,7 +571,7 @@ impl<T: RequestKind> OutShape<T> for RequestShape {
         Ok(w.as_sender(cx.actor.module.unwrap_or(0)))
     }
     fn put(h: &ReqRef<T>, v: T, _cause: Option<Cause>) {
-        let _ = h.tell(v);
+        let _ = h.try_send(v);
     }
 }
 
@@ -654,8 +654,9 @@ impl<T: EventKind> Out<'_, T> {
     }
 }
 impl<T: RequestKind> Out<'_, T> {
-    pub fn tell(&self, v: T) -> Result<(), CallError> {
-        self.h.tell(v)
+    /// Attempt immediate admission and report a full queue to the caller.
+    pub fn try_send(&self, v: T) -> Result<(), CallError> {
+        self.h.try_send(v)
     }
     pub fn call(&self, v: T) -> Result<ReplyRx<T::Reply>, CallError> {
         self.h.call(v)

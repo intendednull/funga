@@ -192,7 +192,7 @@ async fn on_flush<S: StateKind + Codec>(
 
 fn on_change<S: StateKind + Codec>(_: Watch<S>, _: Watch<PersistReady>, save: To<SaveNow>) {
     // If the queue is full, an attempt that will see this change is on its way already.
-    let _ = save.send(SaveNow);
+    let _ = save.try_send(SaveNow);
 }
 
 impl<S, M, F> Plugin for PersistPlugin<S, M, F>

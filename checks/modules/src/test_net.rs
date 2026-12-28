@@ -177,7 +177,7 @@ impl TestNetworkHub {
             })
         };
         if let Some((tx, epoch)) = target {
-            let _ = tx.send(SetLink(LinkState {
+            let _ = tx.try_send(SetLink(LinkState {
                 connected: false,
                 epoch,
             }));
@@ -194,7 +194,7 @@ impl TestNetworkHub {
             })
         };
         if let Some((tx, epoch)) = target {
-            let _ = tx.send(SetLink(LinkState { connected: true, epoch }));
+            let _ = tx.try_send(SetLink(LinkState { connected: true, epoch }));
         }
     }
 

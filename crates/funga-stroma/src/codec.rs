@@ -66,7 +66,7 @@ pub use inner::*;
 pub trait StateData {}
 
 /// Marks a type that is good in a message as long as it is *moved*, and only then: a lock, a cell in an `Arc`, whatever two
-/// copies must share. Its [`Codec`] cannot write it. It goes into a field of a `#[derive(Message)]` that says so,
+/// copies must share. It needs no [`Codec`]. It goes into a field of a `#[derive(Message)]` that says so,
 ///
 /// ```ignore
 /// #[derive(Message, Clone)]
@@ -74,8 +74,8 @@ pub trait StateData {}
 /// ```
 ///
 /// and such a message is itself no [`StateData`], so that neither can be put into a state, where it would be another one after
-/// each handler. A native message is moved to its handler; it is written out and read back where it goes to or comes from a
-/// module, and for a handler that `declines_on` something. Send one of these to neither.
+/// each handler. The whole message must stay on typed native slots without decline. Its queue charge
+/// includes its inline size and the encoded sizes of ordinary fields. Allocations behind moved fields are the caller's responsibility.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not known to be good for being moved in a message",
     label = "`#[moved]` is for a type that implements `funga_stroma::MovedData`",

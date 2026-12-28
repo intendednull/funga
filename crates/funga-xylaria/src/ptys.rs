@@ -9,7 +9,7 @@
 //!   task and ends the whole session.
 //! - output: raw bytes (never lines) delivered to [`Ptys::deliver`] as [`PtyEvent`]s numbered
 //!   from 1, each [`PtyOutput::Output`] chunk at most [`MAX_OUTPUT_CHUNK`] (64 KiB). Delivery uses
-//!   a waiting send (`send_async`), so a slow owner backs up through the kernel PTY buffer to the
+//!   a waiting send (`send`), so a slow owner backs up through the kernel PTY buffer to the
 //!   program and nothing is lost while memory stays bounded.
 //! - exit ordering rule: everything the program wrote before exiting arrives before
 //!   [`PtyOutput::Exited`]. Once the session leader exits, buffered bytes continue draining until
@@ -450,7 +450,7 @@ impl OutputPacer {
 
     async fn deliver(&mut self, deliver: To<PtyEvent>, ev: PtyEvent, chunk_len: usize, name: &str) -> bool {
         let res = if !self.enabled {
-            deliver.send_async(ev).await
+            deliver.send(ev).await
         } else {
             self.bytes = self.bytes.saturating_add(chunk_len);
             self.chunks = self.chunks.saturating_add(1);
@@ -459,7 +459,7 @@ impl OutputPacer {
                 self.chunks = 0;
                 deliver.ask(ev).await
             } else {
-                deliver.send_async(ev).await
+                deliver.send(ev).await
             }
         };
         match res {
@@ -1218,7 +1218,7 @@ async fn supervise(
             let why = format!("could not start {prog:?}: {e}");
             seq = seq.saturating_add(1);
             if deliver
-                .send_async(PtyEvent {
+                .send(PtyEvent {
                     name: name.clone(),
                     seq,
                     what: PtyOutput::SpawnFailed(why),
@@ -1227,7 +1227,7 @@ async fn supervise(
                 .is_ok()
             {
                 let _ = ended
-                    .send_async(Ended {
+                    .send(Ended {
                         name,
                         run_id,
                         exit: None,
@@ -1254,14 +1254,14 @@ async fn supervise(
             let why = format!("could not register pty controller fd: {e}");
             seq = seq.saturating_add(1);
             let _ = deliver
-                .send_async(PtyEvent {
+                .send(PtyEvent {
                     name: name.clone(),
                     seq,
                     what: PtyOutput::SpawnFailed(why),
                 })
                 .await;
             let _ = ended
-                .send_async(Ended {
+                .send(Ended {
                     name,
                     run_id,
                     exit: None,
@@ -1298,14 +1298,14 @@ async fn supervise(
             }
             seq = seq.saturating_add(1);
             let _ = deliver
-                .send_async(PtyEvent {
+                .send(PtyEvent {
                     name: name.clone(),
                     seq,
                     what: PtyOutput::SpawnFailed(why),
                 })
                 .await;
             let _ = ended
-                .send_async(Ended {
+                .send(Ended {
                     name,
                     run_id,
                     exit: None,
@@ -1317,7 +1317,7 @@ async fn supervise(
 
     seq = seq.saturating_add(1);
     if deliver
-        .send_async(PtyEvent {
+        .send(PtyEvent {
             name: name.clone(),
             seq,
             what: PtyOutput::Started { pid },
@@ -1437,7 +1437,7 @@ async fn supervise(
         session_guard.disarm();
         seq = seq.saturating_add(1);
         if deliver
-            .send_async(PtyEvent {
+            .send(PtyEvent {
                 name: name.clone(),
                 seq,
                 what: PtyOutput::Exited(exit),
@@ -1446,7 +1446,7 @@ async fn supervise(
             .is_ok()
         {
             let _ = ended
-                .send_async(Ended {
+                .send(Ended {
                     name: name.clone(),
                     run_id,
                     exit: Some(exit),

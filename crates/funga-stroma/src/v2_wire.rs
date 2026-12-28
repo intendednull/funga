@@ -254,6 +254,20 @@ impl RawWindowSpec {
 }
 
 impl Codec for RawWindowSpec {
+    fn encoded_len(&self) -> Option<usize> {
+        // Mode, length-prefixed anchor and three u32 fields.
+        let mut size = 13usize.checked_add(self.anchor_key_bytes.encoded_len()?)?;
+        if self.range != RawKeyRange::ALL {
+            for bound in [&self.range.0, &self.range.1] {
+                size = size.checked_add(1)?;
+                if let Bound::Included(key) | Bound::Excluded(key) = bound {
+                    size = size.checked_add(key.encoded_len()?)?;
+                }
+            }
+        }
+        Some(size)
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         self.range.mark(self.mode).encode(out);
         self.anchor_key_bytes.encode(out);
@@ -687,7 +701,16 @@ impl Codec for AsyncReply {
                 0u8.encode(out);
                 call_id.encode(out);
                 status.encode(out);
-                payload.encode(out);
+                // Old guests only know the original error tags. Remove this conversion
+                // when the module interface carries queue limits and structured size errors.
+                // Successful answers may contain stored CallErrors and must pass through intact.
+                if *status == REPLY_STATUS_CALL_ERR
+                    && let Ok(err @ CallError::TooLarge { .. }) = CallError::from_bytes(payload)
+                {
+                    CallError::Failed(err.to_string()).to_bytes().encode(out);
+                } else {
+                    payload.encode(out);
+                }
             }
             AsyncReply::FamilyRead { call_id, body } => {
                 1u8.encode(out);

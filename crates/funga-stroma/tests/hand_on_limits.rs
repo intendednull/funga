@@ -924,7 +924,7 @@ fn a_parked_forwarder_goes_on_when_the_requests_before_it_expire() {
             .collect();
         t.wait(async move {
             for n in 0..3 {
-                face.frame.send(Frame(n)).unwrap()
+                face.frame.try_send(Frame(n)).unwrap()
             }
         });
         t.until("the forwarder to be parked", || t.rt.parked_inputs() == 1);
@@ -1068,7 +1068,7 @@ fn an_input_that_was_declined_goes_when_its_limit_has_ended() {
                 .unwrap();
             t.wait(async move {
                 for n in 0..64 {
-                    face.out.send(JobWork { n, ms: 0 }).unwrap()
+                    face.out.try_send(JobWork { n, ms: 0 }).unwrap()
                 }
             });
             let late =
@@ -1082,7 +1082,7 @@ fn an_input_that_was_declined_goes_when_its_limit_has_ended() {
             }
             t.until("the limit to end", || !late.lock().is_empty());
             hold.open();
-            t.wait(async move { face.note.send(Frame(9)).unwrap() });
+            t.wait(async move { face.note.try_send(Frame(9)).unwrap() });
             t.until("the group to go on", || {
                 trace.lock().last() == Some(&("note".into(), 9))
             });
@@ -1165,7 +1165,7 @@ fn a_one_way_request_is_handed_on_too_and_is_always_wanted() {
         let (_h, face, trace) = t.terminals(Kind::Group, &["a"]);
         t.wait(async move {
             for n in 0..5 {
-                face.read.send(read("a", n, Work::Answer)).unwrap();
+                face.read.try_send(read("a", n, Work::Answer)).unwrap();
             }
         });
         t.until("all to be done", || trace.lock().len() == 5);

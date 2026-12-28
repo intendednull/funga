@@ -8,9 +8,9 @@ struct ChildMsg(u64);
 #[message(name = "ui/Trigger@1", reply = ())]
 struct Trigger(u64);
 
-// Synchronous `ToFamily::send` is not supported; keyed sends must await `send_async`.
+// A waiting send is a future. Immediate admission uses try_send.
 fn bad_sync_to_family_send(m: In<Trigger>, children: ToFamily<ChildMsg>) -> Reply<()> {
-    let _ = children.send(m.0, ChildMsg(1));
+    let _: Result<(), _> = children.send(m.0, ChildMsg(1));
     Reply(())
 }
 

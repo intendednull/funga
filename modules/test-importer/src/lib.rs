@@ -20,12 +20,12 @@ fn on_record_obs(msg: In<RecordObs>, obs: &mut ImpObserved) -> Reply<()> {
 
 fn on_imp_watch(val: OptWatch<ExpState>, rec: To<RecordObs>) {
     if let Some(val) = val.value() {
-        let _ = rec.tell(RecordObs::Watch(val.ver, val.n));
+        let _ = rec.try_send(RecordObs::Watch(val.ver, val.n));
     }
 }
 
 fn on_imp_ev(ev: In<ExpEv>, rec: To<RecordObs>) {
-    let _ = rec.tell(RecordObs::Event(ev.into_inner().0));
+    let _ = rec.try_send(RecordObs::Event(ev.into_inner().0));
 }
 
 async fn on_imp_cmd(

@@ -8,11 +8,11 @@
 //!    `stroma2_uses_plain_clock() -> i32` linked only when plain `now_ns()`/`wall_now_ns()` is called.
 //! 2. Single-encode streaming `Outbox`:
 //!    `StateSlot::publish`, `FamilySlot::put`, `FamilySlot::remove`, `LogSlot::append`, `Emit::emit`,
-//!    and `To::send` encode directly into reusable `OUTBOX` with `0` guest heap allocations per warm write.
+//!    and `To::try_send` encode directly into reusable `OUTBOX` with `0` guest heap allocations per warm write.
 //! 3. No own-family copy:
 //!    `FAMILIES` stores metadata only (`0` family row payloads cached in guest linear memory).
 //! 4. Active-turn send-place enforcement:
-//!    Sync `To::send` succeeds iff the target is declared on the running actor and `places_left > 0`;
+//!    Sync `To::try_send` succeeds iff the target is declared on the running actor and `places_left > 0`;
 //!    undeclared targets fail immediately with `RefusalReason::UndeclaredSendTarget`, and exhausted
 //!    targets fail immediately with `CallError::Full` (counted via `OP_NOTE_SEND_FULL`).
 //! 5. Stop-before-reclaim and generation-tagged dense IDs:
@@ -1524,7 +1524,7 @@ pub(crate) fn emit_typed<E: EventKind + Codec>(raw: u64, _intern: u32, ev: &E) -
     Ok(())
 }
 
-/// Single-encode `To::send` with active-turn send-place enforcement (`0` warm guest allocations).
+/// Single-encode `To::try_send` with active-turn send-place enforcement (`0` warm guest allocations).
 pub(crate) fn tell_typed<M: RequestKind + Codec>(raw: u64, intern: u32, msg: &M) -> Result<(), CallError> {
     let h = resolve_handle(raw, intern)?;
     let (wid, _) = unpack_raw(h);
@@ -1576,7 +1576,7 @@ pub(crate) fn tell_typed<M: RequestKind + Codec>(raw: u64, intern: u32, msg: &M)
                 M::NAME,
                 "call",
                 RefusalReason::UndeclaredSendTarget,
-                "pass `To<M>` as a handler parameter, register it at setup via `s.declare_send_target(actor, &to)`, or use `to.send_async(msg).await`",
+                "pass `To<M>` as a handler parameter, register it at setup via `s.declare_send_target(actor, &to)`, or use `to.try_send_dynamic(msg).await`",
             )));
         }
 
@@ -5568,7 +5568,7 @@ impl GuestSetupInner {
                 is_ready: Box::new(move |staged| F::is_ready(&st_ready.borrow(), staged)),
                 run: Box::new(move |input, staged| {
                     // Keep `CUR_ACTOR` as the active real host-registered actor (`0` during `Init`,
-                    // or `bridge_aid` / triggering `aid` during runtime) so any `To::send` /
+                    // or `bridge_aid` / triggering `aid` during runtime) so any `To::try_send` /
                     // `Emit::emit` inside a pass node carries a valid host `actor_id`.
                     f.run_sync(&mut st_run.borrow_mut(), input, staged)
                 }),

@@ -219,12 +219,12 @@ fn per_module_log_budget_and_log_history_isolation() {
     let log_to: To<LogEntry> = log_face.log;
     let history: Read<LogHistory> = log_face.history;
 
-    let _ = rt.block_on(log_to.send_async(LogEntry {
+    let _ = rt.block_on(log_to.send(LogEntry {
         module: "quiet".into(),
         message: "canary-line".into(),
     }));
     for i in 0..1_100u32 {
-        let _ = rt.block_on(log_to.send_async(LogEntry {
+        let _ = rt.block_on(log_to.send(LogEntry {
             module: "noisy".into(),
             message: format!("spam-{i}"),
         }));

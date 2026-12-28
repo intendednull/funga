@@ -366,6 +366,11 @@ impl SlotCore {
             crate::system::System(sys).settle_unserved(self);
         }
     }
+    /// Queue limits for a request slot, including its reservation shares.
+    pub fn queue_limits(&self) -> Option<crate::chan::request::QueueLimits> {
+        self.mail().map(|mb| mb.limits())
+    }
+
     pub(crate) fn mail(&self) -> Option<Arc<dyn MailCtl>> {
         self.mail.get().cloned().or_else(|| {
             let mb = self
@@ -839,6 +844,11 @@ impl<T: RequestKind> ReqRef<T> {
     }
     /// Waiting send ("wait" strategy from the sender's side).
     pub async fn call_wait(&self, msg: T) -> Result<T::Reply, CallError> {
+        self.start_ask(msg).await?.await
+    }
+
+    /// Wait only for admission. The returned receiver owns the outstanding answer.
+    pub async fn start_ask(&self, msg: T) -> Result<ReplyRx<T::Reply>, CallError> {
         if let Some(e) = self.core.dead_call_error() {
             return Err(e);
         }
@@ -846,7 +856,7 @@ impl<T: RequestKind> ReqRef<T> {
         self.mb
             .send_wait(self.env(msg, Some(tx), None, None, crate::account::cost::ENVELOPE))
             .await?;
-        rx.await
+        Ok(rx)
     }
     /// One-way message that waits for a place in the mailbox. Fails with `Gone` if the target is
     /// gone or goes while the sender waits.
@@ -860,7 +870,7 @@ impl<T: RequestKind> ReqRef<T> {
     }
     /// One-way message. A refusal is reported synchronously; a later drop is reported through the
     /// mailbox's per-sender counter and dead-letter log.
-    pub fn tell(&self, msg: T) -> Result<(), CallError> {
+    pub fn try_send(&self, msg: T) -> Result<(), CallError> {
         if let Some(e) = self.core.dead_call_error() {
             return Err(e);
         }
@@ -887,7 +897,7 @@ impl<T: RequestKind> ReqRef<T> {
         if let Some(e) = self.core.dead_call_error() {
             return Err(e);
         }
-        let permit = self.mb.reserve_slot(sender_id)?;
+        let permit = self.mb.reserve_message(sender_id, &msg)?;
         let from = self.from;
         let sender_mod_name = crate::seam::current_sender_mod_name();
         let sender_actor = crate::seam::current_actor();
@@ -920,7 +930,7 @@ impl<T: RequestKind> ReqRef<T> {
         from: u32,
         msg: T,
     ) -> Result<TimedCommit, CallError> {
-        let permit = mb.reserve_slot(sender_id)?;
+        let permit = mb.reserve_message(sender_id, &msg)?;
         let sender_mod_name = crate::seam::current_sender_mod_name();
         let sender_actor = crate::seam::current_actor();
         Ok(Box::new(move |rt| {

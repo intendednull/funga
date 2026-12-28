@@ -27,6 +27,8 @@ use std::sync::{Arc, Weak};
 
 #[derive(Default)]
 pub struct Coming {
+    /// A family task waiting for a specific member must also hear about failed mounts.
+    changed: Arc<crate::notify::Notify>,
     /// Plugins being built.
     building: HashSet<u64>,
     /// Every running `for_each_in`.
@@ -314,8 +316,33 @@ impl System {
         }
     }
 
+    /// Wait for an expected member without following a replacement after removal.
+    pub async fn wait_for_member(&self, core: &SlotCore, fam: FamilyId) -> Result<(), CallError> {
+        while core.is_unserved() {
+            let mut status = core.status_notify.listener();
+            let mut changed = self.coming.lock().changed.listener();
+            if let Some(e) = core.dead_call_error() {
+                return Err(e);
+            }
+            self.may_hand_on(&core.kind, fam, &core.key, &|| !core.is_unserved(), &|_| false)?;
+            if !core.is_unserved() {
+                break;
+            }
+            crate::seam::Select2 {
+                a: std::pin::pin!(status.changed()),
+                b: std::pin::pin!(changed.changed()),
+            }
+            .await;
+        }
+        Ok(())
+    }
+
     fn settle_waiting(&self) {
-        let waiting = std::mem::take(&mut self.coming.lock().waiting);
+        let (waiting, changed) = {
+            let mut coming = self.coming.lock();
+            (std::mem::take(&mut coming.waiting), coming.changed.clone())
+        };
+        changed.notify();
         for core in waiting.iter().filter_map(Weak::upgrade) {
             self.settle_unserved(&core);
         }

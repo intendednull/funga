@@ -70,7 +70,7 @@ fn on_sync_op(
                 fam.remove(&rk)?;
             }
             let _ = log.append(AtomLog { n })?;
-            let _ = sink.tell(SinkMsg(n));
+            let _ = sink.try_send(SinkMsg(n));
             let _ = ev.emit(AtomEv(n));
             Ok(Reply(Ok(n)))
         }
@@ -81,7 +81,7 @@ fn on_sync_op(
                 fam.remove(&rk)?;
             }
             let _ = log.append(AtomLog { n })?;
-            let _ = sink.tell(SinkMsg(n));
+            let _ = sink.try_send(SinkMsg(n));
             let _ = ev.emit(AtomEv(n));
             Err(CallError::Failed("deliberate-native-sync-err".into()))
         }
@@ -92,7 +92,7 @@ fn on_sync_op(
                 let _ = fam.remove(&rk);
             }
             let _ = log.append(AtomLog { n });
-            let _ = sink.tell(SinkMsg(n));
+            let _ = sink.try_send(SinkMsg(n));
             let _ = ev.emit(AtomEv(n));
             panic!("deliberate-native-sync-panic");
         }
@@ -112,7 +112,7 @@ async fn on_async_op(
         AsyncOp::Commit { n } => {
             fam.put("v", AtomFam { n })?;
             let _ = log.append(AtomLog { n })?;
-            let _ = sink.tell(SinkMsg(n));
+            let _ = sink.try_send(SinkMsg(n));
             let _ = ev.emit(AtomEv(n));
             let got = slow.ask(SlowAsk(n)).await?;
             st.n = got;
@@ -121,7 +121,7 @@ async fn on_async_op(
         AsyncOp::FailAfterAwait { n } => {
             fam.put("v", AtomFam { n })?;
             let _ = log.append(AtomLog { n })?;
-            let _ = sink.tell(SinkMsg(n));
+            let _ = sink.try_send(SinkMsg(n));
             let _ = ev.emit(AtomEv(n));
             let _ = slow.ask(SlowAsk(n)).await?;
             st.n = n;
@@ -130,7 +130,7 @@ async fn on_async_op(
         AsyncOp::PanicAfterAwait { n } => {
             let _ = fam.put("v", AtomFam { n });
             let _ = log.append(AtomLog { n });
-            let _ = sink.tell(SinkMsg(n));
+            let _ = sink.try_send(SinkMsg(n));
             let _ = ev.emit(AtomEv(n));
             let _ = slow.ask(SlowAsk(n)).await;
             st.n = n;

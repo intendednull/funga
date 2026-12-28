@@ -592,8 +592,8 @@ fn optional_partial_revocation_native_stepped_and_wasmtime() {
         assert_eq!(ng_after_rev.opt_history.last(), Some(&None));
 
         for step in 1..=5u64 {
-            let _ = feeds.set_opt_feed.tell(SetOptFeed(200 + step));
-            let _ = feeds.put_opt_fam.tell(PutOptFam(format!("r-extra-{step}"), step));
+            let _ = feeds.set_opt_feed.try_send(SetOptFeed(200 + step));
+            let _ = feeds.put_opt_fam.try_send(PutOptFam(format!("r-extra-{step}"), step));
             h.settle();
         }
         assert_eq!(
@@ -611,7 +611,7 @@ fn optional_partial_revocation_native_stepped_and_wasmtime() {
         );
 
         for i in 1..=3u64 {
-            let _ = feeds.set_req_feed.tell(SetReqFeed(50 + i));
+            let _ = feeds.set_req_feed.try_send(SetReqFeed(50 + i));
             let _ = feeds.sib_ev.emit(SiblingEv(format!("ev-{i}")));
             let wp = h.rt.block_on(wasm_ping.ask(SiblingPing)).unwrap().unwrap();
             let np = h.rt.block_on(nat_face.sibling_ping.ask(SiblingPing)).unwrap().unwrap();
@@ -745,11 +745,11 @@ fn optional_partial_revocation_native_stepped_and_wasmtime() {
         assert_eq!(env.host.status(&r_wasm.m), ModStatus::Running);
 
         for s in 1..=3u64 {
-            let _ = feeds.set_opt_feed.tell(SetOptFeed(500 + s));
+            let _ = feeds.set_opt_feed.try_send(SetOptFeed(500 + s));
             std::thread::sleep(Duration::from_millis(8));
         }
         for i in 1..=3u64 {
-            let _ = feeds.set_req_feed.tell(SetReqFeed(900 + i));
+            let _ = feeds.set_req_feed.try_send(SetReqFeed(900 + i));
             let _ = wait_obs(&face.actor_obs, &|o| o.last_req == 900 + i);
             let _ = wait_obs(&r_wasm_obs, &|o| o.last_req == 900 + i);
         }

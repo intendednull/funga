@@ -47,7 +47,7 @@ async fn handle_checkout(
         }
         Err(e) => return Reply(Err(format!("quote failed: {e}"))),
     };
-    let audit_status = match audit.tell(AuditPing {
+    let audit_status = match audit.try_send(AuditPing {
         sku: order.sku.clone(),
         total_cents,
     }) {

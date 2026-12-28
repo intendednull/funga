@@ -96,7 +96,7 @@ fn published_facts_counter_coverage_and_wasm_wire_types() {
         }
     }
     let (h_dmix, dmix_to) = h.rt.add(DirectMixWake, ()).expect("DirectMixWake");
-    dmix_to.tell(MixBatchMsg { tag: "wake".into() }).unwrap();
+    dmix_to.try_send(MixBatchMsg { tag: "wake".into() }).unwrap();
     h.settle();
     assert!(m_dep_wait.m.health().missing_dep_waits >= 1);
     h.refresh_facts();
@@ -218,13 +218,13 @@ fn published_facts_counter_coverage_and_wasm_wire_types() {
     let (_hshape, ()) =
         h.rt.add(ShapeMismatchProvider, "shape-prov")
             .expect("mount ShapeMismatchProvider");
-    let _ = feeds.set_corrupt.tell(SetCorruptBytes(vec![0xFF, 0xFF, 0xFF]));
+    let _ = feeds.set_corrupt.try_send(SetCorruptBytes(vec![0xFF, 0xFF, 0xFF]));
     h.settle();
     let _ = ask_guest(&h.rt, &cmd, PermGuestCmd::ReadCorruptState);
     let _ = ask_guest(&h.rt, &cmd, PermGuestCmd::OpenMismatchedShape);
 
     // 5) No-op publish, timers armed & fired, `staged_suspensions`, and handler `Result::Err`.
-    let _ = feeds.set_req_feed.tell(SetReqFeed(10));
+    let _ = feeds.set_req_feed.try_send(SetReqFeed(10));
     h.settle();
     let _ = ask_guest(
         &h.rt,
@@ -307,7 +307,7 @@ fn published_facts_counter_coverage_and_wasm_wire_types() {
     let (_hdrop, drop_to) = h.rt.add(FullDropPlugin, "full-drop").unwrap();
     let mut saw_full = false;
     for i in 0..300u32 {
-        if matches!(drop_to.tell(FullDropMsg(i)), Err(CallError::Full)) {
+        if matches!(drop_to.try_send(FullDropMsg(i)), Err(CallError::Full)) {
             saw_full = true;
             break;
         }
@@ -328,11 +328,11 @@ fn published_facts_counter_coverage_and_wasm_wire_types() {
         .spawn(|_m: CoreIn<DropOldMsg>| {}, (do_req.clone(),))
         .unwrap();
     for i in 0..5u32 {
-        let _ = do_req.tell(DropOldMsg(i));
+        let _ = do_req.try_send(DropOldMsg(i));
     }
     sys.ledger.tell_dropped.store(false, Ordering::Relaxed);
     for i in 10..15u32 {
-        let _ = do_req.tell(DropOldMsg(i));
+        let _ = do_req.try_send(DropOldMsg(i));
     }
     sys.ledger.tell_dropped.store(true, Ordering::Relaxed);
     h.settle();
@@ -414,7 +414,7 @@ fn published_facts_counter_coverage_and_wasm_wire_types() {
                         let entered = entered.clone();
                         let rel = rel.clone();
                         async move {
-                            let _ = eph.tell(EphemeralMsg);
+                            let _ = eph.try_send(EphemeralMsg);
                             let mut l = rel.listener();
                             entered.store(true, Ordering::SeqCst);
                             l.changed().await;
@@ -503,7 +503,7 @@ fn published_facts_counter_coverage_and_wasm_wire_types() {
             (skip_req.clone(), unset_dep.clone()),
         )
         .unwrap();
-    let _ = skip_req.tell(DepPingMsg);
+    let _ = skip_req.try_send(DepPingMsg);
     h.settle();
 
     let fail_req = sys.request::<DepPingMsg>("fail".into());
@@ -541,7 +541,7 @@ fn published_facts_counter_coverage_and_wasm_wire_types() {
             (wait_req.clone(), wait_dep),
         )
         .unwrap();
-    let _ = wait_req.tell(DepPingMsg);
+    let _ = wait_req.try_send(DepPingMsg);
     h.settle();
     set_wd_ev.chan.emit(SetWaitDepEv(9), None);
     h.settle();
@@ -1870,7 +1870,7 @@ fn wall_clock_handle_post_event_diag_and_reader_attributed_failures() {
     let (_ht, tiny_q) = app.add(TinyPlugin(hold_rx_mx), ()).expect("TinyPlugin");
     let mut saw_full = false;
     for i in 0..320u32 {
-        if matches!(tiny_q.tell(TinyQueueMsg(i)), Err(CallError::Full)) {
+        if matches!(tiny_q.try_send(TinyQueueMsg(i)), Err(CallError::Full)) {
             saw_full = true;
             break;
         }

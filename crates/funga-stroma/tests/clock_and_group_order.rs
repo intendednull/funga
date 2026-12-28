@@ -189,12 +189,12 @@ fn group_state_write_between_peek_and_read_does_not_overtake_earlier_message() {
     let (h, f) = rt.add(OrderPlugin, ()).expect("add OrderPlugin");
 
     // Mark(1) then Cfg(1); the group settles with max_mark = 1, last_cfg = 1.
-    f.mark.tell(Mark(1)).expect("tell Mark(1)");
+    f.mark.try_send(Mark(1)).expect("tell Mark(1)");
     rt.block_on(f.set_cfg.ask(SetCfg(1))).expect("ask").expect("SetCfg(1)");
     assert_eq!(wait_for(&rt, &f, (1, 1)), (1, 1, 0));
 
     // Mark(2) and wait for it to be handled, so only the state is pending next.
-    f.mark.tell(Mark(2)).expect("tell Mark(2)");
+    f.mark.try_send(Mark(2)).expect("tell Mark(2)");
     assert_eq!(wait_for(&rt, &f, (2, 1)), (2, 1, 0));
 
     // Arm the window, then make the state the only pending input of the group.
@@ -210,7 +210,7 @@ fn group_state_write_between_peek_and_read_does_not_overtake_earlier_message() {
         "the observer group never entered the window between peek and read"
     );
     // Inside the window: Mark(3) is sent, then the state becomes 3.
-    f.mark.tell(Mark(3)).expect("tell Mark(3)");
+    f.mark.try_send(Mark(3)).expect("tell Mark(3)");
     rt.block_on(f.set_cfg.ask(SetCfg(3))).expect("ask").expect("SetCfg(3)");
     HOOK.store(HOOK_RELEASED, Ordering::SeqCst);
 

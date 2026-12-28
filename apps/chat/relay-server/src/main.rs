@@ -364,7 +364,7 @@ fn serve_conn(shared: Arc<Shared>, stream: TcpStream) {
                     shared.dropped_wrong_room.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let _ = shared.face.inbound.send(RelayInbound {
+                let _ = shared.face.inbound.try_send(RelayInbound {
                     conn_peer: peer.clone(),
                     envelope,
                 });

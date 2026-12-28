@@ -81,7 +81,7 @@ pub(super) struct FamilySaver {
 
 pub(super) fn on_change<S: Member>(_: WatchFamily<S>, _: Watch<PersistReady>, save: To<SaveNow>) {
     // If the queue is full, an attempt that will see this change is on its way already.
-    let _ = save.send(SaveNow);
+    let _ = save.try_send(SaveNow);
 }
 
 pub(super) async fn on_save<S: Member>(

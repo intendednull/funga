@@ -508,7 +508,7 @@ fn stopping_idle_and_active_modules_needs_no_turn_under_saturated_workers() {
 
             let before_ticks: Vec<u64> = spinners.iter().map(|(_, m)| m.m.health().ticks).collect();
             for tx in &spin_txs {
-                tx.tell(SpinCmd).expect("send spin");
+                tx.try_send(SpinCmd).expect("send spin");
             }
             let dl = Instant::now() + Duration::from_secs(5);
             while spinners

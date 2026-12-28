@@ -553,7 +553,7 @@ async fn slow_verify(m: In<PtyEvent>, state: Config<Arc<Mutex<BurstVerifier>>>) 
     let chunks = state.lock().unwrap().feed(m.into_inner());
     // Deliberately stall the owner long enough (15 ms every 256 chunks, ~0.75 s total across
     // 50 MiB) that the 64-slot Stroma mailbox genuinely fills up on every stall and applies
-    // real backpressure through `send_async` -> kernel PTY buffer -> child writer.
+    // real backpressure through `send` -> kernel PTY buffer -> child writer.
     if chunks > 0 && chunks.is_multiple_of(256) {
         async_io::Timer::after(Duration::from_millis(15)).await;
     }

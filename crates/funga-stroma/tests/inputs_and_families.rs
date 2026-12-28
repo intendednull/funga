@@ -152,8 +152,8 @@ fn input_bundle_supports_sixteen_named_fields() {
     assert_eq!(f.out.get().unwrap(), Some(SixteenOut { sum: 16, runs: 1 }));
 
     // Updating a Dep (slot 12) or Opt (slot 15) does not trigger sum_sixteen.
-    f.setters[12].send(SetNum(100)).unwrap();
-    f.setters[15].send(SetNum(50)).unwrap();
+    f.setters[12].try_send(SetNum(100)).unwrap();
+    f.setters[15].try_send(SetNum(50)).unwrap();
     assert!(rt.run_until_settled(2_000).is_settled());
     assert_eq!(
         f.out.get().unwrap(),
@@ -166,7 +166,7 @@ fn input_bundle_supports_sixteen_named_fields() {
     assert_eq!(eval_res, 10 + 100 + 1 + 1 + 50);
 
     // Updating a Watch (slot 11) triggers sum_sixteen once with all 16 latest inputs.
-    f.setters[11].send(SetNum(21)).unwrap();
+    f.setters[11].try_send(SetNum(21)).unwrap();
     assert!(rt.run_until_settled(2_000).is_settled());
     assert_eq!(
         f.out.get().unwrap(),
@@ -291,7 +291,7 @@ fn state_declaration_copy_handles_and_sender_identity() {
     let stale_num = f.num;
     rt.remove(h);
     assert!(matches!(
-        stale_who.send(WhoSentMe("late".into())),
+        stale_who.try_send(WhoSentMe("late".into())),
         Err(CallError::Gone(_))
     ));
     assert!(matches!(stale_mode.get(), Err(CallError::Gone(_))));
@@ -404,7 +404,7 @@ fn ordered_family_range_watch_and_monotonic_log() {
     let _edit_5 = put_chat(&mut rt, k(5, 1), "early-out");
     let _edit_90 = put_chat(&mut rt, k(90, 1), "late-out");
     edit_30
-        .send(EditChatMsg(ChatMsg {
+        .try_send(EditChatMsg(ChatMsg {
             body: "msg30-edited".into(),
         }))
         .unwrap();
@@ -820,7 +820,7 @@ fn group_watch_coalesces_updates_suppresses_equal_and_orders_events() {
     assert_eq!(st_eq.cfg_runs, 1, "equal publish must not wake group Watch<S> handler");
 
     // Coalescing while busy: hold group busy in async sleep(50ms) and fire 20 updates.
-    let _ = f.call.tell(NatGroupCall {
+    let _ = f.call.try_send(NatGroupCall {
         label: "hold".into(),
         sleep_ms: 50,
     });

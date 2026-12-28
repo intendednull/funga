@@ -76,8 +76,8 @@ fn who_watches_two_states_sees_both_when_they_change_at_once() {
     let seen = Seen::default();
     let (_, face) = rt.add(Two(seen.clone()), "two").unwrap();
     for n in 1..=30_000u64 {
-        face.set_a.send(SetA(n)).unwrap();
-        face.set_b.send(SetB(n)).unwrap();
+        face.set_a.try_send(SetA(n)).unwrap();
+        face.set_b.try_send(SetB(n)).unwrap();
         let start = Instant::now();
         while *seen.lock() != (n, n) || face.both.get().unwrap() != Some(Both(n, n)) {
             assert!(

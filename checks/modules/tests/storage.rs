@@ -299,7 +299,7 @@ fn a_write_that_waited_while_its_module_was_unloaded_keeps_its_name() {
     let face = rig.import(MODULE, import);
     *store.shut.lock() = true;
     for n in ["first", "second"] {
-        face.cmd.tell(StoreCmd::Put(n.into(), bytes(n))).unwrap();
+        face.cmd.try_send(StoreCmd::Put(n.into(), bytes(n))).unwrap();
         let _direct = rig
             .rt
             .add(Asks(face.cmd, StoreCmd::Put(format!("{n} too"), vec![])), n)

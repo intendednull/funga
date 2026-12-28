@@ -40,7 +40,7 @@ fn a_native_task_of_a_bound_plugin_needs_the_grants_too() {
             let Pump(who, got) = self;
             let task = async move {
                 funga_stroma::sleep(Duration::from_millis(1)).await.unwrap();
-                got.lock().unwrap().push(who.tell(Who("task".into())));
+                got.lock().unwrap().push(who.try_send(Who("task".into())));
             };
             s.native_tasks()
                 .spawn("pump", task)

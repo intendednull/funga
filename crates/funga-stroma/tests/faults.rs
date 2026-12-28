@@ -87,7 +87,7 @@ impl Plugin for Source {
                     run,
                     |m: In<Run>, l: &mut Log, again: To<Run>| -> Result<(), CallError> {
                         if m.0 == 1 {
-                            again.send(Run(2))?;
+                            again.try_send(Run(2))?;
                         }
                         l.0.push(m.0);
                         Ok(())
@@ -106,9 +106,9 @@ impl Plugin for Source {
                         match how {
                             How::Decline => out.send_or_decline(Line(m.0))?,
                             How::Ignore => {
-                                let _ = out.send(Line(m.0));
+                                let _ = out.try_send(Line(m.0));
                             }
-                            _ => out.send(Line(m.0))?,
+                            _ => out.try_send(Line(m.0))?,
                         }
                         Ok(())
                     },
@@ -130,7 +130,7 @@ fn fault_sweep_full_and_delayed_hops_keep_their_order() {
             let (_, out) = rt.add(Sink, ()).unwrap();
             let (_, input) = rt.add(Source(out.0, how), ()).unwrap();
             for n in 0..4 {
-                input.0.send(Run(n)).unwrap();
+                input.0.try_send(Run(n)).unwrap();
             }
             settle(rt);
             if matches!(how, How::Post) {
@@ -156,10 +156,10 @@ fn fault_sweep_immediate_and_waiting_sends() {
             .once(LINE, Fault::Wait(PAUSE))],
         |rt| {
             let (_, out) = rt.add(Sink, ()).unwrap();
-            assert_eq!(out.0.send(Line(0)), Err(CallError::Full));
+            assert_eq!(out.0.try_send(Line(0)), Err(CallError::Full));
             assert_eq!(rt.block_on(out.0.ask(Line(1))).unwrap(), Err(CallError::Full));
             let start = rt.now();
-            rt.block_on(out.0.send_async(Line(2))).unwrap().unwrap();
+            rt.block_on(out.0.send(Line(2))).unwrap().unwrap();
             assert!(rt.now().since(start) >= PAUSE);
             settle(rt);
             assert_eq!(seen(out.1), [2]);
@@ -199,7 +199,7 @@ fn fault_sweep_removal_before_send_commit() {
         |rt| {
             let (owner, out) = rt.add(Sink, ()).unwrap();
             let (_, source) = rt.add(Source(out.0, How::Direct), ()).unwrap();
-            source.0.send(Run(7)).unwrap();
+            source.0.try_send(Run(7)).unwrap();
             settle(rt);
             assert!(seen(source.1).is_empty());
             rt.remove(owner);
@@ -242,7 +242,7 @@ fn fault_sweep_removed_queued_one_way_is_reported() {
         |rt| {
             let (owner, out) = rt.add(Sink, ()).unwrap();
             let (_, source) = rt.add(Source(out.0, How::Direct), ()).unwrap();
-            source.0.send(Run(9)).unwrap();
+            source.0.try_send(Run(9)).unwrap();
             settle(rt);
             assert_eq!(seen(source.1), [9]);
             assert!(seen(out.1).is_empty());
@@ -286,7 +286,7 @@ fn fault_sweep_ignored_full_is_a_failure() {
     let lost = sweep(seeds(), [Plan::default().once(LINE, Fault::Full)], |rt| {
         let (_, out) = rt.add(Sink, ()).unwrap();
         let (_, source) = rt.add(Source(out.0, How::Ignore), ()).unwrap();
-        source.0.send(Run(3)).unwrap();
+        source.0.try_send(Run(3)).unwrap();
         settle(rt);
         Ok(())
     })
@@ -329,11 +329,11 @@ fn fault_sweep_reduces_to_the_minimal_pair() {
             let (_, input) = rt.add(Source(out.0, How::Direct), ()).unwrap();
             let mut missed = Vec::new();
             for n in 0..5 {
-                if out.0.send(Line(n)).is_err() {
+                if out.0.try_send(Line(n)).is_err() {
                     missed.push(n);
                 }
             }
-            input.0.send(Run(6)).unwrap();
+            input.0.try_send(Run(6)).unwrap();
             if missed.contains(&1) && missed.contains(&3) {
                 Err("missing pair".into())
             } else {
@@ -402,11 +402,11 @@ fn fault_sweep_seed_repeats_choices_and_the_exclusion_wins() {
                 let (_, out) = rt.add(Sink, ()).unwrap();
                 let (_, source) = rt.add(Source(out.0, How::Post), ()).unwrap();
                 for i in 0..30 {
-                    if out.0.send(Line(i)).is_err() {
+                    if out.0.try_send(Line(i)).is_err() {
                         missed.push(i);
                     }
                 }
-                source.0.send(Run(99)).unwrap();
+                source.0.try_send(Run(99)).unwrap();
                 pass(&rt);
                 assert_eq!(seen(out.1).last(), Some(&99));
                 Ok(())
@@ -437,7 +437,7 @@ fn fault_sweep_a_declining_stream_survives_mixed_pressure() {
             let (_, out) = rt.add(Sink, ()).unwrap();
             let (_, source) = rt.add(Source(out.0, How::Decline), ()).unwrap();
             for n in 0..48 {
-                source.0.send(Run(n)).unwrap();
+                source.0.try_send(Run(n)).unwrap();
             }
             pass(rt);
             let expected: Vec<_> = (0..48).collect();
@@ -458,8 +458,8 @@ fn fault_sweep_shrinking_preserves_the_second_opportunity() {
     let plan = Plan::default().once(LINE, Fault::Full).once(LINE, Fault::Full);
     let failure = sweep(0..1, [plan], |rt| {
         let (_, out) = rt.add(Sink, ()).unwrap();
-        let _ = out.0.send(Line(0));
-        out.0.send(Line(1)).map_err(|_| "second send refused".into())
+        let _ = out.0.try_send(Line(0));
+        out.0.try_send(Line(1)).map_err(|_| "second send refused".into())
     })
     .unwrap_err();
     assert_eq!(failure.replay(), "0:0:2.2");

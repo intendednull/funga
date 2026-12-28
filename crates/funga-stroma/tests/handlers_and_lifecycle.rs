@@ -166,12 +166,12 @@ fn set_pong(m: In<SetPong>, st: &mut PongVal) {
 
 fn watch_ping(p: Watch<PingVal>, set_pong_to: To<SetPong>, runs: Config<Arc<AtomicU32>>) {
     runs.fetch_add(1, Ordering::Relaxed);
-    let _ = set_pong_to.send(SetPong(p.0.min(3)));
+    let _ = set_pong_to.try_send(SetPong(p.0.min(3)));
 }
 
 fn watch_pong(q: Watch<PongVal>, set_ping_to: To<SetPing>, runs: Config<Arc<AtomicU32>>) {
     runs.fetch_add(1, Ordering::Relaxed);
-    let _ = set_ping_to.send(SetPing(q.0.min(3)));
+    let _ = set_ping_to.try_send(SetPing(q.0.min(3)));
 }
 
 struct MutualWatchPlugin {
@@ -217,7 +217,7 @@ fn equal_publish_is_a_noop_and_breaks_mutual_watch_livelock() {
         .expect("mount MutualWatchPlugin");
     assert!(rt.run_until_settled(500).is_settled());
 
-    f.set_ping.send(SetPing(3)).unwrap();
+    f.set_ping.try_send(SetPing(3)).unwrap();
     let out = rt.run_until_settled(500);
     assert!(
         matches!(out, SettleOutcome::Settled { steps, .. } if steps < 100),
@@ -228,7 +228,7 @@ fn equal_publish_is_a_noop_and_breaks_mutual_watch_livelock() {
     let v_before = f.ping.meta().unwrap().version;
     let r_before = pr.load(Ordering::Relaxed);
     let noop_before = rt.noop_publishes();
-    f.set_ping.send(SetPing(3)).unwrap();
+    f.set_ping.try_send(SetPing(3)).unwrap();
     assert!(rt.run_until_settled(200).is_settled());
     assert_eq!(
         f.ping.meta().unwrap().version,
@@ -603,7 +603,7 @@ fn ergonomic_wiring_log_trim_and_cross_runtime_handle_refusal() {
             Err(CallError::InvalidHandle)
         );
         assert_eq!(
-            rt_b.block_on(async move { fa.to.send(ErgPing(1)) }).unwrap(),
+            rt_b.block_on(async move { fa.to.try_send(ErgPing(1)) }).unwrap(),
             Err(CallError::InvalidHandle)
         );
         assert_eq!(

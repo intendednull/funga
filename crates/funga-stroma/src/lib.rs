@@ -57,6 +57,9 @@ pub use facts::{
 };
 #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
 pub use funga_stroma_core::FamilyChanges;
+#[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+pub use funga_stroma_core::chan::request::QueueLimits;
+pub use funga_stroma_wire::Queue;
 pub use handler::{GroupHandler, GroupTrigger, Handler, IntoWiring, LocalGroupHandler};
 #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
 pub use handles::RangeWatch;

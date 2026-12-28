@@ -233,7 +233,13 @@ pub struct PeekedEnvelope {
     pub passed: Option<Arc<Passed>>,
 }
 
+/// A task waits for admission and takes the optional answer separately.
+pub type Admission<'a> = Pin<Box<dyn Future<Output = Result<Option<ErasedReply>, CallError>> + Send + 'a>>;
+
 pub trait ErasedReq: Send + Sync {
+    /// Wait for space in this exact mailbox. Dropping the wait cancels admission.
+    fn send_wait(&self, payload: Bytes, want_reply: bool, rt: crate::Rt) -> Admission<'_>;
+
     /// Send. `want_reply=false` makes it a one-way message.
     #[allow(clippy::too_many_arguments)]
     fn send(
@@ -907,7 +913,7 @@ pub(crate) fn hand_on_to<Q: Send + 'static, R: Send + 'static>(
     msg: Q,
     bytes: i64,
 ) -> Result<impl FnOnce(Handing<R>, &crate::seam::Rt) -> Result<(), CallError> + Send + 'static, CallError> {
-    let permit = mb.reserve_slot(sender_id)?;
+    let permit = mb.reserve_message(sender_id, &msg)?;
     let sender_mod_name = crate::seam::current_sender_mod_name();
     let sender_actor = crate::seam::current_actor();
     Ok(move |h: Handing<R>, rt: &crate::seam::Rt| {
@@ -928,10 +934,60 @@ pub(crate) fn hand_on_to<Q: Send + 'static, R: Send + 'static>(
     })
 }
 
+async fn enqueue<Q: Send + 'static, R: Send + 'static>(
+    mb: &Mailbox<Q, R>,
+    msg: Q,
+    want_reply: bool,
+    rt: &crate::Rt,
+    bytes: i64,
+) -> Result<Option<ReplyRx<R>>, CallError> {
+    let (reply, rx) = if want_reply {
+        let (tx, rx) = reply_pair_for(Some(mb.ledger.clone()), false);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    mb.send_wait(Envelope {
+        msg,
+        reply,
+        from: 0,
+        sender_actor: crate::seam::current_actor(),
+        sender_mod_name: crate::seam::current_sender_mod_name(),
+        key: None,
+        at: rt.now(),
+        cause: None,
+        bytes,
+        seq: 0,
+        passed: None,
+    })
+    .await?;
+    Ok(rx)
+}
+
 impl<T: RequestKind + Codec> ErasedReq for ReqBridge<T>
 where
     T::Reply: Codec,
 {
+    fn send_wait(&self, payload: Bytes, want_reply: bool, rt: crate::Rt) -> Admission<'_> {
+        Box::pin(async move {
+            self.mb.check_bytes(payload.len())?;
+            let msg = T::from_bytes(&payload).map_err(|e| {
+                record_core_decode_failure(&self.core, &e.0);
+                CallError::Decode(e.0)
+            })?;
+            let bytes = crate::account::cost::ENVELOPE;
+            let answer = enqueue(&self.mb, msg, want_reply, &rt, bytes).await?;
+            Ok(answer.map(|rx| {
+                let start = rt.now().0;
+                let guard = self
+                    .core
+                    .upgrade()
+                    .map(|core| crate::slot::SlotCallGuard::begin(core, start));
+                erased_rx(rx, guard, start)
+            }))
+        })
+    }
+
     fn send_for(
         &self,
         b: &[u8],
@@ -942,6 +998,7 @@ where
         now: crate::seam::Instant,
         bytes: i64,
     ) -> Result<Option<ErasedReply>, CallError> {
+        self.mb.check_bytes(b.len())?;
         let want_reply = want != Want::Nothing;
         let guard = if want_reply {
             self.core.upgrade().map(|c| crate::slot::SlotCallGuard::begin(c, now.0))
@@ -995,11 +1052,12 @@ where
         cause: Option<Cause>,
         bytes: i64,
     ) -> Result<Box<dyn StagedSend>, CallError> {
+        self.mb.check_bytes(b.len())?;
         let msg = T::from_bytes(&b).map_err(|e| {
             record_core_decode_failure(&self.core, &e.0);
             CallError::Decode(e.0)
         })?;
-        let permit = self.mb.reserve_slot(sender_id)?;
+        let permit = self.mb.reserve_message(sender_id, &msg)?;
         Ok(Box::new(TypedStagedSend {
             permit,
             msg,
@@ -1031,6 +1089,9 @@ where
         bytes: i64,
     ) -> Result<Box<dyn StagedSend>, CallError> {
         let permit = MailPermit::from_reserved_place(self.mb.clone(), sender_id);
+        self.mb
+            .check_bytes(b.len())
+            .inspect_err(|_| self.mb.note_refused_other())?;
         let msg = T::from_bytes(b).map_err(|e| {
             record_core_decode_failure(&self.core, &e.0);
             self.mb.note_refused_other();
@@ -1073,6 +1134,7 @@ where
         b: Bytes,
         with: TakeHanding,
     ) -> Result<crate::slot::TimedCommit, CallError> {
+        self.mb.check_bytes(b.len())?;
         let msg = T::from_bytes(&b).map_err(|e| {
             record_core_decode_failure(&self.core, &e.0);
             CallError::Decode(e.0)
@@ -1172,6 +1234,23 @@ impl DynReq {
     }
 }
 impl ErasedReq for DynReq {
+    fn send_wait(&self, payload: Bytes, want_reply: bool, rt: crate::Rt) -> Admission<'_> {
+        Box::pin(async move {
+            self.mb.check_bytes(payload.len())?;
+            let bytes = crate::account::cost::ENVELOPE.saturating_add(payload.len() as i64);
+            let msg = payload;
+            let answer = enqueue(&self.mb, msg, want_reply, &rt, bytes).await?;
+            Ok(answer.map(|rx| {
+                let start = rt.now().0;
+                let guard = self
+                    .core
+                    .upgrade()
+                    .map(|core| crate::slot::SlotCallGuard::begin(core, start));
+                dyn_erased_rx(rx, guard, start)
+            }))
+        })
+    }
+
     fn send_for(
         &self,
         b: &[u8],
@@ -1182,6 +1261,7 @@ impl ErasedReq for DynReq {
         now: crate::seam::Instant,
         bytes: i64,
     ) -> Result<Option<ErasedReply>, CallError> {
+        self.mb.check_bytes(b.len())?;
         let want_reply = want != Want::Nothing;
         let guard = if want_reply {
             self.core.upgrade().map(|c| crate::slot::SlotCallGuard::begin(c, now.0))
@@ -1224,6 +1304,7 @@ impl ErasedReq for DynReq {
         now: crate::seam::Instant,
         bytes: i64,
     ) -> Result<Option<ErasedReply>, CallError> {
+        self.mb.check_bytes(b.len())?;
         let guard = if want_reply {
             self.core.upgrade().map(|c| crate::slot::SlotCallGuard::begin(c, now.0))
         } else {
@@ -1266,8 +1347,9 @@ impl ErasedReq for DynReq {
         cause: Option<Cause>,
         bytes: i64,
     ) -> Result<Box<dyn StagedSend>, CallError> {
+        self.mb.check_bytes(b.len())?;
         let n = b.len() as i64;
-        let permit = self.mb.reserve_slot(sender_id)?;
+        let permit = self.mb.reserve_message(sender_id, &b)?;
         Ok(Box::new(DynStagedSend {
             permit,
             msg: b,
@@ -1299,6 +1381,9 @@ impl ErasedReq for DynReq {
         bytes: i64,
     ) -> Result<Box<dyn StagedSend>, CallError> {
         let permit = MailPermit::from_reserved_place(self.mb.clone(), sender_id);
+        self.mb
+            .check_bytes(b.len())
+            .inspect_err(|_| self.mb.note_refused_other())?;
         let msg = Bytes::from_slice(b);
         let n = msg.len() as i64;
         Ok(Box::new(DynStagedSend {
@@ -1334,6 +1419,7 @@ impl ErasedReq for DynReq {
         b: Bytes,
         with: TakeHanding,
     ) -> Result<crate::slot::TimedCommit, CallError> {
+        self.mb.check_bytes(b.len())?;
         let bytes = crate::account::cost::ENVELOPE + b.len() as i64;
         let send = hand_on_to(&self.mb, sender_id, b, bytes)?;
         let core = self.core.clone();

@@ -46,7 +46,7 @@ struct SinkFace {
 }
 async fn consume_slowly(e: In<Relayed>, record: To<Recorded>, delay_ms: Config<u64>) -> Result<(), CallError> {
     funga_stroma::sleep(Duration::from_millis(*delay_ms)).await?;
-    record.send_async(Recorded(e.into_inner().0)).await
+    record.try_send(Recorded(e.into_inner().0))
 }
 fn on_recorded(e: In<Recorded>, seen: &mut Seen) {
     seen.0.push(e.into_inner().0);
@@ -116,7 +116,7 @@ impl Plugin for Producer {
         s.native_tasks()
             .spawn("decline-producer", async move {
                 for i in from..to {
-                    if item.send_async(Item(i)).await.is_err() {
+                    if item.send(Item(i)).await.is_err() {
                         return;
                     }
                 }
@@ -175,7 +175,7 @@ impl<M: funga_stroma::RequestKind<Reply = ()> + funga_stroma::Codec + Copy + Sen
         s.native_tasks()
             .spawn("decline-flood", async move {
                 for _ in 0..n {
-                    if to.send_async(msg).await.is_err() {
+                    if to.send(msg).await.is_err() {
                         return;
                     }
                     sent.fetch_add(1, Ordering::SeqCst);
@@ -454,12 +454,12 @@ fn on_late(m: In<Late>, _: &mut RelayState, out: To<Relayed>) -> Result<(), Hand
 fn on_feed_triples(m: In<FeedTriples>, _: &mut Feeds, to: To<Triple>) -> Result<(), CallError> {
     let FeedTriples(from, until) = m.into_inner();
     for t in from..until {
-        to.send(Triple(t))?;
+        to.try_send(Triple(t))?;
     }
     Ok(())
 }
 fn on_feed_late(m: In<FeedLate>, _: &mut Kicks, to: To<Late>) -> Result<(), CallError> {
-    to.send(Late(m.into_inner().0))
+    to.try_send(Late(m.into_inner().0))
 }
 
 struct TripleRelay {

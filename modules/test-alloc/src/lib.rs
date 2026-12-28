@@ -2,7 +2,7 @@
 //!
 //! Wraps the WASM global allocator in a counting `#[global_allocator]` so host tests can verify
 //! zero warm guest heap allocations across `StateSlot::publish`, `FamilySlot::put`, `Emit::emit`,
-//! and `To::send`, plus batch writes for the host apply allocator check.
+//! and `To::try_send`, plus batch writes for the host apply allocator check.
 
 use funga_stroma::{CallError, Config, Emit, FamilySlot, In, Message, Reply, Setup, SetupError, StateSlot, To};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -173,7 +173,7 @@ async fn on_alloc_cmd(
         AllocCmd::AuditSend { warm_iters } => {
             let (c0, b0) = snapshot_allocs();
             if warm_iters == 0 {
-                if let Err(e) = sink.send(AllocPing {
+                if let Err(e) = sink.try_send(AllocPing {
                     seq: 0,
                     data: [0x44; 32],
                 }) {
@@ -190,7 +190,7 @@ async fn on_alloc_cmd(
             }
             for i in 0..warm_iters {
                 let seq = u64::from(i).saturating_add(1);
-                if let Err(e) = sink.send(AllocPing {
+                if let Err(e) = sink.try_send(AllocPing {
                     seq,
                     data: [(i & 0xff) as u8; 32],
                 }) {

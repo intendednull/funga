@@ -178,7 +178,7 @@ impl ConnIo {
             // `conn::wire` has not mounted yet; keep `flush_pending` set so `set_flush` wakes it.
             return;
         };
-        if flush.send(Flush).is_err() {
+        if flush.try_send(Flush).is_err() {
             // The writer cannot be told (it is going away with the connection); let the next send try.
             self.flush_pending.store(false, Ordering::SeqCst);
         }
@@ -272,7 +272,7 @@ pub(crate) fn wire(s: &mut Setup, scope: Key, id: ConnId, io: Arc<ConnIo>) -> Re
 /// Never waits on the socket: queues the request, terminates immediately, or ends at the mark.
 fn on_outbound(m: In<Outbound>, flush: To<Flush>, io: Local<Arc<ConnIo>>) {
     if let Pushed::Wake = io.push(m.into_inner())
-        && flush.send(Flush).is_err()
+        && flush.try_send(Flush).is_err()
     {
         // The writer cannot be told (it is going away with the connection); let the next send try.
         io.flush_pending.store(false, Ordering::SeqCst);

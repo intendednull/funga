@@ -61,7 +61,7 @@ pub mod first_plugin {
     //! let sum = rt.block_on(tally.add.ask(Add(4)))??;
     //! assert_eq!(sum, 4);
     //!
-    //! tally.add.tell(Add(6))?;
+    //! tally.add.try_send(Add(6))?;
     //! rt.run_until_settled(1_000);
     //! assert_eq!(tally.total.get()?, Some(Total(10)));
     //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -91,8 +91,8 @@ pub mod slots {
     //! ```
     //! use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     //! use funga_stroma::{
-    //!     CallError, Codec, DecodeError, Emit, Event, FamilyRead, FamilySlot, In, Key, LogSlot,
-    //!     Message, MovedData, Plugin, Reader, Reply, Runtime, Setup, SetupError, State, To,
+    //!     CallError, Emit, Event, FamilyRead, FamilySlot, In, Key, LogSlot,
+    //!     Message, MovedData, Plugin, Reply, Runtime, Setup, SetupError, State, To,
     //! };
     //!
     //! #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
@@ -110,16 +110,10 @@ pub mod slots {
     //! struct Finished(String);
     //!
     //! /// Native-only payload carrying a handle that cannot cross WASM.
-    //! /// A `#[moved]` field implements `MovedData` (and a stub `Codec` for the derive).
+    //! /// A `#[moved]` field implements `MovedData`.
     //! #[derive(Clone, Default)]
     //! struct DoneFlag(Arc<AtomicUsize>);
     //! impl MovedData for DoneFlag {}
-    //! impl Codec for DoneFlag {
-    //!     fn encode(&self, _out: &mut Vec<u8>) {}
-    //!     fn decode(_r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-    //!         Ok(Self::default())
-    //!     }
-    //! }
     //!
     //! #[derive(Clone, Message)]
     //! #[message(name = "jobs/Complete@1", key = (), reply = Result<u64, CallError>)]
@@ -185,11 +179,11 @@ pub mod slots {
     //! | Message | `#[derive(Message)]` | Every delivery matters, or the caller wants a reply (`reply = R`, default `()`). Queues are bounded and push back on `Full`. |
     //! | Event | `#[derive(Event)]` | Observers may lag and drop the oldest notices without slowing the producer. Never feed a ledger, total, or log from an event. |
     //! | Family | `#[derive(State)]` with `key = K` | Many rows of one kind, ordered by `K: Ord` (`s.family_slot::<S>(scope)`). The host holds the rows; modules keep no copy in RAM. |
-    //! | Log | `#[derive(State)]` with `key = u64` | Append-only sequence (`s.log::<S>()`, `append`, `retain_last`, `trim_before`, `watch_from`). |
+    //! | Log | `#[derive(State)]` with `key = u64` | Append-only sequence starting at 1 (`s.log::<S>()`, `append`, `retain_last`, `trim_before`, `watch_from`). |
     //!
     //! Every slot type is plain data. Handles cannot be stored in a `State`. Native-only objects
     //! (such as a shared `Arc`, channel, or file descriptor) can ride in a `Message` field marked
-    //! `#[moved]` (implementing [`MovedData`](crate::MovedData) and a stub [`Codec`](crate::Codec)),
+    //! `#[moved]` (implementing [`MovedData`](crate::MovedData)),
     //! never in a `State`:
     //!
     //! ```compile_fail,E0277
@@ -340,8 +334,8 @@ pub mod handlers {
     //! assert_eq!(rt.block_on(bank.peek.ask(Peek))??, (5, 2));
     //! assert_eq!(*committed.lock().unwrap(), vec![5]);
     //!
-    //! bank.note.tell(Note("a".into()))?;
-    //! bank.note.tell(Note("b".into()))?;
+    //! bank.note.try_send(Note("a".into()))?;
+    //! bank.note.try_send(Note("b".into()))?;
     //! rt.run_until_settled(1_000);
     //! assert_eq!(*notes.lock().unwrap(), vec!["a", "b"]);
     //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -376,7 +370,7 @@ pub mod handlers {
     //! When a handler returns `Ok`:
     //!
     //! - Its state write (`&mut S` or `Out<S>`), family mutations (`FamilySlot::put`/`remove`),
-    //!   one-way sends (`To::send`/`tell`), emitted events (`Emit::emit`), named timers
+    //!   one-way sends (`To::try_send`), emitted events (`Emit::emit`), named timers
     //!   ([`after`](crate::after)/[`cancel_timer`](crate::cancel_timer)), and [`Post::send`](crate::Post::send)
     //!   all take effect together.
     //! - Publishing a state equal (`==`) to the previous value is not a change: watchers do not re-run.
@@ -427,16 +421,16 @@ pub mod handlers {
     //! - An `.await`ed `ask`: the callee ran and committed before your handler resumed. If your
     //!   handler then fails, your own state rolls back, not the callee's. Decide and record sequence
     //!   numbers or claims in one handler, then perform outside effects in a follow-up handler.
-    //!   Because an `ask` runs before your commit, it can also overtake a `tell` made earlier in the
+    //!   Because an `ask` runs before your commit, it can also overtake a `try_send` made earlier in the
     //!   same handler; if order between two calls matters, `ask` both.
-    //! - A target that goes away at commit: if a receiver is removed between your `tell` and
+    //! - A target that goes away at commit: if a receiver is removed between your `try_send` and
     //!   commit, your commit still completes and the failed delivery is logged and counted in
     //!   [`Runtime::commit_send_failures`](crate::Runtime::commit_send_failures).
     //! - Outside channels or locks: writing to a plain channel happens immediately, even if the
     //!   handler later fails. Use [`at_commit`](crate::at_commit) (native only) for side effects that
     //!   must wait for commit, and remember `at_commit` runs *after* slot writes are visible to other
-    //!   workers (and cannot write slots). Holding a `Mutex` around `to.tell(..)` does not order
-    //!   messages either, because `tell` leaves at commit after the lock is released.
+    //!   workers (and cannot write slots). Holding a `Mutex` around `to.try_send(..)` does not order
+    //!   messages either, because `try_send` leaves at commit after the lock is released.
     //!
     //! ### `Batch<M>` and sender attribution
     //!
@@ -505,11 +499,11 @@ pub mod sending {
     //!         let urgent = s.message::<Urgent>(());
     //!         s.actor(on_urgent, (urgent, post));
     //!
-    //!         // Outside a handler, a native task's `send_async` waits when `raw` is full.
+    //!         // Outside a handler, a native task's `send` waits when `raw` is full.
     //!         s.native_tasks()
     //!             .spawn("feeder", async move {
     //!                 for n in 1..=3 {
-    //!                     if raw.send_async(Raw(n)).await.is_err() {
+    //!                     if raw.send(Raw(n)).await.is_err() {
     //!                         return;
     //!                     }
     //!                 }
@@ -525,7 +519,7 @@ pub mod sending {
     //!
     //! let rt = Runtime::stepped(4);
     //! let (_h, pipe) = rt.add(Pipe, ())?;
-    //! pipe.urgent.tell(Urgent(99))?;
+    //! pipe.urgent.try_send(Urgent(99))?;
     //! rt.run_until_settled(2_000);
     //! let mut got = pipe.log.get()?.unwrap_or_default().0;
     //! got.sort();
@@ -535,16 +529,20 @@ pub mod sending {
     //!
     //! ### `Full` and waiting in a task
     //!
-    //! Every message queue is bounded. Inside a handler, `to.tell(m)` (same as `to.send(m)`) and
-    //! `to.send_async(m).await` never wait for room: they reserve a place immediately or return
-    //! `Err(CallError::Full)`. One handler may reserve at most a share of one target's queue
-    //! (25% by default, [`DEFAULT_STAGED_TELL_SENDER_SHARE_PCT`](crate::DEFAULT_STAGED_TELL_SENDER_SHARE_PCT)),
-    //! so send many items for one target in one batch message instead of a loop of tells. Ignoring
-    //! `send_async`'s `Result` inside a handler drops messages silently when busy.
+    //! A handler uses `to.try_send(m)?` to reserve space now and enqueue at commit.
+    //! Handle `Full` or propagate it. One handler may normally reserve a quarter of the
+    //! places, and all handlers together half. For large bursts use a batch message.
+    //! `TooLarge { size, limit }` means waiting will never help.
     //!
-    //! Outside a handler — in a task spawned with `s.native_tasks().spawn(name, fut)` —
-    //! `send_async` waits until the queue has room, pushing backpressure to the I/O source. A
-    //! native task only waits on outside I/O and forwards into handlers; it owns no state.
+    //! A receiver can set limits with `s.message_with::<Line>((), Queue { places: 128, bytes: 131072 })`.
+    //! This allows 128 messages of up to 1,024 encoded bytes each. The kind may supply
+    //! defaults in `#[message(queue = ...)]`. Otherwise the default is 64 places of 8 MiB.
+    //!
+    //! In a native task `to.send(m).await?` waits for a place. To pipeline requests,
+    //! save the answer future from `to.start_ask(m).await?` and await it separately.
+    //! Both waiting forms fail in a handler. Use `to.ask(m).await?` to ask immediately.
+    //! For a family pass the key first. A dynamic guest target may need a round trip
+    //! for `try_send_dynamic(m).await`, which still returns `Full` without waiting for room.
     //!
     //! ### Declining (native plugins)
     //!
@@ -596,7 +594,7 @@ pub mod sending {
     //! # }
     //! # let (_h1, out) = rt.add(Sink, ())?;
     //! # let (_h2, inp) = rt.add(Relay { out }, ())?;
-    //! # inp.tell(Inbound(1))?;
+    //! # inp.try_send(Inbound(1))?;
     //! # rt.run_until_settled(1_000);
     //! # Ok::<(), Box<dyn std::error::Error>>(())
     //! ```
@@ -615,7 +613,7 @@ pub mod sending {
     //! - `s.post(&to, max)?` (native only): returns a [`Post`](crate::Post) passed as
     //!   `Config<Post<M>>`. `post.send(m)?` commits with the handler and does not return `Full` while
     //!   under `max` (hitting `max` is a fault). A `Post` keeps its own FIFO order, with no order
-    //!   relative to direct tells, tasks, or other posts; combine related notices as variants of one
+    //!   relative to direct sends, tasks, or other posts; combine related notices as variants of one
     //!   message sent one way.
     //! - `ask_timeout` vs `ask_timeout_still_do`: `ask_timeout` drops the request if it has not
     //!   started before the deadline (`Err(CallError::Deadline)` — note the handler may still have
@@ -1042,14 +1040,14 @@ pub mod time {
     //! rt.set_wall_now_ms(1_700_000_000_000);
     //! let (_h, demo) = rt.add(TimerDemo, ())?;
     //!
-    //! demo.touch.tell(Touch)?;
+    //! demo.touch.try_send(Touch)?;
     //! rt.run_until_settled(1_000);
     //! assert_eq!(rt.pending_oneshot_timers(), 1);
     //! assert_eq!(rt.pending_periodic_timers(), 1);
     //!
     //! // Touch again at +100 ms: replaces the 200 ms `"flush"` deadline with +300 ms.
     //! rt.advance_by(Duration::from_millis(100), 1_000);
-    //! demo.touch.tell(Touch)?;
+    //! demo.touch.try_send(Touch)?;
     //! rt.advance_by(Duration::from_millis(100), 1_000);
     //! assert_eq!(demo.state.get()?.unwrap().flushes, 0);
     //!
@@ -1083,7 +1081,7 @@ pub mod time {
     //!   in-place module restarts and swaps (and are removed on unload), while an already-fired
     //!   message stays in the queue — always check a deadline in state if you re-arm.
     //! - `sleep(d).await` / `sleep_periodic(d).await`: allowed only in stateless `async fn`
-    //!   actors or native tasks that hold no uncommitted state or staged tells. A group handler
+    //!   actors or native tasks that hold no uncommitted state or staged sends. A group handler
     //!   always holds its staged state copy, so awaiting `sleep` inside a group handler fails and
     //!   increments [`Runtime::uncommitted_timer_wait_errors`](crate::Runtime::uncommitted_timer_wait_errors).
     //! - Stay quiet at rest: avoid `s.every` for polling when nothing is happening. Wake work on
@@ -1438,6 +1436,7 @@ pub mod modules {
     //! - No [`at_commit`](crate::at_commit) (returns an error; send a message instead).
     //! - No `declines_on` / `send_or_decline` (`declines_on` fails module setup; `send_or_decline`
     //!   returns `Full`). Buffer bounded retry work in state and retry from a named [`after`](crate::after) timer.
+    //! - No custom receiver limits or waiting for admission with `send` or `start_ask`.
     //! - No `hand_on`, `s.forward`, `s.post`, or `s.native_tasks()`.
     //! - No `#[moved]` message fields across the WASM boundary.
 }
@@ -1532,7 +1531,7 @@ pub mod pitfalls {
     //! 1. Second plugin or `for_each_in` child fails setup — a slot declared with key `()` is
     //!    unique in the runtime — key per-instance slots with `key`, `message_in`/`family_slot` with
     //!    a scope, or `private_message`/`private_state`.
-    //! 2. Handler sends return `Full` or messages vanish — `send_async` never waits inside a
+    //! 2. Handler sends return `Full` or messages vanish — `try_send` never waits inside a
     //!    handler, and one handler can hold at most 25% of a target's queue — handle `Full`, batch
     //!    items into one message, use `declines_on`/`send_or_decline`, `s.forward`, `s.post`, or
     //!    wait in a native task.
@@ -1555,7 +1554,7 @@ pub mod pitfalls {
     //! 8. Program hangs on exit after `drop(rt)` — a task, actor, or plugin captured an outside
     //!    `Runtime` clone instead of `rt.for_inside()` — pass `rt.for_inside()` everywhere inside
     //!    the runtime, drop outside handles, and wait on `rt.end_watch().wait(limit)`.
-    //! 9. Messages arrive out of order across an `ask`, lock, or `Post` — `tell` leaves at commit
+    //! 9. Messages arrive out of order across an `ask`, lock, or `Post` — `try_send` leaves at commit
     //!    (after locks drop and after any `ask` in the same handler), and `Post` has no order with
     //!    other paths — `ask` both in sequence, carry variants on one path, or include a sequence
     //!    number.

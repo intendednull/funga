@@ -127,7 +127,7 @@ fn staged_tell_reservations_enforce_sender_share_rollback_and_gone_log() {
                     let mut ok = 0u32;
                     let mut full = 0u32;
                     for i in 0..m.count {
-                        match sink.tell(HostileSinkMsg(m.tag_base + u64::from(i))) {
+                        match sink.try_send(HostileSinkMsg(m.tag_base + u64::from(i))) {
                             Ok(()) => ok += 1,
                             Err(CallError::Full) => full += 1,
                             Err(_) => {}
@@ -172,7 +172,7 @@ fn staged_tell_reservations_enforce_sender_share_rollback_and_gone_log() {
     // Subtest A: busy 64-slot target reports Full beyond 25% share (16 slots) and delivers all ok tells.
     let p0 = sink_popped.load(Ordering::Acquire);
     sink_gate.store(false, Ordering::Release);
-    sink_face.sink.tell(HostileSinkMsg(1)).expect("prime");
+    sink_face.sink.try_send(HostileSinkMsg(1)).expect("prime");
     wait_prime_popped(p0);
 
     let (nat_ok, nat_full) = rt
@@ -195,7 +195,7 @@ fn staged_tell_reservations_enforce_sender_share_rollback_and_gone_log() {
 
     let p1 = sink_popped.load(Ordering::Acquire);
     sink_gate.store(false, Ordering::Release);
-    sink_face.sink.tell(HostileSinkMsg(2)).expect("prime2");
+    sink_face.sink.try_send(HostileSinkMsg(2)).expect("prime2");
     wait_prime_popped(p1);
 
     let wasm_res = rt
@@ -224,7 +224,7 @@ fn staged_tell_reservations_enforce_sender_share_rollback_and_gone_log() {
     sink_gate.store(false, Ordering::Release);
     hold_gate.store(false, Ordering::Release);
     hold_entered.store(false, Ordering::Release);
-    sink_face.sink.tell(HostileSinkMsg(3)).expect("prime3");
+    sink_face.sink.try_send(HostileSinkMsg(3)).expect("prime3");
     wait_prime_popped(p2);
 
     let rt_att = rt.clone();
@@ -277,7 +277,7 @@ fn staged_tell_reservations_enforce_sender_share_rollback_and_gone_log() {
     // Subtest C: error rollback releases reservations immediately.
     let p3 = sink_popped.load(Ordering::Acquire);
     sink_gate.store(false, Ordering::Release);
-    sink_face.sink.tell(HostileSinkMsg(4)).expect("prime4");
+    sink_face.sink.try_send(HostileSinkMsg(4)).expect("prime4");
     wait_prime_popped(p3);
 
     let fail_res = rt
@@ -334,7 +334,7 @@ fn staged_tell_reservations_enforce_sender_share_rollback_and_gone_log() {
             let cmd = s.message::<SendThenHold>(());
             s.actor(
                 |_m: In<SendThenHold>, t: To<TmpTargetMsg>, h: To<HostileHoldReq>| async move {
-                    t.tell(TmpTargetMsg(999))?;
+                    t.try_send(TmpTargetMsg(999))?;
                     let _ = h.ask(HostileHoldReq(999)).await?;
                     Ok::<_, CallError>(Reply(()))
                 },
@@ -543,12 +543,12 @@ fn colluding_senders_cap_combined_reservations_without_starving_honest_sender() 
     let dl_drain = Instant::now() + Duration::from_secs(10);
     for i in 0..40u64 {
         if i < 32 {
-            if sink_to.tell(HostileSinkMsg(80_000 + i)).is_ok() {
+            if sink_to.try_send(HostileSinkMsg(80_000 + i)).is_ok() {
                 honest_ok_drain += 1;
             }
         } else {
             loop {
-                match sink_to.tell(HostileSinkMsg(80_000 + i)) {
+                match sink_to.try_send(HostileSinkMsg(80_000 + i)) {
                     Ok(()) => {
                         honest_ok_drain += 1;
                         break;
@@ -570,7 +570,7 @@ fn colluding_senders_cap_combined_reservations_without_starving_honest_sender() 
 
     // Even with consumer paused, 50% unreserved headroom accepts 32 immediate honest tells.
     sink_gate.store(false, Ordering::Release);
-    sink_to.tell(HostileSinkMsg(89_999)).expect("prime paused consumer");
+    sink_to.try_send(HostileSinkMsg(89_999)).expect("prime paused consumer");
     let dl = Instant::now() + Duration::from_secs(10);
     while sink_popped.load(Ordering::Acquire) < 41 {
         assert!(Instant::now() < dl);
@@ -578,7 +578,7 @@ fn colluding_senders_cap_combined_reservations_without_starving_honest_sender() 
     }
     let mut honest_ok_paused = 0u32;
     for i in 0..32u64 {
-        if sink_to.tell(HostileSinkMsg(90_000 + i)).is_ok() {
+        if sink_to.try_send(HostileSinkMsg(90_000 + i)).is_ok() {
             honest_ok_paused += 1;
         }
     }

@@ -87,9 +87,9 @@ struct Sender {
 async fn go(m: In<Go>, who: To<Who>, all: To<WhoAll>, post: Config<Post<Who>>) -> Reply<()> {
     let name = m.into_inner().0;
     who.ask(Who(format!("{name} asked"))).await.unwrap();
-    who.tell(Who(format!("{name} told"))).unwrap();
+    who.try_send(Who(format!("{name} told"))).unwrap();
     post.send(Who(format!("{name} posted"))).unwrap();
-    all.tell(WhoAll(name)).unwrap();
+    all.try_send(WhoAll(name)).unwrap();
     Reply(())
 }
 
@@ -104,7 +104,7 @@ impl Plugin for Sender {
         s.actor(go, (go_, self.face.who, self.face.all, post));
         self.face
             .who
-            .tell(Who("setup".into()))
+            .try_send(Who("setup".into()))
             .map_err(|e| SetupError::new("who", format!("{e:?}"), ""))?;
         s.after(Duration::from_millis(5), self.face.who, Who("timer".into()))?;
         if self.child {
@@ -204,13 +204,13 @@ fn a_batch_of_a_bound_plugin_and_a_free_one_has_no_one_sender() {
     impl Plugin for Both {
         type Face = ();
         fn build(self, _: Key, s: &mut Setup) -> Result<(), SetupError> {
-            let _ = self.0.all.tell(WhoAll("free".into()));
+            let _ = self.0.all.try_send(WhoAll("free".into()));
             struct Bound(ServiceFace);
             impl Plugin for Bound {
                 type Face = ();
                 fn build(self, _: Key, s: &mut Setup) -> Result<(), SetupError> {
                     s.bind_grants_module("mod-a");
-                    let _ = self.0.all.tell(WhoAll("bound".into()));
+                    let _ = self.0.all.try_send(WhoAll("bound".into()));
                     Ok(())
                 }
             }
@@ -262,7 +262,7 @@ fn a_bound_plugin_that_is_gone_is_not_taken_for_nobody() {
 struct Says(To<Who>, &'static str);
 impl Drop for Says {
     fn drop(&mut self) {
-        let _ = self.0.tell(Who(self.1.into()));
+        let _ = self.0.try_send(Who(self.1.into()));
     }
 }
 
@@ -291,7 +291,7 @@ async fn many(m: In<Go>, who: To<Who>, fwd: To<Pass>, kids: FamilySlot<Kid>, _ke
         std::future::pending::<()>().await;
     }
     funga_stroma::after("k", Duration::from_millis(1), who, Who("named timer".into())).unwrap();
-    fwd.tell(Pass("forwarded".into())).unwrap();
+    fwd.try_send(Pass("forwarded".into())).unwrap();
     kids.put("one".to_string(), Kid).unwrap();
     Reply(())
 }
@@ -316,17 +316,17 @@ impl Plugin for Many {
         );
         s.every(Duration::from_millis(3), who, Who("every".into()));
         let task = move |name: &'static str, dropped: &'static str| async move {
-            who.tell(Who(name.into())).unwrap();
+            who.try_send(Who(name.into())).unwrap();
             let _says = Says(who, dropped);
             funga_stroma::sleep(Duration::from_millis(1)).await.unwrap();
-            who.send_async(Who(format!("{name}, later"))).await.unwrap();
+            who.send(Who(format!("{name}, later"))).await.unwrap();
             std::future::pending::<()>().await
         };
         s.native_tasks()
             .spawn("pump", task("task", "task dropped"))
             .map_err(|e| SetupError::new("pump", format!("{e:?}"), ""))?;
         s.for_each_in(kids.read_only(), move |_, _, sub| {
-            who.tell(Who("child".into())).unwrap();
+            who.try_send(Who("child".into())).unwrap();
             sub.native_tasks()
                 .spawn("kid", task("child's task", "child's task dropped"))
                 .unwrap();

@@ -151,8 +151,8 @@ fn on_scoped_arm_sub(m: In<ScopedArmSub>, fire: To<ScopedFired>) -> Result<(), C
 }
 
 fn on_scoped_arm_both(_m: In<ScopedTimerArm>, a: To<ScopedArmSub>, b: To<ScopedArmSub>) -> Reply<()> {
-    let _ = a.send(ScopedArmSub(1));
-    let _ = b.send(ScopedArmSub(2));
+    let _ = a.try_send(ScopedArmSub(1));
+    let _ = b.try_send(ScopedArmSub(2));
     Reply(())
 }
 
@@ -440,13 +440,13 @@ fn on_arm_paths_go(
     t: Config<ArmPathsTargets>,
 ) -> Result<(), CallError> {
     for r in &t.runs {
-        r.send(ArmPathRun)?;
+        r.try_send(ArmPathRun)?;
     }
     for c in &t.cancels {
-        c.send(ArmPathCancel(0))?;
+        c.try_send(ArmPathCancel(0))?;
     }
     if let Some(first) = t.cancels.first() {
-        first.send(ArmPathCancel(1))?;
+        first.try_send(ArmPathCancel(1))?;
     }
     items.put(0, ArmPathItem { on: true })?;
     items.put(1, ArmPathItem { on: true })?;
@@ -587,7 +587,7 @@ async fn on_old_loop(
     let period = Duration::from_millis(m.period_ms.max(1));
     let mut i = 1u64;
     loop {
-        let _ = ping.tell(PeriodicWorkPing { tick: 9_000 + i });
+        let _ = ping.try_send(PeriodicWorkPing { tick: 9_000 + i });
         funga_stroma::sleep_periodic(period).await?;
         i = i.saturating_add(1);
     }
@@ -657,7 +657,7 @@ fn on_periodic_tick(
     let n = st.ticks;
     let _ = fam.put(format!("t{n}"), PeriodicWorkItem { tick: n });
     let _ = ev.emit(PeriodicWorkEv { tick: n });
-    let _ = ping.tell(PeriodicWorkPing { tick: n });
+    let _ = ping.try_send(PeriodicWorkPing { tick: n });
 }
 
 async fn on_bad_group_loop(
@@ -677,7 +677,7 @@ async fn on_bad_msg_loop(
     ping: To<PeriodicWorkPing>,
 ) -> Result<Reply<Result<(), CallError>>, CallError> {
     let _ = fam.put("uncommitted".to_string(), BadLoopItem { tick: 777 });
-    let _ = ping.tell(PeriodicWorkPing { tick: 777 });
+    let _ = ping.try_send(PeriodicWorkPing { tick: 777 });
     match funga_stroma::sleep_periodic(Duration::from_millis(50)).await {
         Ok(()) => Ok(Reply(Ok(()))),
         Err(e) => Err(e),
@@ -697,7 +697,7 @@ async fn on_bad_watch_loop(
     if trig.0 == 0 {
         return Ok(());
     }
-    let _ = ping.tell(PeriodicWorkPing { tick: 888 });
+    let _ = ping.try_send(PeriodicWorkPing { tick: 888 });
     let _ = ev.emit(PeriodicWorkEv { tick: 888 });
     funga_stroma::sleep_periodic(Duration::from_millis(50)).await?;
     Ok(())

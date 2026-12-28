@@ -363,6 +363,9 @@ pub enum MemBombCmd {
 pub struct DecMsgShort(pub i32);
 
 impl Codec for DecMsgShort {
+    fn encoded_len(&self) -> Option<usize> {
+        self.0.encoded_len()
+    }
     const SHAPE_FP: u64 = <DecMsgFull as Codec>::SHAPE_FP;
     fn encode(&self, w: &mut Vec<u8>) {
         self.0.encode(w);

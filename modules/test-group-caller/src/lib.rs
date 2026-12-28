@@ -35,7 +35,7 @@ async fn on_cmd(cmd: In<CallerCmd>, d: CallerDeps) -> Reply<CallerReply> {
         },
         CallerCmd::SendSvcBatch(labels) => {
             for label in labels {
-                if let Err(e) = d.svc_batch.tell(SvcBatchItem {
+                if let Err(e) = d.svc_batch.try_send(SvcBatchItem {
                     label,
                     fail_on_err: false,
                 }) {
@@ -52,7 +52,7 @@ async fn on_cmd(cmd: In<CallerCmd>, d: CallerDeps) -> Reply<CallerReply> {
         }
         CallerCmd::SendNatBatch(labels) => {
             for label in labels {
-                if let Err(e) = d.nat_batch.tell(NatBatchItem {
+                if let Err(e) = d.nat_batch.try_send(NatBatchItem {
                     label,
                     fail_on_err: false,
                 }) {

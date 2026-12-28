@@ -41,9 +41,9 @@ fn compile_fail_invariants() {
     t.compile_fail("tests/ui/result_reply_as_handler_err_async.rs");
     // Group Watch reply rejection
     t.compile_fail("tests/ui/group_watch_reply_rejected.rs");
-    // No sync mid-handler family reads, no sync ToFamily::send, no Ctx::declare_send_target
+    // No sync mid-handler family reads, no unawaited family send, no Ctx::declare_send_target
     t.compile_fail("tests/ui/sync_family_range_values_is_no_method.rs");
     t.compile_fail("tests/ui/sync_family_get_not_sync.rs");
-    t.compile_fail("tests/ui/sync_to_family_send_is_no_method.rs");
+    t.compile_fail("tests/ui/family_send_needs_await.rs");
     t.compile_fail("tests/ui/ctx_declare_send_target_is_no_method.rs");
 }

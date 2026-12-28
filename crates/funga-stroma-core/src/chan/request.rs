@@ -9,6 +9,7 @@ use crate::faults::{Fault, Injector, Issue};
 use crate::notify::{Listener, Notify};
 use crate::seam::Instant;
 pub use funga_stroma_wire::{CallError, Refusal, RefusalReason};
+use funga_stroma_wire::{Codec, Queue};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -522,7 +523,18 @@ pub const DEFAULT_STAGED_TELL_SENDER_SHARE_PCT: usize = 25;
 /// least 50% of every mailbox free for immediate senders).
 pub const DEFAULT_STAGED_TELL_TOTAL_SHARE_PCT: usize = 50;
 
+/// Configured queue and current limits on uncommitted sends, measured in places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueLimits {
+    pub queue: Queue,
+    pub per_sender: usize,
+    pub total: usize,
+}
+
 struct MailQueue<Q, R> {
+    limits: Queue,
+    per_message: usize,
+    declared: bool,
     q: VecDeque<Envelope<Q, R>>,
     /// The first message, by its number, while a handler that may decline runs on a copy of it: it has been
     /// started, so it stays though its limit ends.
@@ -685,6 +697,8 @@ impl Reservations {
 }
 
 pub struct Mailbox<Q, R> {
+    // The engine also serves native actors whose messages have no wire type.
+    measure: fn(&Q) -> Option<usize>,
     #[cfg(feature = "faults")]
     pub(crate) kind: std::sync::OnceLock<Arc<str>>,
     #[cfg(feature = "faults")]
@@ -802,20 +816,46 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
         }
     }
 
+    /// Low-level engine mailbox for values without a codec. Charge the inline size.
     pub fn new(cap: usize, strategy: Overload, ledger: Arc<Ledger>) -> Arc<Self> {
+        let places = cap.max(1);
+        Self::open(
+            Queue {
+                places,
+                bytes: places.saturating_mul(Queue::DEFAULT.per_message()),
+            },
+            strategy,
+            ledger,
+            |_| Some(std::mem::size_of::<Q>()),
+        )
+    }
+
+    /// Slots declared through Stroma measure the actual encoded payload.
+    pub(crate) fn bounded(limits: Queue, strategy: Overload, ledger: Arc<Ledger>) -> Arc<Self>
+    where
+        Q: Codec,
+    {
+        Self::open(limits, strategy, ledger, Q::message_size)
+    }
+
+    fn open(limits: Queue, strategy: Overload, ledger: Arc<Ledger>, measure: fn(&Q) -> Option<usize>) -> Arc<Self> {
         Arc::new_cyclic(|me| Mailbox {
             #[cfg(feature = "faults")]
             kind: std::sync::OnceLock::new(),
             #[cfg(feature = "faults")]
             held: AtomicBool::new(false),
+            measure,
             me: me.clone(),
             q: Mutex::new(MailQueue {
+                limits,
+                per_message: limits.per_message(),
+                declared: false,
                 q: VecDeque::new(),
                 started: None,
                 reserved_total: 0,
                 reserved_by_sender: Reservations::default(),
             }),
-            cap: cap.max(1).into(),
+            cap: limits.places.into(),
             reserve_share_pct: DEFAULT_STAGED_TELL_SENDER_SHARE_PCT.into(),
             reserve_total_share_pct: DEFAULT_STAGED_TELL_TOTAL_SHARE_PCT.into(),
             strategy: overload_tag(strategy).into(),
@@ -875,7 +915,13 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
         overload_of(self.strategy.load(Ordering::Relaxed))
     }
     pub fn set_cap(&self, c: usize) {
-        self.cap.store(c.max(1), Ordering::Relaxed);
+        let mut mq = self.q.lock();
+        let places = c.max(1);
+        mq.limits = Queue {
+            places,
+            bytes: places.saturating_mul(mq.per_message),
+        };
+        self.cap.store(places, Ordering::Relaxed);
     }
     pub fn set_reserve_share_pct(&self, pct: usize) {
         self.reserve_share_pct.store(pct.clamp(1, 100), Ordering::Relaxed);
@@ -926,11 +972,11 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
         if want == 0 {
             return Ok(0);
         }
+        let mut mq = self.q.lock();
         let cap = self.cap.load(Ordering::Relaxed);
         let max_per_sender = self.max_sender_reserve(cap);
         let max_total = self.max_total_reserve(cap);
         let strat = self.strategy();
-        let mut mq = self.q.lock();
         let held = mq.reserved_by_sender.held(sender_id);
         let sender_avail = max_per_sender.saturating_sub(held);
         let total_avail = max_total.saturating_sub(mq.reserved_total);
@@ -985,16 +1031,40 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
     /// The refusal check runs before `self.q.lock()` as a fast path; `commit_reserved_inner`
     /// re-checks under `self.q.lock()` and releases the reserved place before refusing.
     pub fn reserve_slot(self: &Arc<Self>, sender_id: u64) -> Result<MailPermit<Q, R>, CallError> {
+        self.reserve_sized(sender_id, 0)
+    }
+
+    fn measure(&self, msg: &Q) -> Result<usize, CallError> {
+        (self.measure)(msg).ok_or_else(|| {
+            CallError::Failed("cannot measure message: implement Codec::encoded_len or encode_bounded".into())
+        })
+    }
+
+    pub(crate) fn reserve_message(self: &Arc<Self>, sender_id: u64, msg: &Q) -> Result<MailPermit<Q, R>, CallError> {
+        self.reserve_sized(sender_id, self.measure(msg)?)
+    }
+
+    /// Check bytes before copying or decoding a payload supplied by a module.
+    pub(crate) fn check_bytes(&self, size: usize) -> Result<(), CallError> {
+        check_size(size, self.q.lock().per_message)
+    }
+
+    fn reserve_sized(self: &Arc<Self>, sender_id: u64, size: usize) -> Result<MailPermit<Q, R>, CallError> {
         if let Some(why) = self.refusal() {
             self.ledger.submitted.fetch_add(1, Ordering::Relaxed);
             self.ledger.refused.fetch_add(1, Ordering::Relaxed);
             return Err(why);
         }
+        let mut mq = self.q.lock();
         let cap = self.cap.load(Ordering::Relaxed);
         let max_per_sender = self.max_sender_reserve(cap);
         let max_total = self.max_total_reserve(cap);
         let strat = self.strategy();
-        let mut mq = self.q.lock();
+        if let Err(e) = check_size(size, mq.per_message) {
+            drop(mq);
+            self.note_refused_other();
+            return Err(e);
+        }
         let held = mq.reserved_by_sender.held(sender_id);
         #[cfg(feature = "faults")]
         if self.injection(|f| f == Fault::Full).is_some() {
@@ -1228,9 +1298,14 @@ impl<Q: Send + 'static, R: Send + 'static> Mailbox<Q, R> {
     /// every send (removed or failed), or `None` when it is full.
     fn push(&self, mut e: Envelope<Q, R>, waiting: bool) -> Result<(), PushRefused<Q, R>> {
         let now = e.at;
-        let cap = self.cap.load(Ordering::Relaxed);
+        let size = self.measure(&e.msg);
         let strat = if waiting { Overload::Wait } else { self.strategy() };
         let mut mq = self.q.lock();
+        let cap = self.cap.load(Ordering::Relaxed);
+        if let Err(why) = size.and_then(|n| check_size(n, mq.per_message)) {
+            drop(mq);
+            return Err((Box::new(e), Some(why)));
+        }
         if let Some(why) = self.refusal() {
             drop(mq);
             return Err((Box::new(e), Some(why)));
@@ -1590,14 +1665,48 @@ impl<Q: Send + 'static, R: Send + 'static> Expired for Mailbox<Q, R> {
 /// Answers a number of requests with one error ([`MailCtl::take_handed_on`]).
 pub(crate) type AnswerAll = Box<dyn FnOnce(CallError, Instant)>;
 
+fn check_size(size: usize, limit: usize) -> Result<(), CallError> {
+    if size > limit {
+        Err(CallError::TooLarge { size, limit })
+    } else {
+        Ok(())
+    }
+}
+
 /// What the runtime does to a request slot's mailbox without knowing its types.
 pub(crate) trait MailCtl: Send + Sync {
+    fn limits(&self) -> QueueLimits;
+    fn declare(&self, limits: Queue, placeholder: bool) -> Result<(), String>;
     fn set_failed(&self, why: Option<String>);
     /// Take out every waiting request that was handed on; the others stay. What is returned answers them, and is to be
     /// called with no lock held: it wakes askers and runs what turns their replies into another type.
     fn take_handed_on(self: Arc<Self>) -> Option<AnswerAll>;
 }
 impl<Q: Send + 'static, R: Send + 'static> MailCtl for Mailbox<Q, R> {
+    fn limits(&self) -> QueueLimits {
+        let queue = self.q.lock().limits;
+        QueueLimits {
+            queue,
+            per_sender: self.max_sender_reserve(queue.places),
+            total: self.max_total_reserve(queue.places),
+        }
+    }
+    fn declare(&self, limits: Queue, placeholder: bool) -> Result<(), String> {
+        let mut mq = self.q.lock();
+        if mq.limits != limits {
+            if !placeholder || mq.declared || !mq.q.is_empty() || mq.reserved_total != 0 {
+                return Err(format!(
+                    "conflicting queue limits: existing {:?}, requested {limits:?}; only an empty, unreserved import can change limits",
+                    mq.limits
+                ));
+            }
+            mq.limits = limits;
+            mq.per_message = limits.per_message();
+            self.cap.store(limits.places, Ordering::Relaxed);
+        }
+        mq.declared = true;
+        Ok(())
+    }
     fn set_failed(&self, why: Option<String>) {
         Mailbox::set_failed(self, why)
     }
