@@ -1,3 +1,7 @@
+# Unreleased
+
+- Breaking (0.2.0): `ToFamily` no longer leaves placeholder slots behind for missing keys (native plugins and WebAssembly guests). A member that is still coming (committed row being mounted or restarting, or put in the same turn) behaves like a full mailbox: `try_send`, `try_send_dynamic`, and `ask` from a handler answer `CallError::Full`; tasks (`send`, `start_ask`, `ask`) wait until the member appears or fails (`Gone`); `send_or_decline` (with `.declines_on(&family)`) declines and wakes when the member appears; `hand_on` holds the waiting asker and cleans up if nobody comes; `target()` outside setup does not create placeholders. Any key nobody serves or is about to serve (including a plugin or module that has not started yet) answers `CallError::Gone` at once.
+
 # 0.1.2
 
 - A kill racing a module restart, swap or reclaim can no longer leave the module stuck in `Restarting`, count the same kill twice or let a killed turn publish its results.

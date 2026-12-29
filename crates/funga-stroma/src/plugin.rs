@@ -1229,6 +1229,72 @@ pub struct GroupBuilder<'a, S: StateKind + Codec> {
     spawned: bool,
 }
 
+/// A target a native group handler may decline on ([`To`] or [`ToFamily`]).
+pub trait DeclineTarget {
+    #[doc(hidden)]
+    fn decline_target_id(&self) -> u64;
+    #[doc(hidden)]
+    fn decline_target_name() -> &'static str;
+}
+
+impl<M: RequestKind + Codec> DeclineTarget for To<M>
+where
+    M::Reply: Codec,
+{
+    fn decline_target_id(&self) -> u64 {
+        self.slot_id()
+    }
+    fn decline_target_name() -> &'static str {
+        M::NAME
+    }
+}
+
+impl<M: RequestKind + Codec> DeclineTarget for ToFamily<M>
+where
+    M::Reply: Codec,
+{
+    fn decline_target_id(&self) -> u64 {
+        self.family_id()
+    }
+    fn decline_target_name() -> &'static str {
+        M::NAME
+    }
+}
+
+fn push_declines_on<S: Send + Sync + 'static>(
+    members: &mut [ErasedGroupMember<S>],
+    setup: &mut Option<&mut Setup>,
+    target_id: u64,
+    kind_name: &'static str,
+) {
+    const FIX: &str = "write `.on_with(msg, handler, ..).declines_on(&target)` for a handler taking `In<M>`";
+    let why = match members.last_mut() {
+        // The module group loop has no decline, so a module that asks for one is
+        // told so at setup rather than meeting `Full` at run time.
+        _ if cfg!(all(target_arch = "wasm32", not(feature = "host"))) => Some((
+            "a module (WASM guest) handler cannot decline yet; only native plugin handlers can",
+            "keep what did not fit in state and retry it from a named timer, or move the relay into a native plugin",
+        )),
+        None => Some((
+            "`declines_on` comes after the `.on`/`.on_with` of the handler that declines",
+            FIX,
+        )),
+        Some(m) if m.is_event || m.is_state || m.is_batch || m.window_id != 0 || m.pattern_id != 0 => Some((
+            "only a message handler (`In<M>`) can decline; a `Batch`, event, state, window or pattern handler cannot",
+            FIX,
+        )),
+        Some(m) => {
+            if !m.declines_on.contains(&target_id) {
+                m.declines_on.push(target_id);
+            }
+            None
+        }
+    };
+    if let (Some((why, fix)), Some(setup)) = (why, setup.as_mut()) {
+        setup.errors.push(SetupError::new(kind_name, why, fix));
+    }
+}
+
 impl<'a, S: StateKind + Codec> GroupBuilder<'a, S> {
     /// Declare an additional synchronous `To<M>` send target shared by handlers in this group.
     pub fn declare_send_target<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
@@ -1379,41 +1445,17 @@ impl<'a, S: StateKind + Codec> GroupBuilder<'a, S> {
         self
     }
 
-    /// The handler just added may decline its input while `target` is full:
-    /// it returns `target.send_or_decline(msg)?`'s decline, is rolled back, and its
-    /// input stays first in its queue until `target` has room, so the producer's waiting send
-    /// waits. Repeat for each target. Message handlers (`In<M>`) only.
-    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
-    where
-        M::Reply: Codec,
-    {
-        const FIX: &str = "write `.on_with(msg, handler, ..).declines_on(&target)` for a handler taking `In<M>`";
-        let slot = target.slot_id();
-        let why = match self.members.last_mut() {
-            // The module group loop has no decline, so a module that asks for one is
-            // told so at setup rather than meeting `Full` at run time.
-            _ if cfg!(all(target_arch = "wasm32", not(feature = "host"))) => Some((
-                "a module (WASM guest) handler cannot decline yet; only native plugin handlers can",
-                "keep what did not fit in state and retry it from a named timer, or move the relay into a native plugin",
-            )),
-            None => Some((
-                "`declines_on` comes after the `.on`/`.on_with` of the handler that declines",
-                FIX,
-            )),
-            Some(m) if m.is_event || m.is_state || m.is_batch || m.window_id != 0 || m.pattern_id != 0 => Some((
-                "only a message handler (`In<M>`) can decline; a `Batch`, event, state, window or pattern handler cannot",
-                FIX,
-            )),
-            Some(m) => {
-                if !m.declines_on.contains(&slot) {
-                    m.declines_on.push(slot);
-                }
-                None
-            }
-        };
-        if let (Some((why, fix)), Some(setup)) = (why, self.setup.as_mut()) {
-            setup.errors.push(SetupError::new(M::NAME, why, fix));
-        }
+    /// The handler just added may decline its input while `target` (a [`To`] or [`ToFamily`]) is
+    /// full or a family member is still being mounted: it returns `target.send_or_decline(..)?`'s
+    /// decline, is rolled back, and its input stays first in its queue until `target` has room, so
+    /// the producer's waiting send waits. Repeat for each target. Message handlers (`In<M>`) only.
+    pub fn declines_on<T: DeclineTarget>(mut self, target: &T) -> Self {
+        push_declines_on(
+            &mut self.members,
+            &mut self.setup,
+            target.decline_target_id(),
+            T::decline_target_name(),
+        );
         self
     }
 
@@ -1638,41 +1680,17 @@ impl<'a, S: StateKind + Codec, L: Send + 'static> LocalGroupBuilder<'a, S, L> {
         self
     }
 
-    /// The handler just added may decline its input while `target` is full:
-    /// it returns `target.send_or_decline(msg)?`'s decline, is rolled back, and its
-    /// input stays first in its queue until `target` has room, so the producer's waiting send
-    /// waits. Repeat for each target. Message handlers (`In<M>`) only.
-    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
-    where
-        M::Reply: Codec,
-    {
-        const FIX: &str = "write `.on_with(msg, handler, ..).declines_on(&target)` for a handler taking `In<M>`";
-        let slot = target.slot_id();
-        let why = match self.members.last_mut() {
-            // The module group loop has no decline, so a module that asks for one is
-            // told so at setup rather than meeting `Full` at run time.
-            _ if cfg!(all(target_arch = "wasm32", not(feature = "host"))) => Some((
-                "a module (WASM guest) handler cannot decline yet; only native plugin handlers can",
-                "keep what did not fit in state and retry it from a named timer, or move the relay into a native plugin",
-            )),
-            None => Some((
-                "`declines_on` comes after the `.on`/`.on_with` of the handler that declines",
-                FIX,
-            )),
-            Some(m) if m.is_event || m.is_state || m.is_batch || m.window_id != 0 || m.pattern_id != 0 => Some((
-                "only a message handler (`In<M>`) can decline; a `Batch`, event, state, window or pattern handler cannot",
-                FIX,
-            )),
-            Some(m) => {
-                if !m.declines_on.contains(&slot) {
-                    m.declines_on.push(slot);
-                }
-                None
-            }
-        };
-        if let (Some((why, fix)), Some(setup)) = (why, self.setup.as_mut()) {
-            setup.errors.push(SetupError::new(M::NAME, why, fix));
-        }
+    /// The handler just added may decline its input while `target` (a [`To`] or [`ToFamily`]) is
+    /// full or a family member is still being mounted: it returns `target.send_or_decline(..)?`'s
+    /// decline, is rolled back, and its input stays first in its queue until `target` has room, so
+    /// the producer's waiting send waits. Repeat for each target. Message handlers (`In<M>`) only.
+    pub fn declines_on<T: DeclineTarget>(mut self, target: &T) -> Self {
+        push_declines_on(
+            &mut self.members,
+            &mut self.setup,
+            target.decline_target_id(),
+            T::decline_target_name(),
+        );
         self
     }
 

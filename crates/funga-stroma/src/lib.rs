@@ -85,7 +85,8 @@ pub use params::{
 pub use params::{IsLocal, NotLocal};
 pub use pass::{ChainTuple, PassMode};
 pub use plugin::{
-    EntryRet, GroupBuilder, KeyedPlugins, LocalGroupBuilder, LongWork, Plugin, Setup, SetupError, qualify_kind,
+    DeclineTarget, EntryRet, GroupBuilder, KeyedPlugins, LocalGroupBuilder, LongWork, Plugin, Setup, SetupError,
+    qualify_kind,
 };
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]

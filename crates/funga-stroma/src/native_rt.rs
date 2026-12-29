@@ -1240,7 +1240,7 @@ fn decline_refusal(
     sys: &System,
 ) -> Option<String> {
     let label = &d.label;
-    if !declared.contains(&d.target) {
+    if !declared.contains(&d.target) && !(d.family != 0 && declared.contains(&d.family)) {
         return Some(format!(
             "the `{kind}` handler declined on `{label}`, which it did not declare; answered Full. \
              Declare it in build: `.on_with(..).declines_on(&target)`"

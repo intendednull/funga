@@ -1700,6 +1700,8 @@ pub(crate) trait MailCtl: Send + Sync {
     /// The slot waits for a receiver again, which may have other limits.
     fn receiver_left(&self);
     fn set_failed(&self, why: Option<String>);
+    /// Whether any uncommitted send/hand-on reservation is currently held in this mailbox.
+    fn has_reserved(&self) -> bool;
     /// Take out every waiting request that was handed on; the others stay. What is returned answers them, and is to be
     /// called with no lock held: it wakes askers and runs what turns their replies into another type.
     fn take_handed_on(self: Arc<Self>) -> Option<AnswerAll>;
@@ -1751,6 +1753,9 @@ impl<Q: Send + 'static, R: Send + 'static> MailCtl for Mailbox<Q, R> {
     }
     fn set_failed(&self, why: Option<String>) {
         Mailbox::set_failed(self, why)
+    }
+    fn has_reserved(&self) -> bool {
+        self.q.lock().reserved_total > 0
     }
     fn take_handed_on(self: Arc<Self>) -> Option<AnswerAll> {
         let handed: Vec<_> = {

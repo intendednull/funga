@@ -222,8 +222,8 @@ pub(crate) mod imp {
     /// A waited call made inside a handler marks the handler's run: a run
     /// that has asked something may no longer decline, since running it again would ask again.
     #[inline]
-    pub(crate) fn note_waited_call(id: HandleId) {
-        funga_stroma_core::seam::with_current_txn(id.sys, |t| t.lock().note_waited_call());
+    pub(crate) fn note_waited_call(sys_key: u64) {
+        funga_stroma_core::seam::with_current_txn(sys_key, |t| t.lock().note_waited_call());
     }
 
     /// A call or send of the running handler was answered `Full` by `target`.
@@ -252,26 +252,79 @@ pub(crate) mod imp {
     /// [`To::send_or_decline`]: send as [`To::try_send`] does; when the target is full, end the
     /// handler with a decline the group can park.
     pub(crate) fn send_or_decline_req<M: RequestKind + Codec>(id: HandleId, msg: M) -> Result<(), HandlerErr> {
-        let (sys, r) = resolve_req_follow::<M>(id).map_err(HandlerErr::Call)?;
-        let (core, room): (
-            Arc<funga_stroma_core::slot::SlotCore>,
-            Option<Arc<dyn funga_stroma_core::chan::request::RoomWatch>>,
-        ) = match &r {
-            ResolvedReq::Typed(tr) => (tr.core.clone(), Some(tr.mb.clone())),
-            ResolvedReq::Erased(core, er) => (core.clone(), er.room()),
+        let (sys, core) = funga_stroma_core::system::resolve_follow_handle(id).map_err(HandlerErr::Call)?;
+        send_or_decline_on_core::<M>(&sys, core, 0, msg, Some(id))
+    }
+
+    fn send_or_decline_on_core<M: RequestKind + Codec>(
+        sys: &System,
+        core: Arc<SlotCore>,
+        family: u64,
+        msg: M,
+        fast_id: Option<HandleId>,
+    ) -> Result<(), HandlerErr> {
+        let (_, r) = resolve_request::<M>(sys.clone(), core.clone()).map_err(HandlerErr::Call)?;
+        let room: Option<Arc<dyn funga_stroma_core::chan::request::RoomWatch>> = match &r {
+            ResolvedReq::Typed(tr) => Some(tr.mb.clone()),
+            ResolvedReq::Erased(_, er) => er.room(),
         };
-        let from = HandlerSend::now(&sys);
-        if !from.behind_parked(&core) {
-            let sent = match send_from_turn(id, msg) {
-                Ok(done) => done,
-                Err(msg) => reserve_or_tell_req::<M>(id, msg),
+        let from = HandlerSend::now(sys);
+        if !from.behind_parked(&core, family) {
+            let sent = match fast_id {
+                Some(id) => match send_from_turn(id, msg) {
+                    Ok(done) => done,
+                    Err(msg) => send_on_core::<M>(sys, core.clone(), msg),
+                },
+                None => send_on_core::<M>(sys, core.clone(), msg),
             };
             match sent {
                 Err(CallError::Full) => {}
                 done => return done.map_err(HandlerErr::Call),
             }
         }
-        Err(from.decline(&sys, &core, room, false))
+        Err(from.decline_core(sys, &core, family, room, false))
+    }
+
+    /// [`ToFamily::send_or_decline`]: live members use the shared core path; a member that is still
+    /// being mounted declines and is woken when it appears or turns out not to come.
+    pub(crate) fn send_or_decline_member<M: RequestKind + Codec>(
+        id: FamilyHandleId,
+        kb: Vec<u8>,
+        msg: M,
+    ) -> Result<(), HandlerErr> {
+        let (sys, fam, core) = family_live_or_coming::<M>(id, &kb).map_err(HandlerErr::Call)?;
+        if let Some(core) = core {
+            return send_or_decline_on_core::<M>(&sys, core, fam.id, msg, None);
+        }
+        // Coming: decline only if coming independently of this turn (declining rolls back this turn).
+        let from = HandlerSend::now(&sys);
+        match sys.lookup_or_coming(&fam.kind, &fam.ns, &kb, &|_| false) {
+            Ok(Some(core)) => send_or_decline_on_core::<M>(&sys, core, fam.id, msg, None),
+            Err(_) => {
+                if from.txn.is_some() {
+                    sys.record_decline_refused(format!(
+                        "the handler declined on `{}` after putting its row in the same run; answered Full, \
+                         since declining rolls back the put (commit the row first, or hand on)",
+                        fam.kind
+                    ));
+                }
+                Err(HandlerErr::Call(CallError::Full))
+            }
+            Ok(None) => {
+                let target_id = sys.lookup_ns(&fam.kind, &fam.ns, &kb).map_or(fam.id, |c| c.id);
+                let room = sys.coming_room_watch(fam.kind.clone(), fam.ns.clone(), kb);
+                Err(from.decline(
+                    &sys,
+                    target_id,
+                    fam.id,
+                    fam.kind.to_string(),
+                    None,
+                    None,
+                    Some(room),
+                    false,
+                ))
+            }
+        }
     }
 
     /// Who sends from the handler that runs now, and in which transaction.
@@ -289,25 +342,53 @@ pub(crate) mod imp {
             };
             HandlerSend { txn, sender_id }
         }
-        /// An earlier input of this group is parked on `core`: it goes first.
-        fn behind_parked(&self, core: &SlotCore) -> bool {
-            self.txn.as_ref().is_some_and(|t| t.lock().is_declined_target(core.id))
+        /// An earlier input of this group is parked on `core` (or its family): it goes first.
+        fn behind_parked(&self, core: &SlotCore, family: u64) -> bool {
+            self.txn.as_ref().is_some_and(|t| {
+                let g = t.lock();
+                g.is_declined_target(core.id) || (family != 0 && g.is_declined_target(family))
+            })
         }
-        /// `core` is full: the decline the group can park, or `Full` where declining cannot be.
-        /// `handing`: for a request handed on, which is not a mistake where no decline was declared.
-        fn decline(
+        fn decline_core(
             &self,
             sys: &System,
             core: &Arc<SlotCore>,
+            family: u64,
             room: Option<Arc<dyn funga_stroma_core::chan::request::RoomWatch>>,
             handing: bool,
         ) -> HandlerErr {
-            let label = core.label();
+            self.decline(
+                sys,
+                core.id,
+                family,
+                core.label(),
+                *core.producer.lock(),
+                Some(core),
+                room,
+                handing,
+            )
+        }
+        /// Target is full (or still coming): the decline the group can park, or `Full` where declining cannot be.
+        /// `handing`: for a request handed on, which is not a mistake where no decline was declared.
+        #[allow(clippy::too_many_arguments)]
+        fn decline(
+            &self,
+            sys: &System,
+            target: u64,
+            family: u64,
+            label: String,
+            consumer: Option<u64>,
+            note_core: Option<&Arc<SlotCore>>,
+            room: Option<Arc<dyn funga_stroma_core::chan::request::RoomWatch>>,
+            handing: bool,
+        ) -> HandlerErr {
             let Some(txn) = &self.txn else {
                 return HandlerErr::Call(CallError::Full);
             };
             // Told of only if the handler goes on all the same, or its input is lost.
-            txn.lock().note_answered_full(core);
+            if let Some(core) = note_core {
+                txn.lock().note_answered_full(core);
+            }
             let refused = |why: String| {
                 if !handing {
                     sys.record_decline_refused(why);
@@ -326,9 +407,9 @@ pub(crate) mod imp {
                 ));
             };
             let need = room.held_by(self.sender_id).saturating_add(1);
-            let consumer = *core.producer.lock();
             HandlerErr::Declined(crate::params::Declined {
-                target: core.id,
+                target,
+                family,
                 label,
                 need,
                 consumer,
@@ -356,6 +437,107 @@ pub(crate) mod imp {
         hand_on::<M>(&sys, r, fam, msg, asker, true)
     }
 
+    /// Runs a staged `hand_on` commit, or on rollback releases the reservation first and then
+    /// settles/removes any unused transient placeholder.
+    struct CommitOrSettle {
+        commit: Option<funga_stroma_core::slot::TimedCommit>,
+        sys: System,
+        core: Arc<SlotCore>,
+    }
+    impl Drop for CommitOrSettle {
+        fn drop(&mut self) {
+            if let Some(c) = self.commit.take() {
+                drop(c);
+                self.sys.settle_unserved(&self.core);
+            }
+        }
+    }
+
+    fn verify_family_slot<M: RequestKind + Codec>(core: &SlotCore) -> Result<(), CallError> {
+        if core.shape != "request" {
+            return Err(CallError::Failed(format!(
+                "{} is a {} slot, not request",
+                core.kind, core.shape
+            )));
+        }
+        core.check_or_set_shape_fp(M::KIND_FP)
+            .map_err(|(e, i)| CallError::Failed(System::format_shape_fp_mismatch(&core.kind, e, i)))
+    }
+
+    /// Resolve a family member on the fast path (`fam.keys`), or check permissions and whether one
+    /// is coming (`Ok(Some(core))` = live, `Ok(None)` = coming, `Err` = `Gone`/`Refused`).
+    fn family_live_or_coming<M: RequestKind + Codec>(
+        id: FamilyHandleId,
+        kb: &[u8],
+    ) -> Result<(System, Arc<funga_stroma_core::system::FamilyIdx>, Option<Arc<SlotCore>>), CallError> {
+        let (sys, fam) = funga_stroma_core::system::resolve_family_handle(id)?;
+        let fast = if sys.children_leaving() == 0 {
+            fam.keys.lock().get(kb).cloned()
+        } else {
+            None
+        };
+        if let Some(core) = fast
+            && core.is_live_member()
+        {
+            verify_family_slot::<M>(&core)?;
+            return Ok((sys, fam, Some(core)));
+        }
+        let txn = funga_stroma_core::seam::current_txn(sys.sys_key());
+        let staged = |f| txn.as_ref().is_some_and(|t| t.lock().has_staged_family_key(f, kb));
+        let there = sys.lookup_live_ns(&fam.kind, &fam.ns, kb);
+        sys.check_current_perm_at(&fam.kind, kb, there.as_deref(), "call")?;
+        M::QUEUE.validate().map_err(CallError::Failed)?;
+        sys.check_kind_shape_fp(&fam.kind, &fam.ns, M::KIND_FP)
+            .map_err(CallError::Failed)?;
+        sys.make_way(&fam.kind, &fam, kb, &staged);
+        let core = sys.lookup_or_coming(&fam.kind, &fam.ns, kb, &staged)?;
+        if let Some(c) = &core {
+            verify_family_slot::<M>(c)?;
+        }
+        Ok((sys, fam, core))
+    }
+
+    /// [`ToFamily::target`]: during setup, imports a scope-owned handle; outside setup, resolves a
+    /// live member without creating a placeholder (`Full` if coming, `Gone` otherwise).
+    pub(crate) fn target_member<M: RequestKind + Codec>(id: FamilyHandleId, key: M::Key) -> Result<To<M>, CallError>
+    where
+        M::Reply: Codec,
+    {
+        let kb = key.encode_key();
+        let setup_scope = funga_stroma_core::seam::current_setup_scope();
+        if setup_scope != 0 {
+            let (sys, fam) = funga_stroma_core::system::resolve_family_handle(id)?;
+            let core = sys
+                .import_request_core_with::<M>(M::NAME, &fam.ns, key, setup_scope, false)
+                .map_err(CallError::Failed)?;
+            return Ok(To {
+                id: sys.handle_id(&core),
+                _t: PhantomData,
+            });
+        }
+        let (sys, _, core) = family_live_or_coming::<M>(id, &kb)?;
+        match core {
+            Some(c) => Ok(To {
+                id: sys.handle_id(&c),
+                _t: PhantomData,
+            }),
+            None => Err(CallError::Full),
+        }
+    }
+
+    /// [`ToFamily::try_send`]: fast path on a live member, `Full` if coming, `Gone` otherwise.
+    pub(crate) fn try_send_member<M: RequestKind + Codec>(
+        id: FamilyHandleId,
+        kb: &[u8],
+        msg: M,
+    ) -> Result<(), CallError> {
+        let (sys, _, core) = family_live_or_coming::<M>(id, kb)?;
+        match core {
+            Some(c) => send_on_core::<M>(&sys, c, msg),
+            None => Err(CallError::Full),
+        }
+    }
+
     /// [`ToFamily::hand_on`].
     pub(crate) fn hand_on_member<M: RequestKind + Codec>(
         id: FamilyHandleId,
@@ -374,13 +556,24 @@ pub(crate) mod imp {
         // First whether the handler may ask at all: whether there is such a member is an answer too.
         sys.check_current_perm_at(&fam.kind, &kb, there.as_deref(), "call")?;
         sys.make_way(&fam.kind, &fam, &kb, &staged);
-        // Asked before the slot is imported by name, which would make one for any key.
-        may_hand_on(&sys, &fam.kind, fam.id, &kb, &|| {
-            sys.lookup_ns(&fam.kind, &fam.ns, &kb).is_some_and(|c| !c.is_unserved())
-        })?;
-        let core = sys.import_request_core::<M>(&fam.ns, key).map_err(CallError::Failed)?;
-        let r = resolve_req_follow::<M>(sys.handle_id(&core))?.1;
-        hand_on::<M>(&sys, r, fam.id, msg, asker, false)
+        let live = fam.keys.lock().get(&kb).cloned().filter(|c| !c.is_unserved());
+        let core = if let Some(c) = live {
+            verify_family_slot::<M>(&c)?;
+            c
+        } else {
+            // Asked before the transient placeholder is made, which would otherwise leak on unknown keys.
+            may_hand_on(&sys, &fam.kind, fam.id, &kb, &|| {
+                sys.lookup_ns(&fam.kind, &fam.ns, &kb).is_some_and(|c| !c.is_unserved())
+            })?;
+            sys.import_request_core_with::<M>(M::NAME, &fam.ns, key, sys.root, true)
+                .map_err(CallError::Failed)?
+        };
+        let r = resolve_request::<M>(sys.clone(), core.clone())?.1;
+        let res = hand_on::<M>(&sys, r, fam.id, msg, asker, false);
+        if res.is_err() {
+            sys.settle_unserved(&core);
+        }
+        res
     }
 
     fn may_hand_on(sys: &System, kind: &str, fam: u64, key: &[u8], served: &dyn Fn() -> bool) -> Result<(), CallError> {
@@ -422,7 +615,7 @@ pub(crate) mod imp {
             ResolvedReq::Typed(tr) => Some(tr.mb.clone()),
             ResolvedReq::Erased(_, er) => er.room(),
         };
-        let staged = if from.behind_parked(&core) {
+        let staged = if from.behind_parked(&core, 0) {
             Err(CallError::Full)
         } else {
             match r {
@@ -457,10 +650,24 @@ pub(crate) mod imp {
         };
         match staged {
             Ok(commit) => {
+                let commit: funga_stroma_core::slot::TimedCommit =
+                    if core.placeholder.load(std::sync::atomic::Ordering::Acquire) {
+                        let mut wrap = CommitOrSettle {
+                            commit: Some(commit),
+                            sys: sys.clone(),
+                            core: core.clone(),
+                        };
+                        Box::new(move |rt| match wrap.commit.take() {
+                            Some(c) => c(rt),
+                            None => Ok(()),
+                        })
+                    } else {
+                        commit
+                    };
                 txn.lock().stage_send_at(core, from.sender_id, 0, commit);
                 Ok(HandedOn(crate::params::Handed::On(cell, asker.ask)))
             }
-            Err(CallError::Full) if may_decline => Err(from.decline(sys, &core, room, true)),
+            Err(CallError::Full) if may_decline => Err(from.decline_core(sys, &core, 0, room, true)),
             Err(e) => Err(e.into()),
         }
     }
@@ -547,18 +754,30 @@ pub(crate) mod imp {
 
     pub(crate) enum Destination {
         Named(HandleId),
-        Member(HandleId),
-        RequestMember(HandleId, u64),
+        Family(FamilyHandleId, Vec<u8>),
     }
 
     // Resolve exactly once per wait. A replacement with the same name must not
     // inherit a pending admission or an answer owed by the previous generation.
-    async fn task_target<M: RequestKind + Codec>(target: Destination) -> Result<(System, ResolvedReq<M>), CallError> {
+    async fn task_target<M: RequestKind + Codec>(
+        target: Destination,
+        require_served: bool,
+    ) -> Result<(System, ResolvedReq<M>), CallError> {
         task_only()?;
         let (sys, r) = match target {
             Destination::Named(id) => resolve_req_follow::<M>(id)?,
-            Destination::Member(id) | Destination::RequestMember(id, _) => {
-                let (sys, core) = funga_stroma_core::system::resolve_handle(id)?;
+            Destination::Family(fid, kb) => {
+                let (sys, fam) = funga_stroma_core::system::resolve_family_handle(fid)?;
+                M::QUEUE.validate().map_err(CallError::Failed)?;
+                sys.check_kind_shape_fp(&fam.kind, &fam.ns, M::KIND_FP)
+                    .map_err(CallError::Failed)?;
+                let there = sys.lookup_live_ns(&fam.kind, &fam.ns, &kb);
+                sys.check_current_perm_at(&fam.kind, &kb, there.as_deref(), "call")?;
+                sys.make_way(&fam.kind, &fam, &kb, &|_| false);
+                let core = sys
+                    .wait_for_family_member(&fam.kind, &fam.ns, &kb, require_served)
+                    .await?;
+                verify_family_slot::<M>(&core)?;
                 resolve_request::<M>(sys, core)?
             }
         };
@@ -567,14 +786,11 @@ pub(crate) mod imp {
         if let Some(e) = sys.call_target_error(core, funga_stroma_core::seam::current_actor()) {
             return Err(e);
         }
-        if let Destination::RequestMember(_, family) = target {
-            sys.wait_for_member(core, family).await?;
-        }
         Ok((sys, r))
     }
 
     pub(crate) async fn send_wait<M: RequestKind + Codec>(target: Destination, msg: M) -> Result<(), CallError> {
-        let (sys, r) = task_target::<M>(target).await?;
+        let (sys, r) = task_target::<M>(target, false).await?;
         match r {
             ResolvedReq::Typed(tr) => tr.tell_wait(msg).await,
             ResolvedReq::Erased(_, er) => {
@@ -592,7 +808,7 @@ pub(crate) mod imp {
     where
         M::Reply: Codec,
     {
-        let (sys, r) = task_target::<M>(target).await?;
+        let (sys, r) = task_target::<M>(target, true).await?;
         let inner = match r {
             ResolvedReq::Typed(tr) => {
                 let rx = tr.start_ask(msg).await?;
@@ -617,59 +833,60 @@ pub(crate) mod imp {
     }
 
     pub(crate) fn reserve_or_tell_req<M: RequestKind + Codec>(id: HandleId, msg: M) -> Result<(), CallError> {
-        let (sys, r) = resolve_req_follow::<M>(id)?;
+        let (sys, core) = funga_stroma_core::system::resolve_follow_handle(id)?;
+        send_on_core::<M>(&sys, core, msg)
+    }
+
+    fn send_on_core<M: RequestKind + Codec>(sys: &System, core: Arc<SlotCore>, msg: M) -> Result<(), CallError> {
+        let (_, r) = resolve_request::<M>(sys.clone(), core)?;
         let caller = funga_stroma_core::seam::current_actor();
-        match r {
-            ResolvedReq::Typed(tr) => {
-                sys.check_current_perm_slot(&tr.core, "call")?;
-                if let Some(e) = sys.call_target_error(&tr.core, caller) {
-                    return Err(e);
-                }
-                if let Some(txn_arc) = funga_stroma_core::seam::current_txn(sys.sys_key()) {
-                    let sender_id = if caller != 0 { caller } else { txn_arc.lock().actor_id };
-                    let target = tr.core.label();
-                    let commit_fn = tr.reserve_tell(sender_id, msg).inspect_err(|e| {
+        let core = r.core();
+        sys.check_current_perm_slot(core, "call")?;
+        if let Some(e) = sys.call_target_error(core, caller) {
+            return Err(e);
+        }
+        let txn = funga_stroma_core::seam::current_txn(sys.sys_key());
+        match (r, txn) {
+            (ResolvedReq::Typed(tr), Some(txn_arc)) => {
+                let sender_id = if caller != 0 { caller } else { txn_arc.lock().actor_id };
+                let commit_fn = tr.reserve_tell(sender_id, msg).inspect_err(|e| {
+                    if matches!(e, CallError::Full) {
+                        txn_arc.lock().note_answered_full(&tr.core);
+                    }
+                })?;
+                txn_arc.lock().stage_send(tr.core.label(), sender_id, 0, commit_fn);
+                Ok(())
+            }
+            (ResolvedReq::Typed(tr), None) => tr.try_send(msg),
+            (ResolvedReq::Erased(core, er), Some(txn_arc)) => {
+                let sender_id = if caller != 0 { caller } else { txn_arc.lock().actor_id };
+                let staged = er
+                    .reserve_send(
+                        sender_id,
+                        caller,
+                        0,
+                        funga_stroma_core::Bytes::new(msg.to_bytes()),
+                        None,
+                        None,
+                        funga_stroma_core::account::cost::ENVELOPE,
+                    )
+                    .inspect_err(|e| {
                         if matches!(e, CallError::Full) {
-                            txn_arc.lock().note_answered_full(&tr.core);
+                            txn_arc.lock().note_answered_full(&core);
                         }
                     })?;
-                    txn_arc.lock().stage_send(target, sender_id, 0, commit_fn);
-                    return Ok(());
-                }
-                tr.try_send(msg)
+                let sys2 = sys.clone();
+                txn_arc.lock().stage_send(
+                    core.label(),
+                    sender_id,
+                    0,
+                    Box::new(move || staged.commit(sys2.rt.now())),
+                );
+                Ok(())
             }
-            ResolvedReq::Erased(core, er) => {
-                sys.check_current_perm_slot(&core, "call")?;
-                if let Some(e) = sys.call_target_error(&core, caller) {
-                    return Err(e);
-                }
-                let payload = msg.to_bytes();
-                if let Some(txn_arc) = funga_stroma_core::seam::current_txn(sys.sys_key()) {
-                    let sender_id = if caller != 0 { caller } else { txn_arc.lock().actor_id };
-                    let target = core.label();
-                    let staged = er
-                        .reserve_send(
-                            sender_id,
-                            caller,
-                            0,
-                            funga_stroma_core::Bytes::new(payload),
-                            None,
-                            None,
-                            funga_stroma_core::account::cost::ENVELOPE,
-                        )
-                        .inspect_err(|e| {
-                            if matches!(e, CallError::Full) {
-                                txn_arc.lock().note_answered_full(&core);
-                            }
-                        })?;
-                    let sys2 = sys.clone();
-                    txn_arc
-                        .lock()
-                        .stage_send(target, sender_id, 0, Box::new(move || staged.commit(sys2.rt.now())));
-                    return Ok(());
-                }
+            (ResolvedReq::Erased(_, er), None) => {
                 let _ = er.send(
-                    &payload,
+                    &msg.to_bytes(),
                     0,
                     false,
                     None,
@@ -679,6 +896,190 @@ pub(crate) mod imp {
                 )?;
                 Ok(())
             }
+        }
+    }
+
+    /// Unified ask implementation shared by [`To::ask`], [`To::ask_timeout`], [`To::ask_timeout_still_do`],
+    /// and their [`ToFamily`] counterparts.
+    pub(crate) fn ask_on_core<M: RequestKind + Codec>(
+        sys: &System,
+        core: Arc<SlotCore>,
+        msg: M,
+        limit: Option<(Duration, bool)>,
+    ) -> AskFut<M::Reply>
+    where
+        M::Reply: Codec,
+    {
+        let caller = funga_stroma_core::seam::current_actor();
+        let ready_err = |e| AskFut {
+            inner: AskFutInner::Ready(Some(Err(e))),
+        };
+        let r = match resolve_request::<M>(sys.clone(), core) {
+            Ok((_, r)) => r,
+            Err(e) => return ready_err(e),
+        };
+        if let Err(e) = sys.check_current_perm_slot(r.core(), "call") {
+            return ready_err(e);
+        }
+        if let Some(e) = sys.call_target_error(r.core(), caller) {
+            return ready_err(e);
+        }
+        match r {
+            ResolvedReq::Typed(r) => {
+                let t0 = sys.rt.now().0;
+                let rx = match limit {
+                    Some((_, false)) => r.call_limited(msg),
+                    _ => r.call(msg),
+                };
+                match rx {
+                    Ok(rx) => {
+                        let guard = funga_stroma_core::slot::SlotCallGuard::begin(r.core.clone(), t0);
+                        match limit {
+                            None => AskFut {
+                                inner: AskFutInner::Typed(rx, Some(guard)),
+                            },
+                            Some((deadline, _)) => {
+                                let rt = sys.rt.clone();
+                                AskFut {
+                                    inner: AskFutInner::Pending(Box::pin(async move {
+                                        let res = funga_stroma_core::chan::request::until(rx, rt.sleep(deadline))
+                                            .await
+                                            .unwrap_or(Err(CallError::Deadline));
+                                        guard.finish(rt.now().0, &res);
+                                        res
+                                    })),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        note_if_full(sys, &r.core, &e);
+                        let guard = funga_stroma_core::slot::SlotCallGuard::begin(r.core.clone(), t0);
+                        let res: Result<M::Reply, CallError> = Err(e);
+                        guard.finish(t0, &res);
+                        AskFut {
+                            inner: AskFutInner::Ready(Some(res)),
+                        }
+                    }
+                }
+            }
+            ResolvedReq::Erased(core, er) => {
+                let want = match limit {
+                    Some((_, false)) => funga_stroma_core::erased::Want::AnswerInTime,
+                    _ => funga_stroma_core::erased::Want::Answer,
+                };
+                match er.send_for(
+                    &msg.to_bytes(),
+                    0,
+                    want,
+                    None,
+                    None,
+                    sys.rt.now(),
+                    funga_stroma_core::account::cost::ENVELOPE,
+                ) {
+                    Ok(Some(rx)) => {
+                        let rt = sys.rt.clone();
+                        AskFut {
+                            inner: AskFutInner::Pending(Box::pin(async move {
+                                let got = match limit {
+                                    None => Some(rx.await),
+                                    Some((deadline, _)) => {
+                                        funga_stroma_core::chan::request::until(rx, rt.sleep(deadline)).await
+                                    }
+                                };
+                                match got {
+                                    Some(Ok(bytes)) => M::Reply::from_bytes(&bytes).map_err(|e| {
+                                        core.record_decode_failure(&e.0);
+                                        CallError::Decode(e.0)
+                                    }),
+                                    Some(Err(e)) => Err(e),
+                                    None => {
+                                        core.call_stats
+                                            .timed_out
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        core.call_stats
+                                            .failed
+                                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                        Err(CallError::Deadline)
+                                    }
+                                }
+                            })),
+                        }
+                    }
+                    Ok(None) => ready_err(CallError::NoReply),
+                    Err(e) => {
+                        note_if_full(sys, &core, &e);
+                        ready_err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ask_slot<M: RequestKind + Codec>(
+        id: HandleId,
+        msg: M,
+        limit: Option<(Duration, bool)>,
+    ) -> AskFut<M::Reply>
+    where
+        M::Reply: Codec,
+    {
+        note_waited_call(id.sys);
+        match funga_stroma_core::system::resolve_follow_handle(id) {
+            Ok((sys, core)) => ask_on_core::<M>(&sys, core, msg, limit),
+            Err(e) => AskFut {
+                inner: AskFutInner::Ready(Some(Err(e))),
+            },
+        }
+    }
+
+    pub(crate) fn ask_member<M: RequestKind + Codec>(
+        id: FamilyHandleId,
+        kb: Vec<u8>,
+        msg: M,
+        limit: Option<(Duration, bool)>,
+    ) -> AskFut<M::Reply>
+    where
+        M::Reply: Codec,
+    {
+        note_waited_call(id.sys);
+        let ready_err = |e| AskFut {
+            inner: AskFutInner::Ready(Some(Err(e))),
+        };
+        let (sys, fam, core) = match family_live_or_coming::<M>(id, &kb) {
+            Ok(v) => v,
+            Err(e) => return ready_err(e),
+        };
+        if let Some(core) = core {
+            return ask_on_core::<M>(&sys, core, msg, limit);
+        }
+        // Coming: in a handler, answer `Full` at once (like a full mailbox); in a task, wait for
+        // the member to mount (bounded by `deadline` when timed) before sending.
+        if funga_stroma_core::seam::current_txn(sys.sys_key()).is_some() {
+            return ready_err(CallError::Full);
+        }
+        AskFut {
+            inner: AskFutInner::Pending(Box::pin(async move {
+                let start = sys.rt.now();
+                let core = match limit {
+                    Some((deadline, _)) => {
+                        let wait = std::pin::pin!(sys.wait_for_family_member(&fam.kind, &fam.ns, &kb, true));
+                        match (funga_stroma_core::seam::Select2 {
+                            a: wait,
+                            b: sys.rt.sleep(deadline),
+                        })
+                        .await
+                        {
+                            funga_stroma_core::seam::Either::Left(res) => res?,
+                            funga_stroma_core::seam::Either::Right(()) => return Err(CallError::Deadline),
+                        }
+                    }
+                    None => sys.wait_for_family_member(&fam.kind, &fam.ns, &kb, true).await?,
+                };
+                verify_family_slot::<M>(&core)?;
+                let rem = limit.map(|(d, still_do)| (d.saturating_sub(sys.rt.now().since(start)), still_do));
+                ask_on_core::<M>(&sys, core, msg, rem).await
+            })),
         }
     }
 
@@ -782,8 +1183,7 @@ pub(crate) mod imp {
     }
 
     pub(crate) struct PlainAsk<R: Codec + Send + 'static> {
-        pub(crate) raw_handle: u64,
-        pub(crate) intern: u32,
+        pub(crate) target: crate::guest_rt::GuestAskTarget,
         pub(crate) msg: Option<Vec<u8>>,
         pub(crate) limit: Option<crate::v2_wire::CallLimit>,
         pub(crate) call_id: u64,
@@ -792,14 +1192,45 @@ pub(crate) mod imp {
 
     impl<R: Codec + Send + 'static> PlainAsk<R> {
         fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<R, CallError>> {
-            crate::guest_rt::poll_ask(
-                &mut self.raw_handle,
-                self.intern,
-                &mut self.msg,
-                self.limit,
-                &mut self.call_id,
-                cx,
-            )
+            crate::guest_rt::poll_ask(&mut self.target, &mut self.msg, self.limit, &mut self.call_id, cx)
+        }
+    }
+
+    pub(crate) fn guest_ask<M: RequestKind + Codec>(
+        target: crate::guest_rt::GuestAskTarget,
+        msg: M,
+        limit: Option<(Duration, bool)>,
+    ) -> AskFut<M::Reply>
+    where
+        M::Reply: Codec,
+    {
+        if M::MOVED {
+            return AskFut {
+                inner: AskFutInner::Ready(Some(Err(moved_error()))),
+            };
+        }
+        let limit = limit.map(|(deadline, still_do)| {
+            let ms = if deadline.is_zero() {
+                0
+            } else {
+                let whole = deadline.as_millis();
+                let rounded = if !deadline.subsec_nanos().is_multiple_of(1_000_000) {
+                    whole.saturating_add(1)
+                } else {
+                    whole
+                };
+                rounded.min(u64::MAX as u128) as u64
+            };
+            crate::v2_wire::CallLimit { ms, still_do }
+        });
+        AskFut {
+            inner: AskFutInner::Plain(PlainAsk {
+                target,
+                msg: Some(msg.to_bytes()),
+                limit,
+                call_id: 0,
+                _t: PhantomData,
+            }),
         }
     }
 
@@ -1571,104 +2002,7 @@ impl<M: RequestKind> To<M> {
         M: Codec,
         M::Reply: Codec,
     {
-        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
-        {
-            let caller = funga_stroma_core::seam::current_actor();
-            imp::note_waited_call(self.id);
-            match imp::resolve_req_follow::<M>(self.id) {
-                Ok((sys, imp::ResolvedReq::Typed(r))) => {
-                    if let Err(e) = sys.check_current_perm_slot(&r.core, "call") {
-                        return AskFut {
-                            inner: imp::AskFutInner::Ready(Some(Err(e))),
-                        };
-                    }
-                    if let Some(e) = sys.call_target_error(&r.core, caller) {
-                        return AskFut {
-                            inner: imp::AskFutInner::Ready(Some(Err(e))),
-                        };
-                    }
-                    let t0 = sys.rt.now().0;
-                    match r.call(msg) {
-                        Ok(rx) => {
-                            let guard = funga_stroma_core::slot::SlotCallGuard::begin(r.core.clone(), t0);
-                            AskFut {
-                                inner: imp::AskFutInner::Typed(rx, Some(guard)),
-                            }
-                        }
-                        Err(e) => {
-                            imp::note_if_full(&sys, &r.core, &e);
-                            let guard = funga_stroma_core::slot::SlotCallGuard::begin(r.core.clone(), t0);
-                            let res: Result<M::Reply, CallError> = Err(e);
-                            guard.finish(t0, &res);
-                            AskFut {
-                                inner: imp::AskFutInner::Ready(Some(res)),
-                            }
-                        }
-                    }
-                }
-                Ok((sys, imp::ResolvedReq::Erased(core, er))) => {
-                    if let Err(e) = sys.check_current_perm_slot(&core, "call") {
-                        return AskFut {
-                            inner: imp::AskFutInner::Ready(Some(Err(e))),
-                        };
-                    }
-                    if let Some(e) = sys.call_target_error(&core, caller) {
-                        return AskFut {
-                            inner: imp::AskFutInner::Ready(Some(Err(e))),
-                        };
-                    }
-                    match er.send(
-                        &msg.to_bytes(),
-                        0,
-                        true,
-                        None,
-                        None,
-                        sys.rt.now(),
-                        funga_stroma_core::account::cost::ENVELOPE,
-                    ) {
-                        Ok(Some(rx)) => AskFut {
-                            inner: imp::AskFutInner::Pending(Box::pin(async move {
-                                let bytes = rx.await?;
-                                M::Reply::from_bytes(&bytes).map_err(|e| {
-                                    core.record_decode_failure(&e.0);
-                                    CallError::Decode(e.0)
-                                })
-                            })),
-                        },
-                        Ok(None) => AskFut {
-                            inner: imp::AskFutInner::Ready(Some(Err(CallError::NoReply))),
-                        },
-                        Err(e) => {
-                            imp::note_if_full(&sys, &core, &e);
-                            AskFut {
-                                inner: imp::AskFutInner::Ready(Some(Err(e))),
-                            }
-                        }
-                    }
-                }
-                Err(e) => AskFut {
-                    inner: imp::AskFutInner::Ready(Some(Err(e))),
-                },
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
-        {
-            if M::MOVED {
-                return AskFut {
-                    inner: imp::AskFutInner::Ready(Some(Err(imp::moved_error()))),
-                };
-            }
-            AskFut {
-                inner: imp::AskFutInner::Plain(imp::PlainAsk {
-                    raw_handle: self.raw,
-                    intern: self.intern,
-                    msg: Some(msg.to_bytes()),
-                    limit: None,
-                    call_id: 0,
-                    _t: PhantomData,
-                }),
-            }
-        }
+        self.ask_with_limit(msg, None)
     }
 
     /// Send a request and await its reply until `deadline` is over, then get `Err(CallError::Deadline)`: too late,
@@ -1681,7 +2015,7 @@ impl<M: RequestKind> To<M> {
         M: Codec,
         M::Reply: Codec,
     {
-        self.ask_within(msg, deadline, false)
+        self.ask_with_limit(msg, Some((deadline, false)))
     }
 
     /// As [`Self::ask_timeout`], but only the waiting ends at the limit: the request is still done when its turn
@@ -1691,151 +2025,28 @@ impl<M: RequestKind> To<M> {
         M: Codec,
         M::Reply: Codec,
     {
-        self.ask_within(msg, deadline, true)
+        self.ask_with_limit(msg, Some((deadline, true)))
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
-    fn ask_within(self, msg: M, deadline: Duration, still_do: bool) -> AskFut<M::Reply>
+    fn ask_with_limit(self, msg: M, limit: Option<(Duration, bool)>) -> AskFut<M::Reply>
     where
         M: Codec,
         M::Reply: Codec,
     {
-        let caller = funga_stroma_core::seam::current_actor();
-        imp::note_waited_call(self.id);
-        match imp::resolve_req_follow::<M>(self.id) {
-            Ok((sys, imp::ResolvedReq::Typed(r))) => {
-                if let Err(e) = sys.check_current_perm_slot(&r.core, "call") {
-                    return AskFut {
-                        inner: imp::AskFutInner::Ready(Some(Err(e))),
-                    };
-                }
-                if let Some(e) = sys.call_target_error(&r.core, caller) {
-                    return AskFut {
-                        inner: imp::AskFutInner::Ready(Some(Err(e))),
-                    };
-                }
-                let t0 = sys.rt.now().0;
-                match if still_do { r.call(msg) } else { r.call_limited(msg) } {
-                    Ok(rx) => {
-                        let guard = funga_stroma_core::slot::SlotCallGuard::begin(r.core.clone(), t0);
-                        let rt = sys.rt.clone();
-                        AskFut {
-                            inner: imp::AskFutInner::Pending(Box::pin(async move {
-                                let res = funga_stroma_core::chan::request::until(rx, rt.sleep(deadline))
-                                    .await
-                                    .unwrap_or(Err(CallError::Deadline));
-                                guard.finish(rt.now().0, &res);
-                                res
-                            })),
-                        }
-                    }
-                    Err(e) => {
-                        imp::note_if_full(&sys, &r.core, &e);
-                        let guard = funga_stroma_core::slot::SlotCallGuard::begin(r.core.clone(), t0);
-                        let res: Result<M::Reply, CallError> = Err(e);
-                        guard.finish(t0, &res);
-                        AskFut {
-                            inner: imp::AskFutInner::Ready(Some(res)),
-                        }
-                    }
-                }
-            }
-            Ok((sys, imp::ResolvedReq::Erased(core, er))) => {
-                if let Err(e) = sys.check_current_perm_slot(&core, "call") {
-                    return AskFut {
-                        inner: imp::AskFutInner::Ready(Some(Err(e))),
-                    };
-                }
-                if let Some(e) = sys.call_target_error(&core, caller) {
-                    return AskFut {
-                        inner: imp::AskFutInner::Ready(Some(Err(e))),
-                    };
-                }
-                match er.send_for(
-                    &msg.to_bytes(),
-                    0,
-                    if still_do {
-                        funga_stroma_core::erased::Want::Answer
-                    } else {
-                        funga_stroma_core::erased::Want::AnswerInTime
-                    },
-                    None,
-                    None,
-                    sys.rt.now(),
-                    funga_stroma_core::account::cost::ENVELOPE,
-                ) {
-                    Ok(Some(rx)) => {
-                        let rt = sys.rt.clone();
-                        AskFut {
-                            inner: imp::AskFutInner::Pending(Box::pin(async move {
-                                match funga_stroma_core::chan::request::until(rx, rt.sleep(deadline)).await {
-                                    Some(Ok(bytes)) => M::Reply::from_bytes(&bytes).map_err(|e| {
-                                        core.record_decode_failure(&e.0);
-                                        CallError::Decode(e.0)
-                                    }),
-                                    Some(Err(e)) => Err(e),
-                                    // Given up here: the call's own guard counts it as failed when it is dropped.
-                                    None => {
-                                        core.call_stats
-                                            .timed_out
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        core.call_stats
-                                            .failed
-                                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                                        Err(CallError::Deadline)
-                                    }
-                                }
-                            })),
-                        }
-                    }
-                    Ok(None) => AskFut {
-                        inner: imp::AskFutInner::Ready(Some(Err(CallError::NoReply))),
-                    },
-                    Err(e) => {
-                        imp::note_if_full(&sys, &core, &e);
-                        AskFut {
-                            inner: imp::AskFutInner::Ready(Some(Err(e))),
-                        }
-                    }
-                }
-            }
-            Err(e) => AskFut {
-                inner: imp::AskFutInner::Ready(Some(Err(e))),
-            },
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::ask_slot::<M>(self.id, msg, limit)
         }
-    }
-
-    #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
-    fn ask_within(self, msg: M, deadline: Duration, still_do: bool) -> AskFut<M::Reply>
-    where
-        M: Codec,
-        M::Reply: Codec,
-    {
-        if M::MOVED {
-            return AskFut {
-                inner: imp::AskFutInner::Ready(Some(Err(imp::moved_error()))),
-            };
-        }
-        let ms = if deadline.is_zero() {
-            0
-        } else {
-            let whole = deadline.as_millis();
-            let rounded = if !deadline.subsec_nanos().is_multiple_of(1_000_000) {
-                whole.saturating_add(1)
-            } else {
-                whole
-            };
-            rounded.min(u64::MAX as u128) as u64
-        };
-        AskFut {
-            inner: imp::AskFutInner::Plain(imp::PlainAsk {
-                raw_handle: self.raw,
-                intern: self.intern,
-                msg: Some(msg.to_bytes()),
-                limit: Some(crate::v2_wire::CallLimit { ms, still_do }),
-                call_id: 0,
-                _t: PhantomData,
-            }),
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            imp::guest_ask::<M>(
+                crate::guest_rt::GuestAskTarget::Handle {
+                    raw: self.raw,
+                    intern: self.intern,
+                },
+                msg,
+                limit,
+            )
         }
     }
 
@@ -3015,17 +3226,15 @@ impl<M: RequestKind + Codec> ToFamily<M>
 where
     M::Reply: Codec,
 {
-    /// Resolve (or open a lazy placeholder for) the target `To<M>` for `key`.
+    /// Resolve the `To<M>` for `key`. Outside setup (`build()` / `stroma_init`), this never creates
+    /// a placeholder slot: it returns `Ok(to)` for a live member, `Err(Full)` while the member is
+    /// still being mounted, and `Err(Gone)` if nobody serves or is about to serve `key`.
+    /// During setup, a missing member imports a scope-owned handle cleaned up when the scope ends.
     pub fn target(self, key: impl IntoKey<M::Key>) -> Result<To<M>, CallError> {
         let k = key.into_key();
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            let (sys, fam) = funga_stroma_core::system::resolve_family_handle(self.id)?;
-            let core = sys.import_request_core::<M>(&fam.ns, k).map_err(CallError::Failed)?;
-            Ok(To {
-                id: sys.handle_id(&core),
-                _t: PhantomData,
-            })
+            imp::target_member::<M>(self.id, k)
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
@@ -3039,6 +3248,9 @@ where
                 M::KIND_FP,
                 0,
             );
+            if !crate::guest_rt::in_setup() {
+                crate::guest_rt::mark_intern_existing_only(intern);
+            }
             Ok(To {
                 raw: 0,
                 intern,
@@ -3047,48 +3259,76 @@ where
         }
     }
 
-    /// Try the selected member immediately. For a guest binding without a reserved
-    /// place, use [`Self::try_send_dynamic`] to make the attempt through the host.
+    /// Try the selected member immediately. A member that is still coming answers `Full`; a key
+    /// nobody serves or is about to serve answers `Gone` without leaving a slot behind.
+    /// For a guest binding without a reserved place, use [`Self::try_send_dynamic`].
     pub fn try_send(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), CallError> {
-        self.target(key)?.try_send(msg)
-    }
-
-    /// Decline on a member whose [`To`] was explicitly listed in `declines_on`.
-    /// A different key is refused on saturation. A decline blocks the input kind,
-    /// so independent streams should wait in independent tasks.
-    pub fn send_or_decline(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), HandlerErr> {
-        self.target(key)?.send_or_decline(msg)
-    }
-
-    /// Wait for space at one member in a native task. A handler must use [`Self::try_send`].
-    pub async fn send(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), CallError> {
+        let k = key.into_key();
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            imp::task_only()?;
-            imp::send_wait(imp::Destination::Member(self.target(key)?.id), msg).await
+            imp::try_send_member::<M>(self.id, &k.encode_key(), msg)
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
-            self.target(key)?.send(msg).await
+            if M::MOVED {
+                return Err(imp::moved_error());
+            }
+            crate::guest_rt::tell_family_typed::<M>(self.intern, &k, &msg)
+        }
+    }
+
+    /// Decline on a member whose [`To`] or [`ToFamily`] was listed in `declines_on`.
+    /// A member that is still being mounted declines like a full mailbox and wakes when it appears
+    /// or turns out not to come; a key nobody serves or is about to serve answers `Gone`.
+    /// A decline blocks the input kind, so independent streams should wait in independent tasks.
+    pub fn send_or_decline(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), HandlerErr> {
+        let k = key.into_key();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::send_or_decline_member::<M>(self.id, k.encode_key(), msg)
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            self.try_send(k, msg).map_err(HandlerErr::Call)
+        }
+    }
+
+    /// Wait in a native task for a coming member and for space in its queue. A handler must use
+    /// [`Self::try_send`] or [`Self::send_or_decline`]. Fails `Gone` when nobody serves or comes.
+    pub async fn send(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), CallError> {
+        let kb = key.into_key().encode_key();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::task_only()?;
+            imp::send_wait(imp::Destination::Family(self.id, kb), msg).await
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            let _ = (kb, msg);
+            Err(CallError::Failed(
+                "a module cannot wait for room: use try_send or try_send_dynamic".into(),
+            ))
         }
     }
 
     /// Wait for a member being mounted and for space in its queue. Return the answer
-    /// future at admission. A member that goes away while waiting gives `Gone`.
+    /// future at admission. A member that goes away or fails to mount gives `Gone`.
     pub async fn start_ask(self, key: impl IntoKey<M::Key>, msg: M) -> Result<AskFut<M::Reply>, CallError> {
+        let kb = key.into_key().encode_key();
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
             imp::task_only()?;
-            let to = self.target(key)?;
-            imp::start_ask::<M>(imp::Destination::RequestMember(to.id, self.id.fam), msg).await
+            imp::start_ask::<M>(imp::Destination::Family(self.id, kb), msg).await
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
-            self.target(key)?.start_ask(msg).await
+            let _ = (kb, msg);
+            Err(CallError::Failed("a module cannot wait for room: use ask".into()))
         }
     }
 
-    /// Attempt immediate admission by key through the host. It can return `Full`.
+    /// Attempt immediate admission by key through the host. Returns `Full` while the member is
+    /// coming or full, and `Gone` if nobody serves or is about to serve `key`.
     pub fn try_send_dynamic(self, key: impl IntoKey<M::Key>, msg: M) -> SendFut {
         let k = key.into_key();
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
@@ -3110,10 +3350,10 @@ where
 
     /// Hand the request being handled on to the member `key` ([`To::hand_on`]): one address in front of many, and
     /// none of them holds up the others. `Gone` at once if there is no such member; one that is still being
-    /// mounted by a `for_each_in` is waited for. What waits at a member that is removed is `Gone`, also if its row comes back;
-    /// asked after that, it waits for the new one (a module's child that is taken down while its row is already back may
-    /// still answer `Gone`). A full member is `Full`, never a decline: that would hold up
-    /// the requests for all the others.
+    /// mounted by a `for_each_in` is waited for without leaving a slot behind if it never comes. What waits at a
+    /// member that is removed is `Gone`, also if its row comes back; asked after that, it waits for the new one
+    /// (a module's child that is taken down while its row is already back may still answer `Gone`). A full member
+    /// is `Full`, never a decline: that would hold up the requests for all the others.
     pub fn hand_on(
         self,
         key: impl IntoKey<M::Key>,
@@ -3135,33 +3375,41 @@ where
         }
     }
 
-    /// Start an immediate request to `key`. Like [`To::ask`], it can return `Full`.
+    /// Start a request to `key`. In a native task, waits if the member is still coming; in a
+    /// handler or guest, answers `Full` like a full mailbox. A key nobody serves or is about to
+    /// serve answers `Gone` without leaving a slot behind.
     pub fn ask(self, key: impl IntoKey<M::Key>, msg: M) -> AskFut<M::Reply> {
-        match self.target(key) {
-            Ok(to) => to.ask(msg),
-            Err(e) => AskFut {
-                inner: imp::AskFutInner::Ready(Some(Err(e))),
-            },
-        }
+        self.ask_with_limit(key, msg, None)
     }
 
     /// [`To::ask_timeout`] to `key`.
     pub fn ask_timeout(self, key: impl IntoKey<M::Key>, msg: M, deadline: Duration) -> AskFut<M::Reply> {
-        match self.target(key) {
-            Ok(to) => to.ask_timeout(msg, deadline),
-            Err(e) => AskFut {
-                inner: imp::AskFutInner::Ready(Some(Err(e))),
-            },
-        }
+        self.ask_with_limit(key, msg, Some((deadline, false)))
     }
 
     /// [`To::ask_timeout_still_do`] to `key`.
     pub fn ask_timeout_still_do(self, key: impl IntoKey<M::Key>, msg: M, deadline: Duration) -> AskFut<M::Reply> {
-        match self.target(key) {
-            Ok(to) => to.ask_timeout_still_do(msg, deadline),
-            Err(e) => AskFut {
-                inner: imp::AskFutInner::Ready(Some(Err(e))),
-            },
+        self.ask_with_limit(key, msg, Some((deadline, true)))
+    }
+
+    fn ask_with_limit(self, key: impl IntoKey<M::Key>, msg: M, limit: Option<(Duration, bool)>) -> AskFut<M::Reply> {
+        let kb = key.into_key().encode_key();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::ask_member::<M>(self.id, kb, msg, limit)
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            imp::guest_ask::<M>(
+                crate::guest_rt::GuestAskTarget::Family {
+                    fh: self.fh,
+                    intern: self.intern,
+                    kind: M::NAME,
+                    key: kb,
+                },
+                msg,
+                limit,
+            )
         }
     }
 }

@@ -18,7 +18,8 @@
 //! settles; whoever ends serving stops first and then settles; whoever brings a server has it serve before it says
 //! "dealt with", and what it was built from is committed before the build counts as over. Whoever judges asks first
 //! who is coming, then who is there.
-use crate::chan::request::CallError;
+use crate::chan::request::{CallError, RoomWatch};
+use crate::notify::Listener;
 use crate::slot::{FamilyId, ScopeId, SlotCore};
 use crate::system::{FamilyIdx, System};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -27,8 +28,6 @@ use std::sync::{Arc, Weak};
 
 #[derive(Default)]
 pub struct Coming {
-    /// A family task waiting for a specific member must also hear about failed mounts.
-    changed: Arc<crate::notify::Notify>,
     /// Plugins being built.
     building: HashSet<u64>,
     /// Every running `for_each_in`.
@@ -271,10 +270,48 @@ impl System {
             .any(|m| m.module.as_deref() == Some(name) && (m.owes(&core.key) || m.owes_any()))
     }
 
+    /// Look up a live family member (`!is_gone()`, not an unserved placeholder).
+    pub fn lookup_live_ns(&self, kind: &str, ns: &[u8], key: &[u8]) -> Option<Arc<SlotCore>> {
+        self.lookup_ns(kind, ns, key).filter(|c| c.is_live_member())
+    }
+
+    /// Look up a live member or decide whether one is coming. Checks who is coming before who is
+    /// there so a concurrent mount cannot race into a spurious `Gone`.
+    /// Returns `Ok(Some(core))` if live, `Ok(None)` if coming, `Err(Gone)` if neither.
+    pub fn lookup_or_coming(
+        &self,
+        kind: &str,
+        ns: &[u8],
+        key: &[u8],
+        staged: &dyn Fn(FamilyId) -> bool,
+    ) -> Result<Option<Arc<SlotCore>>, CallError> {
+        let coming = self.coming.lock();
+        let expected = coming.expects(&Target { kind, fam: 0, key }, staged);
+        if let Some(core) = self.lookup_live_ns(kind, ns, key) {
+            return Ok(Some(core));
+        }
+        if expected {
+            Ok(None)
+        } else {
+            Err(CallError::Gone("nobody serves this key".into()))
+        }
+    }
+
+    /// [`RoomWatch`] for a family member that is still coming: wakes a parked handler via
+    /// `coming_changed` when the member appears or turns out not to come.
+    pub fn coming_room_watch(&self, kind: Arc<str>, ns: Vec<u8>, key: Vec<u8>) -> Arc<dyn RoomWatch> {
+        Arc::new(ComingRoomWatch {
+            sys: self.clone(),
+            kind,
+            ns,
+            key,
+        })
+    }
+
     /// See to what was handed on to `core` if `core` cannot serve it: it is answered, unless `core` is still there and
     /// somebody may be coming to serve it. Called after such a request was queued and after a server ended, so that
-    /// one of the two sees the other.
-    pub(crate) fn settle_unserved(&self, core: &Arc<SlotCore>) {
+    /// one of the two sees the other. Unused transient `hand_on` placeholders are removed once settled.
+    pub fn settle_unserved(&self, core: &Arc<SlotCore>) {
         let dead = core.dead_call_error();
         if dead.is_none() && !core.is_unserved() {
             return;
@@ -296,7 +333,7 @@ impl System {
             if !core.is_unserved() {
                 return;
             }
-            if expected {
+            if expected || core.has_reserved() {
                 if !coming
                     .waiting
                     .iter()
@@ -305,6 +342,29 @@ impl System {
                     coming.waiting.push(Arc::downgrade(core));
                 }
                 return;
+            }
+            if core.transient_placeholder.load(Ordering::SeqCst) && core.placeholder.load(Ordering::SeqCst) {
+                let removed = {
+                    let mut slots = self.slots.lock();
+                    if core.transient_placeholder.load(Ordering::SeqCst)
+                        && core.placeholder.load(Ordering::SeqCst)
+                        && core.is_unserved()
+                        && !core.has_reserved()
+                        && slots
+                            .get(&(core.kind.clone(), core.family_ns.clone(), core.key.clone()))
+                            .is_some_and(|s| Arc::ptr_eq(s, core))
+                    {
+                        slots.remove(&(core.kind.clone(), core.family_ns.clone(), core.key.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    drop(coming);
+                    self.finish_remove_slot(core, "nobody serves this key any more");
+                    return;
+                }
             }
         }
         // Decided here; answered without the lock. A mount that begins in between comes too late for these.
@@ -316,35 +376,85 @@ impl System {
         }
     }
 
-    /// Wait for an expected member without following a replacement after removal.
-    pub async fn wait_for_member(&self, core: &SlotCore, fam: FamilyId) -> Result<(), CallError> {
-        while core.is_unserved() {
-            let mut status = core.status_notify.listener();
-            let mut changed = self.coming.lock().changed.listener();
-            if let Some(e) = core.dead_call_error() {
-                return Err(e);
+    /// Wait for a family member to appear (and be served when `require_served`) without creating
+    /// a placeholder slot. Fails with `Gone` as soon as nobody is coming for this key.
+    pub async fn wait_for_family_member(
+        &self,
+        kind: &str,
+        ns: &[u8],
+        key: &[u8],
+        require_served: bool,
+    ) -> Result<Arc<SlotCore>, CallError> {
+        let ready = |c: &SlotCore| c.is_live_member() && (!require_served || !c.is_unserved());
+        loop {
+            let mut changed = self.coming_changed.listener();
+            let (expected, found) = {
+                let coming = self.coming.lock();
+                let expected = coming.expects(&Target { kind, fam: 0, key }, &|_| false);
+                let found = self.lookup_ns(kind, ns, key);
+                (expected, found)
+            };
+            if let Some(core) = found {
+                if let Some(e) = core.dead_call_error() {
+                    return Err(e);
+                }
+                if ready(&core) {
+                    return Ok(core);
+                }
+                if !expected {
+                    return Err(CallError::Gone("nobody serves this key".into()));
+                }
+                let mut status = core.status_notify.listener();
+                if ready(&core) {
+                    return Ok(core);
+                }
+                crate::seam::Select2 {
+                    a: std::pin::pin!(status.changed()),
+                    b: std::pin::pin!(changed.changed()),
+                }
+                .await;
+                continue;
             }
-            self.may_hand_on(&core.kind, fam, &core.key, &|| !core.is_unserved(), &|_| false)?;
-            if !core.is_unserved() {
-                break;
+            if !expected {
+                return Err(CallError::Gone("nobody serves this key".into()));
             }
-            crate::seam::Select2 {
-                a: std::pin::pin!(status.changed()),
-                b: std::pin::pin!(changed.changed()),
-            }
-            .await;
+            changed.changed().await;
         }
-        Ok(())
     }
 
     fn settle_waiting(&self) {
-        let (waiting, changed) = {
-            let mut coming = self.coming.lock();
-            (std::mem::take(&mut coming.waiting), coming.changed.clone())
-        };
-        changed.notify();
+        let waiting = std::mem::take(&mut self.coming.lock().waiting);
+        self.coming_changed.notify();
         for core in waiting.iter().filter_map(Weak::upgrade) {
             self.settle_unserved(&core);
         }
     }
+}
+
+struct ComingRoomWatch {
+    sys: System,
+    kind: Arc<str>,
+    ns: Vec<u8>,
+    key: Vec<u8>,
+}
+
+impl RoomWatch for ComingRoomWatch {
+    fn room_for(&self, _sender: u64, _need: usize) -> Result<bool, CallError> {
+        match self.sys.lookup_or_coming(&self.kind, &self.ns, &self.key, &|_| false) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    fn held_by(&self, _sender: u64) -> usize {
+        0
+    }
+    fn share(&self) -> usize {
+        usize::MAX
+    }
+    fn space_listener(&self) -> Listener {
+        self.sys.coming_changed.listener()
+    }
+    fn add_space_waiter(&self) {}
+    fn remove_space_waiter(&self) {}
 }

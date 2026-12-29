@@ -36,8 +36,8 @@ use crate::plugin::{ErasedGroupMember, Plugin, Setup, SetupError};
 use crate::v2_wire::{
     AsyncReply, DeliverRepliesEntry, DepSpecV2, ENTER_ERR_DECODE, ENTER_ERR_RUNTIME, ENTER_ERR_SETUP, Entry, EntryBody,
     EntryHeader, FAM_FLAG_DYNAMIC_INSTANCE, FAM_FLAG_MSG, FAM_FLAG_OPTIONAL, FAM_FLAG_WRITABLE, FamilyReadReplyBody,
-    InitEntry, MAX_RETAINED_WIRE_CAP, OPEN_FLAG_DECLARE, OPEN_FLAG_DYNAMIC_INSTANCE, OPEN_FLAG_OPTIONAL,
-    OPEN_FLAG_PRIVATE, OpenSlotOp, OutSpecV2, OutboxWriter, REPLY_STATUS_CALL_ERR, REPLY_STATUS_OK,
+    InitEntry, MAX_RETAINED_WIRE_CAP, OPEN_FLAG_DECLARE, OPEN_FLAG_DYNAMIC_INSTANCE, OPEN_FLAG_EXISTING_ONLY,
+    OPEN_FLAG_OPTIONAL, OPEN_FLAG_PRIVATE, OpenSlotOp, OutSpecV2, OutboxWriter, REPLY_STATUS_CALL_ERR, REPLY_STATUS_OK,
     REPLY_STATUS_ONEWAY_OK, REPLY_STATUS_TEXT_ERR, RUN_TAG_BATCH_EVENT, RUN_TAG_BATCH_MSG, RUN_TAG_ONEWAY,
     RUN_TAG_WATCH, RUN_TAG_WATCH_REVOKED, RawKeyRange, RegisterWindowOp, RunActorEntry, SHAPE_EVENT, SHAPE_FAMILY,
     SHAPE_REQUEST, SHAPE_STATE, SLEEP_FLAG_HAS_STAGED, SLEEP_FLAG_PERIODIC, SeededFamilyEntry, SeededPatternEntry,
@@ -181,6 +181,7 @@ struct InternEntry {
     key_bytes: Vec<u8>,
     fp: u64,
     raw: u64,
+    existing_only: bool,
 }
 
 type GuestEntryFn = fn(&mut Setup) -> Result<(), SetupError>;
@@ -827,6 +828,18 @@ pub fn guest_accounting() -> GuestAccounting {
 
 // Interning and handle resolution
 
+pub(crate) fn in_setup() -> bool {
+    IN_SETUP.with(Cell::get)
+}
+
+pub(crate) fn mark_intern_existing_only(id: u32) {
+    HANDLE_INTERN.with(|t| {
+        if let Some(e) = t.borrow_mut().get_mut(id as usize) {
+            e.existing_only = true;
+        }
+    });
+}
+
 pub(crate) fn intern_handle_ns_fp(
     kind: std::borrow::Cow<'static, str>,
     shape: u8,
@@ -859,6 +872,7 @@ pub(crate) fn intern_handle_ns_fp(
             key_bytes,
             fp,
             raw,
+            existing_only: false,
         });
         idx
     });
@@ -906,11 +920,19 @@ pub(crate) fn resolve_handle(raw: u64, intern: u32) -> Result<u64, CallError> {
         return if ok { Ok(raw) } else { Err(CallError::InvalidHandle) };
     }
     let meta = HANDLE_INTERN.with(|t| {
-        t.borrow()
-            .get(intern as usize)
-            .map(|e| (e.kind.clone(), e.shape, e.ns.clone(), e.key_bytes.clone(), e.fp, e.raw))
+        t.borrow().get(intern as usize).map(|e| {
+            (
+                e.kind.clone(),
+                e.shape,
+                e.ns.clone(),
+                e.key_bytes.clone(),
+                e.fp,
+                e.raw,
+                e.existing_only,
+            )
+        })
     });
-    let Some((kind, shape, ns, key_bytes, fp, cached_raw)) = meta else {
+    let Some((kind, shape, ns, key_bytes, fp, cached_raw, existing_only)) = meta else {
         return Err(CallError::InvalidHandle);
     };
     if cached_raw != 0 {
@@ -920,11 +942,14 @@ pub(crate) fn resolve_handle(raw: u64, intern: u32) -> Result<u64, CallError> {
     if let Some(h) = LAZY_OPENED.with(|m| m.borrow().get(&k).copied()) {
         return Ok(h);
     }
-    let flags = if is_optional_need_ungranted(kind.as_ref(), &key_bytes) {
+    let mut flags = if is_optional_need_ungranted(kind.as_ref(), &key_bytes) {
         OPEN_FLAG_OPTIONAL
     } else {
         0
     };
+    if existing_only {
+        flags |= OPEN_FLAG_EXISTING_ONLY;
+    }
     let h = open_slot_v2(kind.as_ref(), shape, &ns, &key_bytes, flags, fp)?;
     LAZY_OPENED.with(|m| {
         m.borrow_mut().insert(k, h);
@@ -1633,41 +1658,95 @@ fn alloc_call_id() -> u64 {
     })
 }
 
+pub(crate) fn tell_family_typed<M: RequestKind + Codec>(intern: u32, key: &M::Key, msg: &M) -> Result<(), CallError> {
+    if !(IN_SETUP.with(Cell::get) && CUR_ACTOR.with(Cell::get) == 0) {
+        return Err(CallError::Refused(Refusal::new(
+            M::NAME,
+            "call",
+            RefusalReason::UndeclaredSendTarget,
+            "use `try_send_dynamic(key, msg).await` to send to a family member from a guest handler",
+        )));
+    }
+    let id = intern_handle_ns_fp(
+        std::borrow::Cow::Borrowed(M::NAME),
+        SHAPE_REQUEST,
+        intern_ns_bytes(intern),
+        key.encode_key(),
+        M::KIND_FP,
+        0,
+    );
+    mark_intern_existing_only(id);
+    tell_typed(0, id, msg)
+}
+
+fn resolve_fh_wid(fh: &mut u64, intern: u32) -> u32 {
+    if *fh == 0 && intern == 0 {
+        return 0;
+    }
+    match resolve_family_handle(*fh, intern) {
+        Ok(h) => {
+            *fh = h;
+            unpack_raw(h).0
+        }
+        Err(_) => 0,
+    }
+}
+
+pub(crate) enum GuestAskTarget {
+    Handle {
+        raw: u64,
+        intern: u32,
+    },
+    Family {
+        fh: u64,
+        intern: u32,
+        kind: &'static str,
+        key: Vec<u8>,
+    },
+}
+
 pub(crate) fn poll_ask<R: Codec>(
-    raw_handle: &mut u64,
-    intern: u32,
+    target: &mut GuestAskTarget,
     msg: &mut Option<Vec<u8>>,
     limit: Option<crate::v2_wire::CallLimit>,
     call_id: &mut u64,
     cx: &mut Context<'_>,
 ) -> Poll<Result<R, CallError>> {
     if let Some(m) = msg.take() {
-        let h = match resolve_handle(*raw_handle, intern) {
-            Ok(h) => {
-                *raw_handle = h;
-                h
-            }
-            Err(e) => return Poll::Ready(Err(e)),
-        };
-        let (wid, _) = unpack_raw(h);
         let cid = alloc_call_id();
         let cur_actor = CUR_ACTOR.with(Cell::get);
-        OUTBOX.with(|o| {
-            o.borrow_mut().write_call(cur_actor, cid, wid, limit, &m);
-        });
+        match target {
+            GuestAskTarget::Handle { raw, intern } => {
+                let h = match resolve_handle(*raw, *intern) {
+                    Ok(h) => {
+                        *raw = h;
+                        h
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                };
+                OUTBOX.with(|o| o.borrow_mut().write_call(cur_actor, cid, unpack_raw(h).0, limit, &m));
+            }
+            GuestAskTarget::Family { fh, intern, kind, key } => {
+                let wid = resolve_fh_wid(fh, *intern);
+                OUTBOX.with(|o| {
+                    o.borrow_mut()
+                        .write_call_family(cur_actor, cid, wid, kind, key, limit, &m)
+                });
+            }
+        }
         *call_id = cid;
     }
     let cid = *call_id;
     if let Some(AsyncReply::Call { status, payload, .. }) = REPLIES.with(|r| r.borrow_mut().remove(&cid)) {
-        WAITERS.with(|w| {
-            w.borrow_mut().remove(&cid);
-        });
+        WAITERS.with(|w| w.borrow_mut().remove(&cid));
         *call_id = 0;
-        return Poll::Ready(decode_call_reply::<R>(*raw_handle, status, &payload));
+        let raw_h = match *target {
+            GuestAskTarget::Handle { raw, .. } => raw,
+            GuestAskTarget::Family { .. } => 0,
+        };
+        return Poll::Ready(decode_call_reply::<R>(raw_h, status, &payload));
     }
-    WAITERS.with(|w| {
-        w.borrow_mut().insert(cid, cx.waker().clone());
-    });
+    WAITERS.with(|w| w.borrow_mut().insert(cid, cx.waker().clone()));
     Poll::Pending
 }
 
@@ -1745,23 +1824,16 @@ impl Future for GuestSendFut {
                     });
                 }
                 GuestSendAsyncInit::FamilyKey {
-                    fh,
+                    mut fh,
                     intern,
                     kind,
                     key,
                     msg,
                 } => {
-                    let resolved_fh = if fh == 0 && intern == 0 {
-                        0
-                    } else {
-                        match resolve_family_handle(fh, intern) {
-                            Ok(h) => unpack_raw(h).0,
-                            Err(_) => 0,
-                        }
-                    };
+                    let wid = resolve_fh_wid(&mut fh, intern);
                     OUTBOX.with(|o| {
                         o.borrow_mut()
-                            .write_send_async_family_key(cur_actor, cid, resolved_fh, kind, &key, &msg);
+                            .write_send_async_family_key(cur_actor, cid, wid, kind, &key, &msg)
                     });
                 }
                 GuestSendAsyncInit::DynamicSlot { kind, key, msg } => {
