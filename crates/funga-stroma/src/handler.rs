@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type GroupResult = Result<(bool, Vec<u8>, Box<dyn std::any::Any + Send>), HandlerErr>;
 pub type GroupAsyncFut<S> = BoxFuture<'static, (GroupState<S>, GroupResult)>;
+pub type PairGroupState<A, B> = (GroupState<A>, GroupState<B>);
+pub type PairGroupAsyncFut<A, B> = BoxFuture<'static, (PairGroupState<A, B>, GroupResult)>;
 
 /// The state as a run of a group's handler has it: its own copy, to work on, or the committed value itself, for one that takes `&S`.
 #[doc(hidden)]
@@ -2120,3 +2122,1153 @@ impl_local_group_tail!([mut] own false; AsyncGroupFn6; P1, P2, P3, P4, P5);
 impl_local_group_tail!([] look true; AsyncGroupLook6; P1, P2, P3, P4, P5);
 impl_local_group_tail!([mut] own false; AsyncGroupFn7; P1, P2, P3, P4, P5, P6);
 impl_local_group_tail!([] look true; AsyncGroupLook7; P1, P2, P3, P4, P5, P6);
+
+// ---- Two-state handler groups (`s.group((a, b))`)
+
+/// Handler callback for a two-state handler group (`s.group((a, b))`), taking any borrow
+/// combination `(&A, &B)`, `(&mut A, &B)`, `(&A, &mut B)`, or `(&mut A, &mut B)` (sync or async).
+/// Borrowing `&A` or `&B` skips copying, comparing, and publishing that state slot.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid two-state group handler callback for input `{M}` and states `({A}, {B})`",
+    label = "invalid two-state group handler signature",
+    note = "two-state group handlers take `(In<M> | Batch<M> | Watch<T>, &A | &mut A, &B | &mut B, ...passive)` (sync `fn` or `async fn`)",
+    note = "for shared group-local private data, declare `.local_default::<L>()` / `.local_with(f)` on the group and take `Local<L>` as the 4th parameter"
+)]
+pub trait PairGroupHandler<A: Send + Sync + 'static, B: Send + Sync + 'static, M: Kind, Marker>:
+    Send + 'static
+where
+    M::Shape: GroupTriggerShape<M>,
+{
+    type Params: 'static;
+    type Wiring: 'static;
+    type St: Send + 'static;
+    const IS_BATCH: bool;
+    const IS_OPTIONAL: bool;
+    const IS_ASYNC: bool;
+    const RESULT_REPLY_APP_ERR: bool;
+    const LOOKS_ONLY_A: bool;
+    const LOOKS_ONLY_B: bool;
+
+    fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>);
+    fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool;
+    fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]);
+    fn reset(st: &mut Self::St);
+    fn run(
+        &mut self,
+        state: &mut PairGroupState<A, B>,
+        st: &mut Self::St,
+        input: &mut RunInput,
+        staged: &dyn StagedLookup,
+    ) -> GroupResult;
+    fn call_async(
+        shared: Arc<Mutex<(Self, Self::St)>>,
+        state: PairGroupState<A, B>,
+        input: &mut RunInput,
+        staged: &dyn StagedLookup,
+    ) -> PairGroupAsyncFut<A, B>
+    where
+        Self: Sized;
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+    fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg);
+}
+
+/// Handler callback for a two-state group carrying group-scoped `Local<L>`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid two-state group handler callback for input `{M}`, states `({A}, {B})`, and group-local `{L}`",
+    label = "invalid two-state local group handler signature",
+    note = "handlers in a two-state `.local_*` group take `(In<M> | Batch<M> | Watch<T>, &A | &mut A, &B | &mut B, Local<L>, ...passive)` or omit `Local<L>`"
+)]
+pub trait PairLocalGroupHandler<
+    A: Send + Sync + 'static,
+    B: Send + Sync + 'static,
+    L: Send + 'static,
+    M: Kind,
+    Marker,
+>: Send + 'static
+where
+    M::Shape: GroupTriggerShape<M>,
+{
+    type Params: 'static;
+    type Wiring: 'static;
+    type St: Send + 'static;
+    const IS_BATCH: bool;
+    const IS_OPTIONAL: bool;
+    const IS_ASYNC: bool;
+    const RESULT_REPLY_APP_ERR: bool;
+    const LOOKS_ONLY_A: bool;
+    const LOOKS_ONLY_B: bool;
+
+    fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>);
+    fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool;
+    fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]);
+    fn reset(st: &mut Self::St);
+    fn run_local(
+        &mut self,
+        state: &mut PairGroupState<A, B>,
+        local: &GroupLocalState<L>,
+        st: &mut Self::St,
+        input: &mut RunInput,
+        staged: &dyn StagedLookup,
+    ) -> GroupResult;
+    fn call_local_async(
+        shared: Arc<Mutex<(Self, Self::St)>>,
+        state: PairGroupState<A, B>,
+        local: GroupLocalState<L>,
+        input: &mut RunInput,
+        staged: &dyn StagedLookup,
+    ) -> PairGroupAsyncFut<A, B>
+    where
+        Self: Sized;
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+    fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg);
+}
+
+macro_rules! impl_pair_group_extra {
+    ([$($ma:tt)?] $take_a:ident $looks_a:literal, [$($mb:tt)?] $take_b:ident $looks_b:literal; $trait_name:ident; $($p:ident),+) => {
+        #[allow(non_snake_case, unused_variables, unused_mut, clippy::too_many_arguments)]
+        impl<A, B, M, MsgP, F, R, $($p),+>
+            PairGroupHandler<A, B, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B, $($p,)+) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M>,
+            F: FnMut(MsgP, & $($ma)? A, & $($mb)? B, $($p,)+) -> R + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+            $($p: Param<Mode = Passive>,)+
+        {
+            type Params = ($($p,)+);
+            type Wiring = ($($p::Wiring,)+);
+            type St = ($($p::State,)+);
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = false;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>) {
+                let ($($p,)+) = w;
+                let mut metas = Vec::new();
+                $(
+                    let $p = $p::init($p, &mut metas);
+                )+
+                (($($p,)+), metas)
+            }
+
+            fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool {
+                let ($($p,)+) = st;
+                true $( && $p::is_ready($p, staged) )+
+            }
+
+            fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]) {
+                let ($($p,)+) = st;
+                let mut base = 0u32;
+                $(
+                    let cnt = $p::META_COUNT;
+                    if dep_idx >= base && dep_idx < base + cnt {
+                        $p::deliver_bytes($p, dep_idx - base, ver, bytes);
+                        return;
+                    }
+                    base += cnt;
+                )+
+                let _ = (base, ver, bytes);
+            }
+
+            fn reset(st: &mut Self::St) {
+                let ($($p,)+) = st;
+                $( $p::reset($p); )+
+            }
+
+            fn run(
+                &mut self,
+                state: &mut PairGroupState<A, B>,
+                st: &mut Self::St,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                let msg = MsgP::extract(input)?;
+                let ($($p,)+) = st;
+                let fetched = {
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _sys_opt = if false $(|| <$p as Param>::READS_STATE)+ {
+                        funga_stroma_core::system::resolve_sys(funga_stroma_core::seam::current_sys()).ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _rg = _sys_opt.as_ref().map(|s| s.commit_read_guard());
+                    ($($p::fetch($p, input, staged)?,)+)
+                };
+                let ($($p,)+) = fetched;
+                (self)(msg, state.0.$take_a()?, state.1.$take_b()?, $($p,)+).finish_group()
+            }
+
+            fn call_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let res = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut func, ref mut pst) = *g;
+                    func.run(&mut state, pst, input, staged)
+                };
+                Box::pin(async move { (state, res) })
+            }
+
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg) {
+                let ($($p,)+) = st;
+                $( $p::register_native($p, reg); )+
+            }
+        }
+
+        #[doc(hidden)]
+        #[allow(non_snake_case, clippy::too_many_arguments)]
+        pub trait $trait_name<'a, A: 'a, B: 'a, MsgP, R, $($p),+> {
+            type Fut: Future<Output = R> + Send + 'a;
+            fn call_pair_group_async(&mut self, msg: MsgP, a: &'a $($ma)? A, b: &'a $($mb)? B, $($p: $p),+) -> Self::Fut;
+        }
+
+        #[allow(non_snake_case, clippy::too_many_arguments)]
+        impl<'a, A: 'a, B: 'a, MsgP, R, F, Fut, $($p),+> $trait_name<'a, A, B, MsgP, R, $($p),+> for F
+        where
+            F: FnMut(MsgP, &'a $($ma)? A, &'a $($mb)? B, $($p),+) -> Fut,
+            Fut: Future<Output = R> + Send + 'a,
+        {
+            type Fut = Fut;
+            fn call_pair_group_async(&mut self, msg: MsgP, a: &'a $($ma)? A, b: &'a $($mb)? B, $($p: $p),+) -> Fut {
+                (self)(msg, a, b, $($p),+)
+            }
+        }
+
+        #[allow(non_snake_case, unused_variables, unused_mut, clippy::too_many_arguments)]
+        impl<A, B, M, MsgP, F, R, $($p),+>
+            PairGroupHandler<A, B, M, (IsAsync, fn(MsgP, & $($ma)? A, & $($mb)? B, $($p,)+) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M> + Send + 'static,
+            F: for<'a> $trait_name<'a, A, B, MsgP, R, $($p),+> + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+            $($p: Param<Mode = Passive> + Send + 'static,)+
+        {
+            type Params = ($($p,)+);
+            type Wiring = ($($p::Wiring,)+);
+            type St = ($($p::State,)+);
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = true;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>) {
+                let ($($p,)+) = w;
+                let mut metas = Vec::new();
+                $(
+                    let $p = $p::init($p, &mut metas);
+                )+
+                (($($p,)+), metas)
+            }
+
+            fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool {
+                let ($($p,)+) = st;
+                true $( && $p::is_ready($p, staged) )+
+            }
+
+            fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]) {
+                let ($($p,)+) = st;
+                let mut base = 0u32;
+                $(
+                    let cnt = $p::META_COUNT;
+                    if dep_idx >= base && dep_idx < base + cnt {
+                        $p::deliver_bytes($p, dep_idx - base, ver, bytes);
+                        return;
+                    }
+                    base += cnt;
+                )+
+                let _ = (base, ver, bytes);
+            }
+
+            fn reset(st: &mut Self::St) {
+                let ($($p,)+) = st;
+                $( $p::reset($p); )+
+            }
+
+            fn run(
+                &mut self,
+                _state: &mut PairGroupState<A, B>,
+                _st: &mut Self::St,
+                _input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                Err(HandlerErr::Text("async group handler cannot be invoked synchronously".into()))
+            }
+
+            fn call_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let fetched = (|| -> Result<(MsgP, ($($p,)+)), HandlerErr> {
+                    let msg = MsgP::extract(input)?;
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let ($($p,)+) = &mut g.1;
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _sys_opt = if false $(|| <$p as Param>::READS_STATE)+ {
+                        funga_stroma_core::system::resolve_sys(funga_stroma_core::seam::current_sys()).ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _rg = _sys_opt.as_ref().map(|s| s.commit_read_guard());
+                    let vals = ($($p::fetch($p, input, staged)?,)+);
+                    Ok((msg, vals))
+                })();
+                let (msg, ($($p,)+)) = match fetched {
+                    Ok(v) => v,
+                    Err(e) => return Box::pin(async move { (state, Err(e)) }),
+                };
+                Box::pin(async move {
+                    let res = {
+                        let fut = {
+                            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            match (state.0.$take_a(), state.1.$take_b()) {
+                                (Ok(a), Ok(b)) => g.0.call_pair_group_async(msg, a, b, $($p),+),
+                                (Err(e), _) | (_, Err(e)) => return (state, Err(e)),
+                            }
+                        };
+                        fut.await
+                    };
+                    (state, res.finish_group())
+                })
+            }
+
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg) {
+                let ($($p,)+) = st;
+                $( $p::register_native($p, reg); )+
+            }
+        }
+    };
+}
+
+macro_rules! impl_pair_group_fixed {
+    ([$($ma:tt)?] $take_a:ident $looks_a:literal, [$($mb:tt)?] $take_b:ident $looks_b:literal; $fn0:ident $fn1:ident $fn7:ident) => {
+        // ---- Sync PairGroupHandler for 0 extra params
+        impl<A, B, M, MsgP, F, R>
+            PairGroupHandler<A, B, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M>,
+            F: FnMut(MsgP, & $($ma)? A, & $($mb)? B) -> R + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+        {
+            type Params = ();
+            type Wiring = ();
+            type St = ();
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = false;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(_: ()) -> ((), Vec<ParamMeta>) { ((), Vec::new()) }
+            fn is_ready(_: &(), _: &dyn StagedLookup) -> bool { true }
+            fn deliver_bytes(_: &mut (), _: u32, _: u64, _: &[u8]) {}
+            fn reset(_: &mut ()) {}
+            fn run(
+                &mut self,
+                state: &mut PairGroupState<A, B>,
+                _: &mut (),
+                input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                let msg = MsgP::extract(input)?;
+                (self)(msg, state.0.$take_a()?, state.1.$take_b()?).finish_group()
+            }
+            fn call_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let res = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut func, ref mut pst) = *g;
+                    func.run(&mut state, pst, input, staged)
+                };
+                Box::pin(async move { (state, res) })
+            }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(_: &(), _: &mut crate::native_rt::NativeParamReg) {}
+        }
+
+        // ---- Async PairGroupHandler for 0 extra params
+        #[doc(hidden)]
+        pub trait $fn0<'a, A: 'a, B: 'a, MsgP, R> {
+            type Fut: Future<Output = R> + Send + 'a;
+            fn call_pair_group_async(&mut self, msg: MsgP, a: &'a $($ma)? A, b: &'a $($mb)? B) -> Self::Fut;
+        }
+
+        impl<'a, A: 'a, B: 'a, MsgP, R, F, Fut> $fn0<'a, A, B, MsgP, R> for F
+        where
+            F: FnMut(MsgP, &'a $($ma)? A, &'a $($mb)? B) -> Fut,
+            Fut: Future<Output = R> + Send + 'a,
+        {
+            type Fut = Fut;
+            fn call_pair_group_async(&mut self, msg: MsgP, a: &'a $($ma)? A, b: &'a $($mb)? B) -> Fut {
+                (self)(msg, a, b)
+            }
+        }
+
+        #[allow(unused_mut)]
+        impl<A, B, M, MsgP, F, R>
+            PairGroupHandler<A, B, M, (IsAsync, fn(MsgP, & $($ma)? A, & $($mb)? B) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M> + Send + 'static,
+            F: for<'a> $fn0<'a, A, B, MsgP, R> + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+        {
+            type Params = ();
+            type Wiring = ();
+            type St = ();
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = true;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(_: ()) -> ((), Vec<ParamMeta>) { ((), Vec::new()) }
+            fn is_ready(_: &(), _: &dyn StagedLookup) -> bool { true }
+            fn deliver_bytes(_: &mut (), _: u32, _: u64, _: &[u8]) {}
+            fn reset(_: &mut ()) {}
+            fn run(
+                &mut self,
+                _state: &mut PairGroupState<A, B>,
+                _: &mut (),
+                _input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                Err(HandlerErr::Text("async group handler cannot be invoked synchronously".into()))
+            }
+            fn call_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let msg = match MsgP::extract(input) {
+                    Ok(m) => m,
+                    Err(e) => return Box::pin(async move { (state, Err(e)) }),
+                };
+                Box::pin(async move {
+                    let res = {
+                        let fut = {
+                            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            match (state.0.$take_a(), state.1.$take_b()) {
+                                (Ok(a), Ok(b)) => g.0.call_pair_group_async(msg, a, b),
+                                (Err(e), _) | (_, Err(e)) => return (state, Err(e)),
+                            }
+                        };
+                        fut.await
+                    };
+                    (state, res.finish_group())
+                })
+            }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(_: &(), _: &mut crate::native_rt::NativeParamReg) {}
+        }
+
+        #[doc(hidden)]
+        #[allow(non_snake_case, clippy::too_many_arguments)]
+        pub trait $fn7<'a, A: 'a, B: 'a, MsgP, R, P0, P1, P2, P3, P4, P5, P6> {
+            type Fut: Future<Output = R> + Send + 'a;
+            fn call_pair_group_async(
+                &mut self,
+                msg: MsgP,
+                a: &'a $($ma)? A,
+                b: &'a $($mb)? B,
+                P0: P0,
+                P1: P1,
+                P2: P2,
+                P3: P3,
+                P4: P4,
+                P5: P5,
+                P6: P6,
+            ) -> Self::Fut;
+        }
+
+        #[allow(non_snake_case, clippy::too_many_arguments)]
+        impl<'a, A: 'a, B: 'a, MsgP, R, F, Fut, P0, P1, P2, P3, P4, P5, P6>
+            $fn7<'a, A, B, MsgP, R, P0, P1, P2, P3, P4, P5, P6> for F
+        where
+            F: FnMut(MsgP, &'a $($ma)? A, &'a $($mb)? B, P0, P1, P2, P3, P4, P5, P6) -> Fut,
+            Fut: Future<Output = R> + Send + 'a,
+        {
+            type Fut = Fut;
+            fn call_pair_group_async(
+                &mut self,
+                msg: MsgP,
+                a: &'a $($ma)? A,
+                b: &'a $($mb)? B,
+                P0: P0,
+                P1: P1,
+                P2: P2,
+                P3: P3,
+                P4: P4,
+                P5: P5,
+                P6: P6,
+            ) -> Fut {
+                (self)(msg, a, b, P0, P1, P2, P3, P4, P5, P6)
+            }
+        }
+
+        // ---- Sync + Async PairLocalGroupHandler for 0 extra params
+        impl<A, B, L, M, MsgP, F, R>
+            PairLocalGroupHandler<A, B, L, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            L: Send + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M>,
+            F: FnMut(MsgP, & $($ma)? A, & $($mb)? B) -> R + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+        {
+            type Params = ();
+            type Wiring = ();
+            type St = ();
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = false;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(_: ()) -> ((), Vec<ParamMeta>) { ((), Vec::new()) }
+            fn is_ready(_: &(), _: &dyn StagedLookup) -> bool { true }
+            fn deliver_bytes(_: &mut (), _: u32, _: u64, _: &[u8]) {}
+            fn reset(_: &mut ()) {}
+            fn run_local(
+                &mut self,
+                state: &mut PairGroupState<A, B>,
+                _local: &GroupLocalState<L>,
+                _: &mut (),
+                input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                let msg = MsgP::extract(input)?;
+                (self)(msg, state.0.$take_a()?, state.1.$take_b()?).finish_group()
+            }
+            fn call_local_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                local: GroupLocalState<L>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let res = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut func, ref mut pst) = *g;
+                    <Self as PairLocalGroupHandler<A, B, L, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B) -> R)>>::run_local(
+                        func, &mut state, &local, pst, input, staged,
+                    )
+                };
+                Box::pin(async move { (state, res) })
+            }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(_: &(), _: &mut crate::native_rt::NativeParamReg) {}
+        }
+
+        #[allow(unused_mut)]
+        impl<A, B, L, M, MsgP, F, R>
+            PairLocalGroupHandler<A, B, L, M, (IsAsync, fn(MsgP, & $($ma)? A, & $($mb)? B) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            L: Send + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M> + Send + 'static,
+            F: for<'a> $fn0<'a, A, B, MsgP, R> + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+        {
+            type Params = ();
+            type Wiring = ();
+            type St = ();
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = true;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(_: ()) -> ((), Vec<ParamMeta>) { ((), Vec::new()) }
+            fn is_ready(_: &(), _: &dyn StagedLookup) -> bool { true }
+            fn deliver_bytes(_: &mut (), _: u32, _: u64, _: &[u8]) {}
+            fn reset(_: &mut ()) {}
+            fn run_local(
+                &mut self,
+                _state: &mut PairGroupState<A, B>,
+                _local: &GroupLocalState<L>,
+                _: &mut (),
+                _input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                Err(HandlerErr::Text("async group handler cannot be invoked synchronously".into()))
+            }
+            fn call_local_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                _local: GroupLocalState<L>,
+                input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let msg = match MsgP::extract(input) {
+                    Ok(m) => m,
+                    Err(e) => return Box::pin(async move { (state, Err(e)) }),
+                };
+                Box::pin(async move {
+                    let res = {
+                        let fut = {
+                            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            match (state.0.$take_a(), state.1.$take_b()) {
+                                (Ok(a), Ok(b)) => g.0.call_pair_group_async(msg, a, b),
+                                (Err(e), _) | (_, Err(e)) => return (state, Err(e)),
+                            }
+                        };
+                        fut.await
+                    };
+                    (state, res.finish_group())
+                })
+            }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(_: &(), _: &mut crate::native_rt::NativeParamReg) {}
+        }
+
+        // ---- Sync + Async PairLocalGroupHandler for 1 extra param `P0`
+        impl<A, B, L, M, MsgP, F, R, P0>
+            PairLocalGroupHandler<A, B, L, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B, P0) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            L: Send + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M>,
+            F: FnMut(MsgP, & $($ma)? A, & $($mb)? B, P0) -> R + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+            P0: Param<Mode = Passive>,
+            P0::LocalTag: GroupFirstTail<P0, L, (), ()>,
+        {
+            type Params = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::Params;
+            type Wiring = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::Wiring;
+            type St = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::FirstSt;
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = false;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>) {
+                let mut metas = Vec::new();
+                let (st0, ()) = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::init_split(w, &mut metas);
+                (st0, metas)
+            }
+            fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool {
+                <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::is_ready_first(st, staged)
+            }
+            fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]) {
+                if dep_idx < <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::FIRST_META_COUNT {
+                    <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::deliver_first(st, dep_idx, ver, bytes);
+                }
+            }
+            fn reset(st: &mut Self::St) {
+                <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::reset_first(st);
+            }
+            fn run_local(
+                &mut self,
+                state: &mut PairGroupState<A, B>,
+                local: &GroupLocalState<L>,
+                st: &mut Self::St,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                let msg = MsgP::extract(input)?;
+                let p0 = {
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _sys_opt = if <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::FIRST_READS_STATE {
+                        funga_stroma_core::system::resolve_sys(funga_stroma_core::seam::current_sys()).ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _rg = _sys_opt.as_ref().map(|s| s.commit_read_guard());
+                    <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::fetch_first(st, local, input, staged)?
+                };
+                (self)(msg, state.0.$take_a()?, state.1.$take_b()?, p0).finish_group()
+            }
+            fn call_local_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                local: GroupLocalState<L>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let res = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut func, ref mut pst) = *g;
+                    <Self as PairLocalGroupHandler<A, B, L, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B, P0) -> R)>>::run_local(
+                        func, &mut state, &local, pst, input, staged,
+                    )
+                };
+                Box::pin(async move { (state, res) })
+            }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg) {
+                <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::register_native_first(st, reg);
+            }
+        }
+
+        #[allow(unused_mut)]
+        impl<A, B, L, M, MsgP, F, R, P0>
+            PairLocalGroupHandler<A, B, L, M, (IsAsync, fn(MsgP, & $($ma)? A, & $($mb)? B, P0) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            L: Send + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M> + Send + 'static,
+            F: for<'a> $fn1<'a, A, B, MsgP, R, P0> + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+            P0: Param<Mode = Passive> + Send + 'static,
+            P0::LocalTag: GroupFirstTail<P0, L, (), ()>,
+        {
+            type Params = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::Params;
+            type Wiring = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::Wiring;
+            type St = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::FirstSt;
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = true;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>) {
+                let mut metas = Vec::new();
+                let (st0, ()) = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::init_split(w, &mut metas);
+                (st0, metas)
+            }
+            fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool {
+                <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::is_ready_first(st, staged)
+            }
+            fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]) {
+                if dep_idx < <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::FIRST_META_COUNT {
+                    <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::deliver_first(st, dep_idx, ver, bytes);
+                }
+            }
+            fn reset(st: &mut Self::St) {
+                <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::reset_first(st);
+            }
+            fn run_local(
+                &mut self,
+                _state: &mut PairGroupState<A, B>,
+                _local: &GroupLocalState<L>,
+                _st: &mut Self::St,
+                _input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                Err(HandlerErr::Text("async group handler cannot be invoked synchronously".into()))
+            }
+            fn call_local_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                local: GroupLocalState<L>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let fetched = (|| -> Result<(MsgP, P0), HandlerErr> {
+                    let msg = MsgP::extract(input)?;
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _sys_opt = if <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::FIRST_READS_STATE {
+                        funga_stroma_core::system::resolve_sys(funga_stroma_core::seam::current_sys()).ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _rg = _sys_opt.as_ref().map(|s| s.commit_read_guard());
+                    let p0 = <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::fetch_first(
+                        &mut g.1, &local, input, staged,
+                    )?;
+                    Ok((msg, p0))
+                })();
+                let (msg, p0) = match fetched {
+                    Ok(v) => v,
+                    Err(e) => return Box::pin(async move { (state, Err(e)) }),
+                };
+                Box::pin(async move {
+                    let res = {
+                        let fut = {
+                            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            match (state.0.$take_a(), state.1.$take_b()) {
+                                (Ok(a), Ok(b)) => g.0.call_pair_group_async(msg, a, b, p0),
+                                (Err(e), _) | (_, Err(e)) => return (state, Err(e)),
+                            }
+                        };
+                        fut.await
+                    };
+                    (state, res.finish_group())
+                })
+            }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg) {
+                <P0::LocalTag as GroupFirstTail<P0, L, (), ()>>::register_native_first(st, reg);
+            }
+        }
+    };
+}
+
+macro_rules! impl_pair_local_group_tail {
+    ([$($ma:tt)?] $take_a:ident $looks_a:literal, [$($mb:tt)?] $take_b:ident $looks_b:literal; $trait_name:ident; $($p:ident),+) => {
+        #[allow(non_snake_case, unused_variables, unused_mut, clippy::too_many_arguments)]
+        impl<A, B, L, M, MsgP, F, R, P0, $($p),+>
+            PairLocalGroupHandler<A, B, L, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B, P0, $($p,)+) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            L: Send + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M>,
+            F: FnMut(MsgP, & $($ma)? A, & $($mb)? B, P0, $($p,)+) -> R + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+            P0: Param<Mode = Passive>,
+            $($p: Param<Mode = Passive>,)+
+            P0::LocalTag: GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>,
+        {
+            type Params = <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::Params;
+            type Wiring = <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::Wiring;
+            type St = (
+                <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::FirstSt,
+                ($($p::State,)+),
+            );
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = false;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>) {
+                let mut metas = Vec::new();
+                let (st0, ($($p,)+)) =
+                    <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::init_split(
+                        w,
+                        &mut metas,
+                    );
+                $(
+                    let $p = $p::init($p, &mut metas);
+                )+
+                ((st0, ($($p,)+)), metas)
+            }
+
+            fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool {
+                if !<P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::is_ready_first(
+                    &st.0, staged,
+                ) {
+                    return false;
+                }
+                let ($($p,)+) = &st.1;
+                true $( && $p::is_ready($p, staged) )+
+            }
+
+            fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]) {
+                let cnt0 =
+                    <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::FIRST_META_COUNT;
+                if dep_idx < cnt0 {
+                    <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::deliver_first(
+                        &mut st.0, dep_idx, ver, bytes,
+                    );
+                    return;
+                }
+                let mut base = cnt0;
+                let ($($p,)+) = &mut st.1;
+                $(
+                    let cnt = $p::META_COUNT;
+                    if dep_idx >= base && dep_idx < base + cnt {
+                        $p::deliver_bytes($p, dep_idx - base, ver, bytes);
+                        return;
+                    }
+                    base += cnt;
+                )+
+                let _ = (base, ver, bytes);
+            }
+
+            fn reset(st: &mut Self::St) {
+                <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::reset_first(
+                    &mut st.0,
+                );
+                let ($($p,)+) = &mut st.1;
+                $( $p::reset($p); )+
+            }
+
+            fn run_local(
+                &mut self,
+                state: &mut PairGroupState<A, B>,
+                local: &GroupLocalState<L>,
+                st: &mut Self::St,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                let msg = MsgP::extract(input)?;
+                let (p0, ($($p,)+)) = {
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _sys_opt = if <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::FIRST_READS_STATE
+                        $(|| <$p as Param>::READS_STATE)+
+                    {
+                        funga_stroma_core::system::resolve_sys(funga_stroma_core::seam::current_sys()).ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _rg = _sys_opt.as_ref().map(|s| s.commit_read_guard());
+                    let p0 =
+                        <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::fetch_first(
+                            &mut st.0, local, input, staged,
+                        )?;
+                    let ($($p,)+) = &mut st.1;
+                    let rest = ($($p::fetch($p, input, staged)?,)+);
+                    (p0, rest)
+                };
+                (self)(msg, state.0.$take_a()?, state.1.$take_b()?, p0, $($p,)+).finish_group()
+            }
+
+            fn call_local_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                local: GroupLocalState<L>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let res = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut func, ref mut pst) = *g;
+                    <Self as PairLocalGroupHandler<A, B, L, M, (IsSync, fn(MsgP, & $($ma)? A, & $($mb)? B, P0, $($p,)+) -> R)>>::run_local(
+                        func, &mut state, &local, pst, input, staged,
+                    )
+                };
+                Box::pin(async move { (state, res) })
+            }
+
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg) {
+                <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::register_native_first(
+                    &st.0, reg,
+                );
+                let ($($p,)+) = &st.1;
+                $( $p::register_native($p, reg); )+
+            }
+        }
+
+        #[allow(non_snake_case, unused_variables, unused_mut, clippy::too_many_arguments)]
+        impl<A, B, L, M, MsgP, F, R, P0, $($p),+>
+            PairLocalGroupHandler<A, B, L, M, (IsAsync, fn(MsgP, & $($ma)? A, & $($mb)? B, P0, $($p,)+) -> R)> for F
+        where
+            A: Send + Sync + 'static,
+            B: Send + Sync + 'static,
+            L: Send + 'static,
+            M: Kind,
+            M::Shape: GroupTriggerShape<M>,
+            MsgP: GroupMsgParam<M> + Send + 'static,
+            F: for<'a> $trait_name<'a, A, B, MsgP, R, P0, $($p),+> + Send + 'static,
+            R: GroupRet<<M::Shape as GroupTriggerShape<M>>::GroupExpectedReply>,
+            P0: Param<Mode = Passive> + Send + 'static,
+            $($p: Param<Mode = Passive> + Send + 'static,)+
+            P0::LocalTag: GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>,
+        {
+            type Params = <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::Params;
+            type Wiring = <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::Wiring;
+            type St = (
+                <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::FirstSt,
+                ($($p::State,)+),
+            );
+            const IS_BATCH: bool = MsgP::IS_BATCH;
+            const IS_OPTIONAL: bool = MsgP::IS_OPTIONAL;
+            const IS_ASYNC: bool = true;
+            const RESULT_REPLY_APP_ERR: bool = R::REPLY_IS_RESULT && R::HAS_APP_ERR;
+            const LOOKS_ONLY_A: bool = $looks_a;
+            const LOOKS_ONLY_B: bool = $looks_b;
+
+            fn init(w: Self::Wiring) -> (Self::St, Vec<ParamMeta>) {
+                let mut metas = Vec::new();
+                let (st0, ($($p,)+)) =
+                    <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::init_split(
+                        w,
+                        &mut metas,
+                    );
+                $(
+                    let $p = $p::init($p, &mut metas);
+                )+
+                ((st0, ($($p,)+)), metas)
+            }
+
+            fn is_ready(st: &Self::St, staged: &dyn StagedLookup) -> bool {
+                if !<P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::is_ready_first(
+                    &st.0, staged,
+                ) {
+                    return false;
+                }
+                let ($($p,)+) = &st.1;
+                true $( && $p::is_ready($p, staged) )+
+            }
+
+            fn deliver_bytes(st: &mut Self::St, dep_idx: u32, ver: u64, bytes: &[u8]) {
+                let cnt0 =
+                    <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::FIRST_META_COUNT;
+                if dep_idx < cnt0 {
+                    <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::deliver_first(
+                        &mut st.0, dep_idx, ver, bytes,
+                    );
+                    return;
+                }
+                let mut base = cnt0;
+                let ($($p,)+) = &mut st.1;
+                $(
+                    let cnt = $p::META_COUNT;
+                    if dep_idx >= base && dep_idx < base + cnt {
+                        $p::deliver_bytes($p, dep_idx - base, ver, bytes);
+                        return;
+                    }
+                    base += cnt;
+                )+
+                let _ = (base, ver, bytes);
+            }
+
+            fn reset(st: &mut Self::St) {
+                <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::reset_first(
+                    &mut st.0,
+                );
+                let ($($p,)+) = &mut st.1;
+                $( $p::reset($p); )+
+            }
+
+            fn run_local(
+                &mut self,
+                _state: &mut PairGroupState<A, B>,
+                _local: &GroupLocalState<L>,
+                _st: &mut Self::St,
+                _input: &mut RunInput,
+                _staged: &dyn StagedLookup,
+            ) -> GroupResult {
+                Err(HandlerErr::Text("async group handler cannot be invoked synchronously".into()))
+            }
+
+            fn call_local_async(
+                shared: Arc<Mutex<(Self, Self::St)>>,
+                mut state: PairGroupState<A, B>,
+                local: GroupLocalState<L>,
+                input: &mut RunInput,
+                staged: &dyn StagedLookup,
+            ) -> PairGroupAsyncFut<A, B> {
+                let fetched = (|| -> Result<(MsgP, P0, ($($p,)+)), HandlerErr> {
+                    let msg = MsgP::extract(input)?;
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _sys_opt = if <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::FIRST_READS_STATE
+                        $(|| <$p as Param>::READS_STATE)+
+                    {
+                        funga_stroma_core::system::resolve_sys(funga_stroma_core::seam::current_sys()).ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+                    let _rg = _sys_opt.as_ref().map(|s| s.commit_read_guard());
+                    let p0 =
+                        <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::fetch_first(
+                            &mut g.1.0, &local, input, staged,
+                        )?;
+                    let ($($p,)+) = &mut g.1.1;
+                    let rest = ($($p::fetch($p, input, staged)?,)+);
+                    Ok((msg, p0, rest))
+                })();
+                let (msg, p0, ($($p,)+)) = match fetched {
+                    Ok(v) => v,
+                    Err(e) => return Box::pin(async move { (state, Err(e)) }),
+                };
+                Box::pin(async move {
+                    let res = {
+                        let fut = {
+                            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            match (state.0.$take_a(), state.1.$take_b()) {
+                                (Ok(a), Ok(b)) => g.0.call_pair_group_async(msg, a, b, p0, $($p),+),
+                                (Err(e), _) | (_, Err(e)) => return (state, Err(e)),
+                            }
+                        };
+                        fut.await
+                    };
+                    (state, res.finish_group())
+                })
+            }
+
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            fn register_native(st: &Self::St, reg: &mut crate::native_rt::NativeParamReg) {
+                <P0::LocalTag as GroupFirstTail<P0, L, ($($p,)+), ($($p::Wiring,)+)>>::register_native_first(
+                    &st.0, reg,
+                );
+                let ($($p,)+) = &st.1;
+                $( $p::register_native($p, reg); )+
+            }
+        }
+    };
+}
+
+macro_rules! impl_pair_group_mode {
+    ([$($ma:tt)?] $take_a:ident $looks_a:literal, [$($mb:tt)?] $take_b:ident $looks_b:literal;
+     $f0:ident $f1:ident $f2:ident $f3:ident $f4:ident $f5:ident $f6:ident $f7:ident) => {
+        impl_pair_group_extra!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f1; P0);
+        impl_pair_group_extra!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f2; P0, P1);
+        impl_pair_group_extra!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f3; P0, P1, P2);
+        impl_pair_group_extra!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f4; P0, P1, P2, P3);
+        impl_pair_group_extra!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f5; P0, P1, P2, P3, P4);
+        impl_pair_group_extra!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f6; P0, P1, P2, P3, P4, P5);
+        impl_pair_group_fixed!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f0 $f1 $f7);
+        impl_pair_local_group_tail!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f2; P1);
+        impl_pair_local_group_tail!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f3; P1, P2);
+        impl_pair_local_group_tail!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f4; P1, P2, P3);
+        impl_pair_local_group_tail!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f5; P1, P2, P3, P4);
+        impl_pair_local_group_tail!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f6; Q1, Q2, Q3, Q4, Q5);
+        impl_pair_local_group_tail!([$($ma)?] $take_a $looks_a, [$($mb)?] $take_b $looks_b; $f7; Q1, Q2, Q3, Q4, Q5, Q6);
+    };
+}
+
+impl_pair_group_mode!([mut] own false, [mut] own false;
+    AsyncPairMM0 AsyncPairMM1 AsyncPairMM2 AsyncPairMM3 AsyncPairMM4 AsyncPairMM5 AsyncPairMM6 AsyncPairMM7);
+impl_pair_group_mode!([mut] own false, [] look true;
+    AsyncPairMR0 AsyncPairMR1 AsyncPairMR2 AsyncPairMR3 AsyncPairMR4 AsyncPairMR5 AsyncPairMR6 AsyncPairMR7);
+impl_pair_group_mode!([] look true, [mut] own false;
+    AsyncPairRM0 AsyncPairRM1 AsyncPairRM2 AsyncPairRM3 AsyncPairRM4 AsyncPairRM5 AsyncPairRM6 AsyncPairRM7);
+impl_pair_group_mode!([] look true, [] look true;
+    AsyncPairRR0 AsyncPairRR1 AsyncPairRR2 AsyncPairRR3 AsyncPairRR4 AsyncPairRR5 AsyncPairRR6 AsyncPairRR7);

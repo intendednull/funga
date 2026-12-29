@@ -338,16 +338,42 @@ pub(crate) mod imp {
         }
     }
 
+    fn answer_if_gone<R: Send + 'static>(
+        res: Result<HandedOn<R>, HandlerErr>,
+        on_gone: &mut Option<crate::params::OnGone<R>>,
+    ) -> Result<HandedOn<R>, HandlerErr> {
+        match res {
+            Err(HandlerErr::Call(CallError::Gone(_))) => match on_gone.take() {
+                Some(fallback) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(fallback)) {
+                    Ok(val) => Ok(HandedOn::answer(val)),
+                    Err(e) => Err(HandlerErr::Call(CallError::Crashed(
+                        funga_stroma_core::func::runner::panic_msg(&e),
+                    ))),
+                },
+                None => res,
+            },
+            other => other,
+        }
+    }
+
     /// [`To::hand_on`].
     pub(crate) fn hand_on_slot<M: RequestKind + Codec>(
         id: HandleId,
         msg: M,
-        asker: Asker<M::Reply>,
+        mut asker: Asker<M::Reply>,
     ) -> Result<HandedOn<M::Reply>, HandlerErr>
     where
         M::Reply: Codec,
     {
-        let (sys, r) = resolve_req_follow::<M>(id)?;
+        if funga_stroma_core::seam::current_txn(id.sys).is_none() {
+            return Err(HandlerErr::Text(
+                "a request can only be handed on by its handler, while it runs".into(),
+            ));
+        }
+        let (sys, r) = match resolve_req_follow::<M>(id) {
+            Ok(v) => v,
+            Err(e) => return answer_if_gone(Err(e.into()), &mut asker.on_gone),
+        };
         let fam = {
             let core = r.core();
             sys.lookup_family_scoped(&core.kind, &core.family_ns)
@@ -361,12 +387,20 @@ pub(crate) mod imp {
         id: FamilyHandleId,
         key: M::Key,
         msg: M,
-        asker: Asker<M::Reply>,
+        mut asker: Asker<M::Reply>,
     ) -> Result<HandedOn<M::Reply>, HandlerErr>
     where
         M::Reply: Codec,
     {
-        let (sys, fam) = funga_stroma_core::system::resolve_family_handle(id)?;
+        if funga_stroma_core::seam::current_txn(id.sys).is_none() {
+            return Err(HandlerErr::Text(
+                "a request can only be handed on by its handler, while it runs".into(),
+            ));
+        }
+        let (sys, fam) = match funga_stroma_core::system::resolve_family_handle(id) {
+            Ok(v) => v,
+            Err(e) => return answer_if_gone(Err(e.into()), &mut asker.on_gone),
+        };
         let kb = key.encode_key();
         let there = sys.lookup_ns(&fam.kind, &fam.ns, &kb);
         let txn = funga_stroma_core::seam::current_txn(sys.sys_key());
@@ -375,11 +409,16 @@ pub(crate) mod imp {
         sys.check_current_perm_at(&fam.kind, &kb, there.as_deref(), "call")?;
         sys.make_way(&fam.kind, &fam, &kb, &staged);
         // Asked before the slot is imported by name, which would make one for any key.
-        may_hand_on(&sys, &fam.kind, fam.id, &kb, &|| {
+        if let Err(e) = may_hand_on(&sys, &fam.kind, fam.id, &kb, &|| {
             sys.lookup_ns(&fam.kind, &fam.ns, &kb).is_some_and(|c| !c.is_unserved())
-        })?;
+        }) {
+            return answer_if_gone(Err(e.into()), &mut asker.on_gone);
+        }
         let core = sys.import_request_core::<M>(&fam.ns, key).map_err(CallError::Failed)?;
-        let r = resolve_req_follow::<M>(sys.handle_id(&core))?.1;
+        let r = match resolve_req_follow::<M>(sys.handle_id(&core)) {
+            Ok((_, r)) => r,
+            Err(e) => return answer_if_gone(Err(e.into()), &mut asker.on_gone),
+        };
         hand_on::<M>(&sys, r, fam.id, msg, asker, false)
     }
 
@@ -397,7 +436,7 @@ pub(crate) mod imp {
         r: ResolvedReq<M>,
         fam: u64,
         msg: M,
-        asker: Asker<M::Reply>,
+        mut asker: Asker<M::Reply>,
         may_decline: bool,
     ) -> Result<HandedOn<M::Reply>, HandlerErr>
     where
@@ -412,9 +451,11 @@ pub(crate) mod imp {
         };
         sys.check_current_perm_slot(&core, "call")?;
         if let Some(e) = sys.call_target_error(&core, funga_stroma_core::seam::current_actor()) {
-            return Err(e.into());
+            return answer_if_gone(Err(e.into()), &mut asker.on_gone);
         }
-        may_hand_on(sys, &core.kind, fam, &core.key, &|| !core.is_unserved())?;
+        if let Err(e) = may_hand_on(sys, &core.kind, fam, &core.key, &|| !core.is_unserved()) {
+            return answer_if_gone(Err(e.into()), &mut asker.on_gone);
+        }
         refuse_circle(&core, &asker)?;
 
         let cell = Arc::new(funga_stroma_core::chan::request::HandingCell::<M::Reply>::new(None));
@@ -458,10 +499,10 @@ pub(crate) mod imp {
         match staged {
             Ok(commit) => {
                 txn.lock().stage_send_at(core, from.sender_id, 0, commit);
-                Ok(HandedOn(crate::params::Handed::On(cell, asker.ask)))
+                Ok(HandedOn(crate::params::Handed::On(cell, asker.ask, asker.on_gone)))
             }
             Err(CallError::Full) if may_decline => Err(from.decline(sys, &core, room, true)),
-            Err(e) => Err(e.into()),
+            Err(e) => answer_if_gone(Err(e.into()), &mut asker.on_gone),
         }
     }
 

@@ -631,6 +631,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-group-pair"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
+name = "test-group-pair-dup"
+version = "0.0.0"
+dependencies = [
+ "funga-stroma",
+]
+
+[[package]]
 name = "test-group-service"
 version = "0.0.0"
 dependencies = [

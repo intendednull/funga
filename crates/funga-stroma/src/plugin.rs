@@ -1,7 +1,8 @@
 //! `Plugin`, `Setup`, `GroupBuilder`, `KeyedPlugins`, and `SetupError`.
 use crate::codec::{Codec, EventKind, IntoKey, Key, Kind, RequestKind, ShapeTag, StateData, StateKind};
 use crate::handler::{
-    GroupAsyncFut, GroupHandler, GroupResult, GroupState, GroupTrigger, Handler, IntoWiring, LocalGroupHandler,
+    BoxFuture, GroupHandler, GroupResult, GroupState, GroupTrigger, Handler, IntoWiring, LocalGroupHandler,
+    PairGroupHandler, PairGroupState, PairLocalGroupHandler,
 };
 use crate::handles::{
     ActorRef, Emit, EventRead, Exportable, Face, FamilyRead, FamilySlot, GrantedInstancesHandle, LogRead, LogSlot,
@@ -81,14 +82,14 @@ impl EntryRet for Result<(), SetupError> {
 
 type GroupIsReadyFn = Box<dyn Fn(&dyn StagedLookup) -> bool + Send>;
 type GroupDeliverFn = Box<dyn FnMut(u32, u64, &[u8]) + Send>;
-pub(crate) type GroupSyncRunFn<S> =
-    Box<dyn FnMut(&mut GroupState<S>, &mut RunInput, &dyn StagedLookup) -> GroupResult + Send>;
-pub(crate) type GroupAsyncRunFn<S> =
-    Box<dyn FnMut(GroupState<S>, &mut RunInput, &dyn StagedLookup) -> GroupAsyncFut<S> + Send>;
+pub(crate) type GroupSyncRunFn<St> =
+    Box<dyn FnMut(&mut St, &mut RunInput, &dyn StagedLookup) -> GroupResult + Send>;
+pub(crate) type GroupAsyncRunFn<St> =
+    Box<dyn FnMut(St, &mut RunInput, &dyn StagedLookup) -> BoxFuture<'static, (St, GroupResult)> + Send>;
 
-/// Type-erased handler group member stored in `GroupBuilder<S>` / `LocalGroupBuilder<S, L>` before spawning.
+/// Type-erased handler group member stored in `GroupBuilder` / `PairGroupBuilder` before spawning.
 #[allow(dead_code)]
-pub(crate) struct ErasedGroupMember<S: Send + Sync + 'static> {
+pub(crate) struct ErasedGroupMember<St: Send + 'static, Looks: Copy + Send + Sync + 'static = bool> {
     pub kind: &'static str,
     pub msg_slot_id: u64,
     pub trigger_intern: u32,
@@ -99,8 +100,8 @@ pub(crate) struct ErasedGroupMember<S: Send + Sync + 'static> {
     pub is_batch: bool,
     pub is_optional: bool,
     pub is_async: bool,
-    /// It takes `&S`.
-    pub looks_only: bool,
+    /// Borrow-only flags (`bool` for one state, `(bool, bool)` for two states).
+    pub looks_only: Looks,
     pub extra_metas: Vec<ParamMeta>,
     /// Targets this handler may decline its input on while they are full (`.declines_on(&target)`).
     pub declines_on: Vec<u64>,
@@ -111,8 +112,8 @@ pub(crate) struct ErasedGroupMember<S: Send + Sync + 'static> {
     pub is_ready: GroupIsReadyFn,
     pub deliver_bytes: GroupDeliverFn,
     pub reset: Box<dyn FnMut() + Send>,
-    pub run: GroupSyncRunFn<S>,
-    pub run_async: GroupAsyncRunFn<S>,
+    pub run: GroupSyncRunFn<St>,
+    pub run_async: GroupAsyncRunFn<St>,
 }
 
 /// Declares that everything the wrapped plugin starts may compute for long without awaiting.
@@ -898,15 +899,65 @@ impl Setup {
         }
     }
 
-    /// Start a handler group owning host state `slot` (state already holds its initial value from declaration).
-    pub fn group<S: StateKind + Codec + StateData>(&mut self, slot: StateSlot<S>) -> GroupBuilder<'_, S> {
-        GroupBuilder {
-            setup: Some(self),
-            slot,
-            members: Vec::new(),
-            extra_send_targets: Vec::new(),
-            spawned: false,
-        }
+    /// Start a handler group owning one host state `StateSlot<S>` or a pair `(StateSlot<A>, StateSlot<B>)`
+    /// (states already hold their initial values from declaration).
+    ///
+    /// A two-state group commits changes to both states together in one turn, preserves both across
+    /// handler crashes and restarts, and lets each handler borrow either state read-only (`&A` / `&B`)
+    /// so hot paths skip copying and never wake watchers of the untouched state. Pair a public state
+    /// with `s.private_state(...)` to keep private bookkeeping beside public facts.
+    ///
+    /// ```
+    /// use funga_stroma::{In, Key, Message, Plugin, Read, Reply, Runtime, Setup, SetupError, State, To};
+    ///
+    /// #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+    /// #[state(name = "pair_doc/Public@1", key = ())]
+    /// struct Public { count: u64 }
+    ///
+    /// #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+    /// #[state(name = "pair_doc/Private@1", key = ())]
+    /// struct Private { next_id: u64 }
+    ///
+    /// #[derive(Debug, Clone, Message)]
+    /// #[message(name = "pair_doc/Add@1", key = (), reply = u64)]
+    /// struct Add;
+    ///
+    /// #[derive(Debug, Clone, Message)]
+    /// #[message(name = "pair_doc/Peek@1", key = (), reply = (u64, u64))]
+    /// struct Peek;
+    ///
+    /// fn on_add(_: In<Add>, pub_st: &mut Public, priv_st: &mut Private) -> Reply<u64> {
+    ///     priv_st.next_id += 1;
+    ///     pub_st.count += 1;
+    ///     Reply(priv_st.next_id)
+    /// }
+    ///
+    /// fn on_peek(_: In<Peek>, pub_st: &Public, priv_st: &Private) -> Reply<(u64, u64)> {
+    ///     Reply((pub_st.count, priv_st.next_id))
+    /// }
+    ///
+    /// struct Demo;
+    /// impl Plugin for Demo {
+    ///     type Face = (To<Add>, To<Peek>, Read<Public>);
+    ///     fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+    ///         let public = s.state::<Public>(());
+    ///         let private = s.private_state::<Private>(());
+    ///         let add = s.message::<Add>(());
+    ///         let peek = s.message::<Peek>(());
+    ///         s.group((public, private)).on(add, on_add).on(peek, on_peek);
+    ///         Ok((add, peek, public.read_only()))
+    ///     }
+    /// }
+    ///
+    /// let rt = Runtime::stepped(1);
+    /// let (_h, (add, peek, public)) = rt.add(Demo, ())?;
+    /// assert_eq!(rt.block_on(add.ask(Add))??, 1);
+    /// assert_eq!(rt.block_on(peek.ask(Peek))??, (1, 1));
+    /// assert_eq!(public.get()?, Some(Public { count: 1 }));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn group<G: GroupSlots>(&mut self, slots: G) -> G::Builder<'_> {
+        slots.build_group(self)
     }
 
     /// Pass every message of `from` on to `to`, as `map` makes it (`None`: it ends here). Nothing is lost and
@@ -1211,7 +1262,53 @@ impl Setup {
     }
 }
 
-// GroupBuilder<'a, S> & LocalGroupBuilder<'a, S, L>
+// GroupBuilder<'a, S>, LocalGroupBuilder<'a, S, L>, PairGroupBuilder<'a, A, B>, PairLocalGroupBuilder<'a, A, B, L>
+
+mod sealed {
+    pub trait Sealed {}
+    impl<S: crate::codec::StateKind> Sealed for crate::handles::StateSlot<S> {}
+    impl<A: crate::codec::StateKind, B: crate::codec::StateKind> Sealed
+        for (crate::handles::StateSlot<A>, crate::handles::StateSlot<B>)
+    {
+    }
+}
+
+/// State slot argument accepted by [`Setup::group`]: either one `StateSlot<S>` or a pair
+/// `(StateSlot<A>, StateSlot<B>)`.
+#[diagnostic::on_unimplemented(
+    message = "`Setup::group` accepts one `StateSlot<S>` or a pair `(StateSlot<A>, StateSlot<B>)`",
+    label = "expected `StateSlot<S>` or `(StateSlot<A>, StateSlot<B>)`"
+)]
+pub trait GroupSlots: sealed::Sealed {
+    type Builder<'a>;
+    fn build_group(self, setup: &mut Setup) -> Self::Builder<'_>;
+}
+
+impl<S: StateKind + Codec + StateData> GroupSlots for StateSlot<S> {
+    type Builder<'a> = GroupBuilder<'a, S>;
+    fn build_group(self, setup: &mut Setup) -> GroupBuilder<'_, S> {
+        GroupBuilder {
+            setup: Some(setup),
+            slot: self,
+            members: Vec::new(),
+            extra_send_targets: Vec::new(),
+            spawned: false,
+        }
+    }
+}
+
+impl<A: StateKind + Codec + StateData, B: StateKind + Codec + StateData> GroupSlots for (StateSlot<A>, StateSlot<B>) {
+    type Builder<'a> = PairGroupBuilder<'a, A, B>;
+    fn build_group(self, setup: &mut Setup) -> PairGroupBuilder<'_, A, B> {
+        PairGroupBuilder {
+            setup: Some(setup),
+            slots: self,
+            members: Vec::new(),
+            extra_send_targets: Vec::new(),
+            spawned: false,
+        }
+    }
+}
 
 /// Builder for a handler group whose state is the host-owned slot.
 ///
@@ -1224,7 +1321,7 @@ impl Setup {
 pub struct GroupBuilder<'a, S: StateKind + Codec> {
     setup: Option<&'a mut Setup>,
     slot: StateSlot<S>,
-    members: Vec<ErasedGroupMember<S>>,
+    members: Vec<ErasedGroupMember<GroupState<S>>>,
     extra_send_targets: Vec<(u64, u32)>,
     spawned: bool,
 }
@@ -1520,7 +1617,7 @@ pub struct LocalGroupBuilder<'a, S: StateKind + Codec, L: Send + 'static> {
     setup: Option<&'a mut Setup>,
     slot: StateSlot<S>,
     local: GroupLocalState<L>,
-    members: Vec<ErasedGroupMember<S>>,
+    members: Vec<ErasedGroupMember<GroupState<S>>>,
     extra_send_targets: Vec<(u64, u32)>,
     spawned: bool,
 }
@@ -1741,6 +1838,486 @@ impl<'a, S: StateKind + Codec, L: Send + 'static> LocalGroupBuilder<'a, S, L> {
 }
 
 impl<S: StateKind + Codec, L: Send + 'static> Drop for LocalGroupBuilder<'_, S, L> {
+    fn drop(&mut self) {
+        if !self.spawned {
+            let _ = self.spawn_now();
+        }
+    }
+}
+
+/// Builder for a handler group owning two host-owned state slots (`s.group((a, b))`).
+///
+/// Both states change in the same commit, both survive handler crashes and restarts, and handlers
+/// may borrow either state read-only (`&A` / `&B`) to avoid copying or waking watchers of that
+/// slot. Passing the same slot twice fails setup with a [`SetupError`].
+pub struct PairGroupBuilder<'a, A: StateKind + Codec, B: StateKind + Codec> {
+    setup: Option<&'a mut Setup>,
+    slots: (StateSlot<A>, StateSlot<B>),
+    members: Vec<ErasedGroupMember<PairGroupState<A, B>, (bool, bool)>>,
+    extra_send_targets: Vec<(u64, u32)>,
+    spawned: bool,
+}
+
+impl<'a, A: StateKind + Codec, B: StateKind + Codec> PairGroupBuilder<'a, A, B> {
+    /// Declare an additional synchronous `To<M>` send target shared by handlers in this group.
+    pub fn declare_send_target<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
+    where
+        M::Reply: Codec,
+    {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        self.extra_send_targets.push((target.slot_id(), 0));
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        self.extra_send_targets.push((target.raw, target.intern));
+        self
+    }
+
+    /// Attach one group-scoped `Local<L>` value initialized via `Default::default()`.
+    pub fn local_default<L: Default + Send + 'static>(self) -> PairLocalGroupBuilder<'a, A, B, L> {
+        self.local_with(L::default)
+    }
+
+    /// Attach one group-scoped `Local<L>` value initialized via factory `make`.
+    pub fn local_with<L: Send + 'static>(
+        mut self,
+        make: impl Fn() -> L + Send + 'static,
+    ) -> PairLocalGroupBuilder<'a, A, B, L> {
+        self.spawned = true;
+        let members = std::mem::take(&mut self.members);
+        let extra_send_targets = std::mem::take(&mut self.extra_send_targets);
+        let slots = self.slots;
+        let setup = self.setup.take();
+        PairLocalGroupBuilder {
+            setup,
+            slots,
+            local: GroupLocalState::new(Box::new(make)),
+            members,
+            extra_send_targets,
+            spawned: false,
+        }
+    }
+
+    /// Attach one group-scoped `Local<L>` value initialized from a clonable seed `value`.
+    pub fn local<L: Clone + Send + 'static>(self, value: L) -> PairLocalGroupBuilder<'a, A, B, L> {
+        self.local_with(move || value.clone())
+    }
+
+    /// Register a sync or async handler taking `(In<K> | Batch<K> | Watch<K>, &A | &mut A, &B | &mut B)`.
+    pub fn on<T, Marker, WM, F>(self, trigger: T, f: F) -> Self
+    where
+        T: GroupTrigger,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairGroupHandler<A, B, T::Kind, Marker>,
+        (): IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        self.on_with(trigger, f, ())
+    }
+
+    /// Register a sync or async handler with extra passive parameters.
+    pub fn on_with<T, Marker, W, WM, F>(mut self, trigger: T, f: F, extra: W) -> Self
+    where
+        T: GroupTrigger,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairGroupHandler<A, B, T::Kind, Marker>,
+        W: IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        if F::RESULT_REPLY_APP_ERR {
+            if let Some(setup) = self.setup.as_mut() {
+                setup.errors.push(SetupError::new(
+                    T::Kind::NAME,
+                    "group handler whose message reply is `Result<T, E>` returns an outer application error (`Result<Reply<Result<T, E>>, String/&str>`)",
+                    "return `Reply<Result<T, E>>` (or `Result<Reply<Result<T, E>>, CallError>` for transport errors) so application failures stay in the reply",
+                ));
+            }
+            return self;
+        }
+        let msg_slot_id = trigger.trigger_slot_id();
+        let trigger_intern = trigger.trigger_intern();
+        let window_id = trigger.trigger_window_id();
+        let pattern_id = trigger.trigger_pattern_id();
+        let (st, extra_metas) = F::init(extra.into_wiring());
+
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        let native_mb = trigger.into_native_group_source(if T::IS_STATE || window_id != 0 {
+            F::IS_OPTIONAL
+        } else {
+            F::IS_BATCH
+        });
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new((f, st)));
+        let s1 = shared.clone();
+        let s2 = shared.clone();
+        let s3 = shared.clone();
+        let s4 = shared.clone();
+        let s_async = shared.clone();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        let s5 = shared.clone();
+
+        self.members.push(ErasedGroupMember {
+            kind: T::Kind::NAME,
+            msg_slot_id,
+            trigger_intern,
+            window_id,
+            pattern_id,
+            is_event: T::IS_EVENT,
+            is_state: T::IS_STATE,
+            is_batch: F::IS_BATCH,
+            is_optional: F::IS_OPTIONAL,
+            is_async: F::IS_ASYNC,
+            looks_only: (F::LOOKS_ONLY_A, F::LOOKS_ONLY_B),
+            extra_metas,
+            declines_on: Vec::new(),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            native_reg: Box::new(move |reg| {
+                let g = s5.lock().unwrap_or_else(|e| e.into_inner());
+                F::register_native(&g.1, reg);
+            }),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            native_mb,
+            is_ready: Box::new(move |staged| {
+                let g = s1.lock().unwrap_or_else(|e| e.into_inner());
+                F::is_ready(&g.1, staged)
+            }),
+            deliver_bytes: Box::new(move |idx, ver, bytes| {
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                F::deliver_bytes(&mut g.1, idx, ver, bytes);
+            }),
+            reset: Box::new(move || {
+                let mut g = s3.lock().unwrap_or_else(|e| e.into_inner());
+                F::reset(&mut g.1);
+            }),
+            run: Box::new(move |state, input, staged| {
+                let mut g = s4.lock().unwrap_or_else(|e| e.into_inner());
+                let (ref mut func, ref mut pst) = *g;
+                func.run(state, pst, input, staged)
+            }),
+            run_async: Box::new(move |state, input, staged| F::call_async(s_async.clone(), state, input, staged)),
+        });
+        self
+    }
+
+    /// See [`GroupBuilder::declines_on`].
+    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
+    where
+        M::Reply: Codec,
+    {
+        const FIX: &str = "write `.on_with(msg, handler, ..).declines_on(&target)` for a handler taking `In<M>`";
+        let slot = target.slot_id();
+        let why = match self.members.last_mut() {
+            _ if cfg!(all(target_arch = "wasm32", not(feature = "host"))) => Some((
+                "a module (WASM guest) handler cannot decline yet; only native plugin handlers can",
+                "keep what did not fit in state and retry it from a named timer, or move the relay into a native plugin",
+            )),
+            None => Some((
+                "`declines_on` comes after the `.on`/`.on_with` of the handler that declines",
+                FIX,
+            )),
+            Some(m) if m.is_event || m.is_state || m.is_batch || m.window_id != 0 || m.pattern_id != 0 => Some((
+                "only a message handler (`In<M>`) can decline; a `Batch`, event, state, window or pattern handler cannot",
+                FIX,
+            )),
+            Some(m) => {
+                if !m.declines_on.contains(&slot) {
+                    m.declines_on.push(slot);
+                }
+                None
+            }
+        };
+        if let (Some((why, fix)), Some(setup)) = (why, self.setup.as_mut()) {
+            setup.errors.push(SetupError::new(M::NAME, why, fix));
+        }
+        self
+    }
+
+    /// Register an optional-state handler (`OptWatch<K>`) in this group.
+    pub fn on_opt_state<T, Marker, WM, F>(self, trigger: T, f: F) -> Self
+    where
+        T: GroupTrigger,
+        T::Kind: StateKind,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairGroupHandler<A, B, T::Kind, Marker>,
+        (): IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        self.on_opt_state_with(trigger, f, ())
+    }
+
+    /// Register an optional-state handler (`OptWatch<K>`) with extra passive parameters.
+    pub fn on_opt_state_with<T, Marker, W, WM, F>(mut self, trigger: T, f: F, extra: W) -> Self
+    where
+        T: GroupTrigger,
+        T::Kind: StateKind,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairGroupHandler<A, B, T::Kind, Marker>,
+        W: IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        if !F::IS_OPTIONAL {
+            if let Some(setup) = self.setup.as_mut() {
+                setup.errors.push(SetupError::new(
+                    T::Kind::NAME,
+                    "`on_opt_state` requires an `OptWatch<S>` handler parameter (got plain `Watch<S>`)",
+                    "change the first handler parameter from `Watch<S>` to `OptWatch<S>`",
+                ));
+            }
+            return self;
+        }
+        self.on_with(trigger, f, extra)
+    }
+
+    fn spawn_now(&mut self) -> ActorRef {
+        self.spawned = true;
+        let members = std::mem::take(&mut self.members);
+        let extra_send_targets = std::mem::take(&mut self.extra_send_targets);
+        let slots = self.slots;
+        let Some(setup) = self.setup.as_mut() else {
+            return ActorRef { id: 0, pass_node: None };
+        };
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            setup
+                .imp
+                .spawn_pair_group(slots, members, extra_send_targets, None, &mut setup.errors)
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            setup
+                .imp
+                .spawn_pair_group(slots, members, extra_send_targets, None, &mut setup.errors)
+        }
+    }
+
+    /// Explicitly finish building this group and return its [`ActorRef`] (e.g. for `s.chain(...)`).
+    pub fn finish(mut self) -> ActorRef {
+        self.spawn_now()
+    }
+}
+
+impl<A: StateKind + Codec, B: StateKind + Codec> Drop for PairGroupBuilder<'_, A, B> {
+    fn drop(&mut self) {
+        if !self.spawned {
+            let _ = self.spawn_now();
+        }
+    }
+}
+
+/// Two-state handler group builder carrying one group-scoped `Local<L>`.
+pub struct PairLocalGroupBuilder<'a, A: StateKind + Codec, B: StateKind + Codec, L: Send + 'static> {
+    setup: Option<&'a mut Setup>,
+    slots: (StateSlot<A>, StateSlot<B>),
+    local: GroupLocalState<L>,
+    members: Vec<ErasedGroupMember<PairGroupState<A, B>, (bool, bool)>>,
+    extra_send_targets: Vec<(u64, u32)>,
+    spawned: bool,
+}
+
+impl<'a, A: StateKind + Codec, B: StateKind + Codec, L: Send + 'static> PairLocalGroupBuilder<'a, A, B, L> {
+    /// Declare an additional synchronous `To<M>` send target shared by handlers in this group.
+    pub fn declare_send_target<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
+    where
+        M::Reply: Codec,
+    {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        self.extra_send_targets.push((target.slot_id(), 0));
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        self.extra_send_targets.push((target.raw, target.intern));
+        self
+    }
+
+    /// Register a sync or async handler taking `(In<K> | Batch<K> | Watch<K>, &A | &mut A, &B | &mut B, Local<L>)`
+    /// or omitting `Local<L>`.
+    pub fn on<T, Marker, WM, F>(self, trigger: T, f: F) -> Self
+    where
+        T: GroupTrigger,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairLocalGroupHandler<A, B, L, T::Kind, Marker>,
+        (): IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        self.on_with(trigger, f, ())
+    }
+
+    /// Register a sync or async handler with extra passive parameters (and optional `Local<L>`).
+    pub fn on_with<T, Marker, W, WM, F>(mut self, trigger: T, f: F, extra: W) -> Self
+    where
+        T: GroupTrigger,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairLocalGroupHandler<A, B, L, T::Kind, Marker>,
+        W: IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        if F::RESULT_REPLY_APP_ERR {
+            if let Some(setup) = self.setup.as_mut() {
+                setup.errors.push(SetupError::new(
+                    T::Kind::NAME,
+                    "group handler whose message reply is `Result<T, E>` returns an outer application error (`Result<Reply<Result<T, E>>, String/&str>`)",
+                    "return `Reply<Result<T, E>>` (or `Result<Reply<Result<T, E>>, CallError>` for transport errors) so application failures stay in the reply",
+                ));
+            }
+            return self;
+        }
+        let msg_slot_id = trigger.trigger_slot_id();
+        let trigger_intern = trigger.trigger_intern();
+        let window_id = trigger.trigger_window_id();
+        let pattern_id = trigger.trigger_pattern_id();
+        let (st, extra_metas) = F::init(extra.into_wiring());
+
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        let native_mb = trigger.into_native_group_source(if T::IS_STATE || window_id != 0 {
+            F::IS_OPTIONAL
+        } else {
+            F::IS_BATCH
+        });
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new((f, st)));
+        let s1 = shared.clone();
+        let s2 = shared.clone();
+        let s3 = shared.clone();
+        let s4 = shared.clone();
+        let s_async = shared.clone();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        let s5 = shared.clone();
+        let loc_sync = self.local.clone();
+        let loc_async = self.local.clone();
+
+        self.members.push(ErasedGroupMember {
+            kind: T::Kind::NAME,
+            msg_slot_id,
+            trigger_intern,
+            window_id,
+            pattern_id,
+            is_event: T::IS_EVENT,
+            is_state: T::IS_STATE,
+            is_batch: F::IS_BATCH,
+            is_optional: F::IS_OPTIONAL,
+            is_async: F::IS_ASYNC,
+            looks_only: (F::LOOKS_ONLY_A, F::LOOKS_ONLY_B),
+            extra_metas,
+            declines_on: Vec::new(),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            native_reg: Box::new(move |reg| {
+                let g = s5.lock().unwrap_or_else(|e| e.into_inner());
+                F::register_native(&g.1, reg);
+            }),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            native_mb,
+            is_ready: Box::new(move |staged| {
+                let g = s1.lock().unwrap_or_else(|e| e.into_inner());
+                F::is_ready(&g.1, staged)
+            }),
+            deliver_bytes: Box::new(move |idx, ver, bytes| {
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                F::deliver_bytes(&mut g.1, idx, ver, bytes);
+            }),
+            reset: Box::new(move || {
+                let mut g = s3.lock().unwrap_or_else(|e| e.into_inner());
+                F::reset(&mut g.1);
+            }),
+            run: Box::new(move |state, input, staged| {
+                let mut g = s4.lock().unwrap_or_else(|e| e.into_inner());
+                let (ref mut func, ref mut pst) = *g;
+                func.run_local(state, &loc_sync, pst, input, staged)
+            }),
+            run_async: Box::new(move |state, input, staged| {
+                F::call_local_async(s_async.clone(), state, loc_async.clone(), input, staged)
+            }),
+        });
+        self
+    }
+
+    /// See [`GroupBuilder::declines_on`].
+    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
+    where
+        M::Reply: Codec,
+    {
+        const FIX: &str = "write `.on_with(msg, handler, ..).declines_on(&target)` for a handler taking `In<M>`";
+        let slot = target.slot_id();
+        let why = match self.members.last_mut() {
+            _ if cfg!(all(target_arch = "wasm32", not(feature = "host"))) => Some((
+                "a module (WASM guest) handler cannot decline yet; only native plugin handlers can",
+                "keep what did not fit in state and retry it from a named timer, or move the relay into a native plugin",
+            )),
+            None => Some((
+                "`declines_on` comes after the `.on`/`.on_with` of the handler that declines",
+                FIX,
+            )),
+            Some(m) if m.is_event || m.is_state || m.is_batch || m.window_id != 0 || m.pattern_id != 0 => Some((
+                "only a message handler (`In<M>`) can decline; a `Batch`, event, state, window or pattern handler cannot",
+                FIX,
+            )),
+            Some(m) => {
+                if !m.declines_on.contains(&slot) {
+                    m.declines_on.push(slot);
+                }
+                None
+            }
+        };
+        if let (Some((why, fix)), Some(setup)) = (why, self.setup.as_mut()) {
+            setup.errors.push(SetupError::new(M::NAME, why, fix));
+        }
+        self
+    }
+
+    /// Register an optional-state handler (`OptWatch<K>`) in this local-state group.
+    pub fn on_opt_state<T, Marker, WM, F>(self, trigger: T, f: F) -> Self
+    where
+        T: GroupTrigger,
+        T::Kind: StateKind,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairLocalGroupHandler<A, B, L, T::Kind, Marker>,
+        (): IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        self.on_opt_state_with(trigger, f, ())
+    }
+
+    /// Register an optional-state handler (`OptWatch<K>`) with extra passive parameters.
+    pub fn on_opt_state_with<T, Marker, W, WM, F>(mut self, trigger: T, f: F, extra: W) -> Self
+    where
+        T: GroupTrigger,
+        T::Kind: StateKind,
+        <T::Kind as Kind>::Shape: GroupTriggerShape<T::Kind>,
+        F: PairLocalGroupHandler<A, B, L, T::Kind, Marker>,
+        W: IntoWiring<F::Params, F::Wiring, WM>,
+    {
+        if !F::IS_OPTIONAL {
+            if let Some(setup) = self.setup.as_mut() {
+                setup.errors.push(SetupError::new(
+                    T::Kind::NAME,
+                    "`on_opt_state` requires an `OptWatch<S>` handler parameter (got plain `Watch<S>`)",
+                    "change the first handler parameter from `Watch<S>` to `OptWatch<S>`",
+                ));
+            }
+            return self;
+        }
+        self.on_with(trigger, f, extra)
+    }
+
+    fn spawn_now(&mut self) -> ActorRef {
+        self.spawned = true;
+        let members = std::mem::take(&mut self.members);
+        let extra_send_targets = std::mem::take(&mut self.extra_send_targets);
+        let slots = self.slots;
+        let loc = self.local.clone();
+        let local_reset: Box<dyn Fn() + Send + Sync> = Box::new(move || loc.reset());
+        let Some(setup) = self.setup.as_mut() else {
+            return ActorRef { id: 0, pass_node: None };
+        };
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            setup
+                .imp
+                .spawn_pair_group(slots, members, extra_send_targets, Some(local_reset), &mut setup.errors)
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            setup
+                .imp
+                .spawn_pair_group(slots, members, extra_send_targets, Some(local_reset), &mut setup.errors)
+        }
+    }
+
+    /// Explicitly finish building this group and return its [`ActorRef`] (e.g. for `s.chain(...)`).
+    pub fn finish(mut self) -> ActorRef {
+        self.spawn_now()
+    }
+}
+
+impl<A: StateKind + Codec, B: StateKind + Codec, L: Send + 'static> Drop for PairLocalGroupBuilder<'_, A, B, L> {
     fn drop(&mut self) {
         if !self.spawned {
             let _ = self.spawn_now();

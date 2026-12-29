@@ -308,6 +308,8 @@ where
             sender_actor: self.sender_actor,
             #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
             ask: self.ask,
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            on_gone: None,
             _r: PhantomData,
         };
         (self.inner, asker)
@@ -345,6 +347,9 @@ impl Ask {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+pub(crate) type OnGone<R> = Box<dyn FnOnce() -> R + Send + 'static>;
+
 /// The one who waits for an answer of type `R` ([`In::into_parts`]). Giving it to `hand_on` gives the duty to
 /// answer to another actor. It cannot be copied, so one request goes to one member. It is only a token: the
 /// runtime keeps the reply itself while the handler runs, so losing this loses nothing, and what the
@@ -357,14 +362,71 @@ pub struct Asker<R> {
     pub(crate) sender_actor: u64,
     #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
     pub(crate) ask: Ask,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+    pub(crate) on_gone: Option<OnGone<R>>,
     pub(crate) _r: PhantomData<fn() -> R>,
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
 impl<R> Asker<R> {
     /// See [`In::is_wanted`].
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
     pub fn is_wanted(&self) -> bool {
         self.ask.is_wanted()
+    }
+
+    /// Answer with `fallback()` instead of [`CallError::Gone`] if the target of `hand_on` does not
+    /// exist, never mounts, or is removed before answering.
+    ///
+    /// Every other outcome (an answer, `Full`, `Deadline`, `Failed`, `Crashed`, `Refused`) passes
+    /// through unchanged and drops `fallback` unused. If the routing handler rolls back, `fallback`
+    /// is dropped unused. If `fallback` panics, the asker receives `CallError::Crashed` and the
+    /// settling thread is unaffected. Calling `if_gone` again replaces an earlier fallback.
+    ///
+    /// ```
+    /// use funga_stroma::{HandedOn, HandlerErr, In, Key, Message, Plugin, Runtime, Setup, SetupError, To, ToFamily};
+    ///
+    /// #[derive(Debug, Clone, Message)]
+    /// #[message(name = "if_gone_doc/Ask@1", key = (), reply = Result<u32, String>)]
+    /// struct Ask(String);
+    ///
+    /// #[derive(Debug, Clone, Message)]
+    /// #[message(name = "if_gone_doc/Work@1", key = String, reply = Result<u32, String>)]
+    /// struct Work;
+    ///
+    /// fn route(m: In<Ask>, workers: ToFamily<Work>) -> Result<HandedOn<Result<u32, String>>, HandlerErr> {
+    ///     let (Ask(name), asker) = m.into_parts();
+    ///     let closed = name.clone();
+    ///     let asker = asker.if_gone(move || Err(format!("{closed} is closed")));
+    ///     workers.hand_on(name, Work, asker)
+    /// }
+    ///
+    /// struct Desk;
+    /// impl Plugin for Desk {
+    ///     type Face = To<Ask>;
+    ///     fn build(self, _: Key, s: &mut Setup) -> Result<To<Ask>, SetupError> {
+    ///         let ask = s.message::<Ask>(());
+    ///         let workers = s.to_family::<Work>();
+    ///         s.actor(route, (ask, workers));
+    ///         Ok(ask)
+    ///     }
+    /// }
+    ///
+    /// let rt = Runtime::stepped(1);
+    /// let (_h, ask) = rt.add(Desk, ())?;
+    /// assert_eq!(rt.block_on(ask.ask(Ask("missing".into())))??, Err("missing is closed".into()));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[allow(unused_mut)]
+    pub fn if_gone(mut self, fallback: impl FnOnce() -> R + Send + 'static) -> Self {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            self.on_gone = Some(Box::new(fallback));
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            let _ = fallback;
+        }
+        self
     }
 }
 
@@ -377,7 +439,11 @@ pub struct HandedOn<R>(pub(crate) Handed<R>);
 pub(crate) enum Handed<R> {
     Answer(R),
     #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
-    On(Arc<funga_stroma_core::chan::request::HandingCell<R>>, Ask),
+    On(
+        Arc<funga_stroma_core::chan::request::HandingCell<R>>,
+        Ask,
+        Option<OnGone<R>>,
+    ),
 }
 
 impl<R> HandedOn<R> {
@@ -404,7 +470,12 @@ impl<R: Codec + Send + 'static> Handed<R> {
         match self {
             Handed::Answer(v) => Box::new(v),
             #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
-            Handed::On(cell, ask) => Box::new(HandedOnMark(cell, ask)),
+            Handed::On(cell, ask, None) => Box::new(HandedOnMark(cell, ask)),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+            Handed::On(cell, ask, Some(on_gone)) => Box::new(HandedOnMark(
+                Arc::new(crate::native_rt::HandTargetWithGone::new(cell, on_gone)),
+                ask,
+            )),
         }
     }
 }

@@ -23,6 +23,8 @@ pub enum Fault {
     Commit(Duration),
     /// Fail a native handler at return and roll back its transaction.
     Fail,
+    /// Crash a native handler at return: roll back its transaction, reset its `Local`s, and answer `Crashed`.
+    Panic,
     /// Keep new family children on their way to being mounted.
     Mount(Duration),
     StoreDelay(Duration),
