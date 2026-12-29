@@ -1147,12 +1147,8 @@ impl<S: StateKind + Codec> NativeGroupHost for SingleGroupHost<S> {
 }
 
 struct PairGroupHost<A: StateKind + Codec, B: StateKind + Codec> {
-    out_a: NativeOutSlot,
-    res_a: crate::handles::imp::ResolvedState<A>,
-    core_a: Arc<SlotCore>,
-    out_b: NativeOutSlot,
-    res_b: crate::handles::imp::ResolvedState<B>,
-    core_b: Arc<SlotCore>,
+    a: SingleGroupHost<A>,
+    b: SingleGroupHost<B>,
 }
 
 impl<A: StateKind + Codec, B: StateKind + Codec> NativeGroupHost for PairGroupHost<A, B> {
@@ -1160,42 +1156,16 @@ impl<A: StateKind + Codec, B: StateKind + Codec> NativeGroupHost for PairGroupHo
     type Looks = (bool, bool);
 
     async fn wait_ready(&self, stopw: &mut funga_stroma_core::notify::FlagWait) -> bool {
-        let notify_a = self.res_a.notifier();
-        let notify_b = self.res_b.notifier();
-        let mut la = notify_a.listener_from(0);
-        let mut lb = notify_b.listener_from(0);
-        while self.res_a.meta().is_none() || self.res_b.meta().is_none() {
-            let wait_both = std::pin::pin!(std::future::poll_fn(|cx| {
-                if self.res_a.meta().is_none() && la.poll_changed(cx).is_ready() {
-                    return Poll::Ready(());
-                }
-                if self.res_b.meta().is_none() && lb.poll_changed(cx).is_ready() {
-                    return Poll::Ready(());
-                }
-                Poll::Pending
-            }));
-            match (Select2 {
-                a: &mut *stopw,
-                b: wait_both,
-            })
-            .await
-            {
-                Either::Left(()) => return false,
-                Either::Right(()) => {}
-            }
-        }
-        true
+        self.a.wait_ready(stopw).await && self.b.wait_ready(stopw).await
     }
 
     fn set_ready(&self) {
-        self.core_a.set_status(Status::Ready);
-        self.core_b.set_status(Status::Ready);
+        self.a.set_ready();
+        self.b.set_ready();
     }
 
     fn load(&self, looks: (bool, bool)) -> Option<PairGroupState<A, B>> {
-        let a = load_one_state(&self.res_a, looks.0)?;
-        let b = load_one_state(&self.res_b, looks.1)?;
-        Some((a, b))
+        Some((self.a.load(looks.0)?, self.b.load(looks.1)?))
     }
 
     fn commit(
@@ -1228,62 +1198,32 @@ impl<A: StateKind + Codec, B: StateKind + Codec> NativeGroupHost for PairGroupHo
                 if let Some(p) = pass {
                     p.commit_pass_pair_with_txn(
                         actor_id,
-                        self.core_a.id,
+                        self.a.state_core.id,
                         arc_a,
-                        &self.out_a.is_equal,
-                        &self.out_a.stage_arc,
-                        self.core_b.id,
+                        &self.a.state_out.is_equal,
+                        &self.a.state_out.stage_arc,
+                        self.b.state_core.id,
                         arc_b,
-                        &self.out_b.is_equal,
-                        &self.out_b.stage_arc,
+                        &self.b.state_out.is_equal,
+                        &self.b.state_out.stage_arc,
                         committed,
                     );
                     return;
                 }
                 {
                     let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-                    (self.out_a.stage_arc)(sys, &mut committed, arc_a);
-                    (self.out_b.stage_arc)(sys, &mut committed, arc_b);
+                    (self.a.state_out.stage_arc)(sys, &mut committed, arc_a);
+                    (self.b.state_out.stage_arc)(sys, &mut committed, arc_b);
                 }
                 sys.commit_txn(committed);
             }
             (Some(a), None) => {
-                let arc_a: Arc<dyn Any + Send + Sync> = Arc::new(Arc::new(a));
-                if let Some(p) = pass {
-                    p.commit_pass_with_txn(
-                        actor_id,
-                        self.core_a.id,
-                        arc_a,
-                        &self.out_a.is_equal,
-                        &self.out_a.stage_arc,
-                        committed,
-                    );
-                    return;
-                }
-                {
-                    let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-                    (self.out_a.stage_arc)(sys, &mut committed, arc_a);
-                }
-                sys.commit_txn(committed);
+                self.a
+                    .commit(sys, actor_id, pass, Some(GroupState::Own(a)), true, false, committed);
             }
             (None, Some(b)) => {
-                let arc_b: Arc<dyn Any + Send + Sync> = Arc::new(Arc::new(b));
-                if let Some(p) = pass {
-                    p.commit_pass_with_txn(
-                        actor_id,
-                        self.core_b.id,
-                        arc_b,
-                        &self.out_b.is_equal,
-                        &self.out_b.stage_arc,
-                        committed,
-                    );
-                    return;
-                }
-                {
-                    let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-                    (self.out_b.stage_arc)(sys, &mut committed, arc_b);
-                }
-                sys.commit_txn(committed);
+                self.b
+                    .commit(sys, actor_id, pass, Some(GroupState::Own(b)), true, false, committed);
             }
             (None, None) => {
                 if !committed.is_empty() {
@@ -6694,6 +6634,65 @@ impl NativeSetupInner {
         })
     }
 
+    fn prepare_group_slot<S: StateKind + Codec>(
+        &self,
+        slot: StateSlot<S>,
+        actor_id: u64,
+    ) -> Result<(SingleGroupHost<S>, bool), SetupError> {
+        let state_out = slot.into_native_out();
+        if let Some(e) = &state_out.gone_err {
+            return Err(SetupError::new(
+                S::NAME,
+                e.to_string(),
+                "ensure the state slot is still live and belongs to this runtime when registering its handler group",
+            ));
+        }
+        let (_, state_res) = slot.resolve_any().map_err(|e| {
+            SetupError::new(
+                S::NAME,
+                e.to_string(),
+                "ensure the state slot is still live when registering its handler group",
+            )
+        })?;
+        let state_core = state_res.core().clone();
+        self.sys.claim(&state_core, actor_id).map_err(|e| {
+            SetupError::new(
+                state_core.label(),
+                e,
+                "a state slot can be owned by only one handler group",
+            )
+        })?;
+        let has_staged_init = funga_stroma_core::seam::current_txn(self.sys.sys_key())
+            .is_some_and(|t| t.lock().has_staged_state(state_core.id));
+        let ready = state_res.meta().is_some() || has_staged_init;
+        state_core.set_status(if ready { Status::Ready } else { Status::Starting });
+        Ok((
+            SingleGroupHost {
+                state_out,
+                state_res,
+                state_core,
+            },
+            ready,
+        ))
+    }
+
+    fn fail_group_actor(
+        &self,
+        rec: &Arc<funga_stroma_core::system::ActorRec>,
+        err: SetupError,
+        errors: &mut Vec<SetupError>,
+    ) -> ActorRef {
+        let msg = err.why.clone();
+        errors.push(err);
+        rec.set_ending(funga_stroma_core::ActorEnding::NeverStarted(msg));
+        self.sys.actor_finished(rec, None);
+        self.sys.reclaim_actor(rec);
+        ActorRef {
+            id: rec.id,
+            pass_node: None,
+        }
+    }
+
     // Spawn handler group (host-owned state, single serialized order over messages & events, group-scoped Local).
     pub(crate) fn spawn_group<S: StateKind + Codec>(
         &mut self,
@@ -6713,79 +6712,21 @@ impl NativeSetupInner {
             };
         }
 
-        let state_out = slot.into_native_out();
-        if let Some(e) = &state_out.gone_err {
-            let msg = e.to_string();
-            errors.push(SetupError::new(
-                S::NAME,
-                msg.clone(),
-                "ensure the state slot is still live and belongs to this runtime when registering its handler group",
-            ));
-            rec.set_ending(funga_stroma_core::ActorEnding::NeverStarted(msg));
-            self.sys.actor_finished(&rec, None);
-            self.sys.reclaim_actor(&rec);
-            return ActorRef {
-                id: actor_id,
-                pass_node: None,
-            };
-        }
-        let (_, state_res) = match slot.resolve_any() {
+        let (host, initially_ready) = match self.prepare_group_slot(slot, actor_id) {
             Ok(v) => v,
-            Err(e) => {
-                let msg = e.to_string();
-                errors.push(SetupError::new(
-                    S::NAME,
-                    msg.clone(),
-                    "ensure the state slot is still live when registering its handler group",
-                ));
-                rec.set_ending(funga_stroma_core::ActorEnding::NeverStarted(msg));
-                self.sys.actor_finished(&rec, None);
-                self.sys.reclaim_actor(&rec);
-                return ActorRef {
-                    id: actor_id,
-                    pass_node: None,
-                };
-            }
+            Err(err) => return self.fail_group_actor(&rec, err, errors),
         };
-        let state_core = state_res.core().clone();
-        if let Err(e) = self.sys.claim(&state_core, actor_id) {
-            errors.push(SetupError::new(
-                state_core.label(),
-                e.clone(),
-                "a state slot can be owned by only one handler group",
-            ));
-            rec.set_ending(funga_stroma_core::ActorEnding::NeverStarted(e));
-            self.sys.actor_finished(&rec, None);
-            self.sys.reclaim_actor(&rec);
-            return ActorRef {
-                id: actor_id,
-                pass_node: None,
-            };
-        }
-        let has_staged_init = funga_stroma_core::seam::current_txn(self.sys.sys_key())
-            .is_some_and(|t| t.lock().has_staged_state(state_core.id));
-        let initially_ready = state_res.meta().is_some() || has_staged_init;
-        state_core.set_status(if initially_ready {
-            Status::Ready
-        } else {
-            Status::Starting
-        });
-        rec.produces.lock().push(state_core.clone());
+        rec.produces.lock().push(host.state_core.clone());
 
         let pass_node = if self.pass_mode == PassMode::Enabled {
             let nid = self.pass.alloc_node_id();
-            self.pass.register_producer_only(nid, state_core.id);
+            self.pass.register_producer_only(nid, host.state_core.id);
             self.pass_nodes.push(nid);
             Some(nid)
         } else {
             None
         };
 
-        let host = SingleGroupHost {
-            state_out,
-            state_res,
-            state_core,
-        };
         self.spawn_group_common(
             rec,
             host,
@@ -6819,129 +6760,51 @@ impl NativeSetupInner {
             };
         }
 
-        let fail_pair = |this: &Self, errors: &mut Vec<SetupError>, kind: String, msg: String, fix: &str| {
-            errors.push(SetupError::new(kind, msg.clone(), fix));
-            rec.set_ending(funga_stroma_core::ActorEnding::NeverStarted(msg));
-            this.sys.actor_finished(&rec, None);
-            this.sys.reclaim_actor(&rec);
-            ActorRef {
-                id: actor_id,
-                pass_node: None,
-            }
-        };
-
-        let out_a = slot_a.into_native_out();
-        if let Some(e) = &out_a.gone_err {
-            return fail_pair(
-                self,
-                errors,
-                A::NAME.into(),
-                e.to_string(),
-                "ensure the state slot is still live and belongs to this runtime when registering its handler group",
-            );
-        }
-        let out_b = slot_b.into_native_out();
-        if let Some(e) = &out_b.gone_err {
-            return fail_pair(
-                self,
-                errors,
-                B::NAME.into(),
-                e.to_string(),
-                "ensure the state slot is still live and belongs to this runtime when registering its handler group",
-            );
-        }
-        let (_, res_a) = match slot_a.resolve_any() {
+        let (a, a_ready) = match self.prepare_group_slot(slot_a, actor_id) {
             Ok(v) => v,
-            Err(e) => {
-                return fail_pair(
-                    self,
-                    errors,
-                    A::NAME.into(),
-                    e.to_string(),
-                    "ensure the state slot is still live when registering its handler group",
-                );
-            }
+            Err(err) => return self.fail_group_actor(&rec, err, errors),
         };
-        let (_, res_b) = match slot_b.resolve_any() {
+        // Reject passing the same slot twice with a dedicated message before `claim` reports
+        // a generic duplicate-owner error.
+        if slot_b.resolve_any().is_ok_and(|(_, r)| r.core().id == a.state_core.id) {
+            self.sys.release(&a.state_core, actor_id);
+            return self.fail_group_actor(
+                &rec,
+                SetupError::new(
+                    a.state_core.label(),
+                    "a group cannot own the same state slot twice",
+                    "pass two distinct state slots to `s.group((a, b))`, or use `s.group(a)` for one state",
+                ),
+                errors,
+            );
+        }
+        let (b, b_ready) = match self.prepare_group_slot(slot_b, actor_id) {
             Ok(v) => v,
-            Err(e) => {
-                return fail_pair(
-                    self,
-                    errors,
-                    B::NAME.into(),
-                    e.to_string(),
-                    "ensure the state slot is still live when registering its handler group",
-                );
+            Err(err) => {
+                self.sys.release(&a.state_core, actor_id);
+                return self.fail_group_actor(&rec, err, errors);
             }
         };
-        let core_a = res_a.core().clone();
-        let core_b = res_b.core().clone();
-        if core_a.id == core_b.id {
-            return fail_pair(
-                self,
-                errors,
-                core_a.label(),
-                "a group cannot own the same state slot twice".into(),
-                "pass two distinct state slots to `s.group((a, b))`, or use `s.group(a)` for one state",
-            );
-        }
-        if let Err(e) = self.sys.claim(&core_a, actor_id) {
-            return fail_pair(
-                self,
-                errors,
-                core_a.label(),
-                e,
-                "a state slot can be owned by only one handler group",
-            );
-        }
-        if let Err(e) = self.sys.claim(&core_b, actor_id) {
-            self.sys.release(&core_a, actor_id);
-            return fail_pair(
-                self,
-                errors,
-                core_b.label(),
-                e,
-                "a state slot can be owned by only one handler group",
-            );
-        }
-        let cur_txn = funga_stroma_core::seam::current_txn(self.sys.sys_key());
-        let a_ready = res_a.meta().is_some()
-            || cur_txn
-                .as_ref()
-                .is_some_and(|t| t.lock().has_staged_state(core_a.id));
-        let b_ready = res_b.meta().is_some()
-            || cur_txn
-                .as_ref()
-                .is_some_and(|t| t.lock().has_staged_state(core_b.id));
         let initially_ready = a_ready && b_ready;
-        core_a.set_status(if a_ready { Status::Ready } else { Status::Starting });
-        core_b.set_status(if b_ready { Status::Ready } else { Status::Starting });
         {
             let mut prod = rec.produces.lock();
-            prod.push(core_a.clone());
-            prod.push(core_b.clone());
+            prod.push(a.state_core.clone());
+            prod.push(b.state_core.clone());
         }
 
         let pass_node = if self.pass_mode == PassMode::Enabled {
             let nid = self.pass.alloc_node_id();
-            self.pass.register_producer_only_pair(nid, core_a.id, core_b.id);
+            self.pass
+                .register_producer_only_pair(nid, a.state_core.id, b.state_core.id);
             self.pass_nodes.push(nid);
             Some(nid)
         } else {
             None
         };
 
-        let host = PairGroupHost {
-            out_a,
-            res_a,
-            core_a,
-            out_b,
-            res_b,
-            core_b,
-        };
         self.spawn_group_common(
             rec,
-            host,
+            PairGroupHost { a, b },
             initially_ready,
             pass_node,
             members,

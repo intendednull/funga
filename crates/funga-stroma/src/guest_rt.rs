@@ -3385,13 +3385,15 @@ struct GroupQueuedItem {
 
 struct ExtraStateOuts(Vec<(u64, Vec<u8>)>);
 
+type AsyncFinisher<W> = Box<dyn FnOnce(W, bool, Vec<u8>) -> RetOutcome + Send>;
+
 trait GuestGroupHost: 'static {
     type Working: Send + 'static;
     type Looks: Copy + Send + Sync + 'static;
 
     fn load(&self) -> Result<Option<Self::Working>, CallError>;
     fn publish_sync(&self, working: &Self::Working, looks: Self::Looks, pass_enabled: bool) -> Result<(), CallError>;
-    fn make_async_finisher(&self, looks: Self::Looks) -> Box<dyn FnOnce(Self::Working, bool, Vec<u8>) -> RetOutcome + Send>;
+    fn make_async_finisher(&self, looks: Self::Looks) -> AsyncFinisher<Self::Working>;
     fn single_out_handle(&self) -> Option<u64>;
 }
 
@@ -3415,7 +3417,7 @@ impl<S: StateKind + Codec> GuestGroupHost for SingleGuestHost<S> {
         Ok(())
     }
 
-    fn make_async_finisher(&self, looks: bool) -> Box<dyn FnOnce(GroupState<S>, bool, Vec<u8>) -> RetOutcome + Send> {
+    fn make_async_finisher(&self, looks: bool) -> AsyncFinisher<GroupState<S>> {
         Box::new(move |new_state, should_pub, reply_bytes| RetOutcome::Ok {
             state_out: match new_state {
                 GroupState::Own(new_state) if should_pub && !looks => {
@@ -3495,10 +3497,7 @@ impl<A: StateKind + Codec, B: StateKind + Codec> GuestGroupHost for PairGuestHos
         Ok(())
     }
 
-    fn make_async_finisher(
-        &self,
-        looks: (bool, bool),
-    ) -> Box<dyn FnOnce(PairGroupState<A, B>, bool, Vec<u8>) -> RetOutcome + Send> {
+    fn make_async_finisher(&self, looks: (bool, bool)) -> AsyncFinisher<PairGroupState<A, B>> {
         let ha = self.handle_a;
         let hb = self.handle_b;
         Box::new(move |new_state, should_pub, reply_bytes| {
