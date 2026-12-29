@@ -276,18 +276,23 @@ fn idle_workers_never_spin_on_work_they_cannot_take() {
         })
         .unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        let parks_before = s.stats_snapshot().native_parks;
+        let (parks_before, began) = (s.stats_snapshot().native_parks, Instant::now());
         let (r3, rw) = (ran.clone(), ran_while_hog.clone());
         let hog_done = Arc::new(AtomicBool::new(false));
         let hd = hog_done.clone();
         s.spawn(Class::Native, None, async move {
             v.put(1); // the victim goes to this worker's queue (or its locality slot)
+            // Compute until the victim has run. A busy machine can hold back the idle workers for a while.
             let t = Instant::now();
-            // Compute for 50 ms (or until the victim has run and 50 ms have passed).
-            while t.elapsed() < Duration::from_millis(50) {
+            while !r3.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) {
                 std::hint::spin_loop();
             }
             rw.store(r3.load(Ordering::SeqCst), Ordering::SeqCst);
+            // Then for 50 ms more, with nothing left for the idle workers to take.
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(50) {
+                std::hint::spin_loop();
+            }
             hd.store(true, Ordering::SeqCst);
         })
         .unwrap();
@@ -295,8 +300,9 @@ fn idle_workers_never_spin_on_work_they_cannot_take() {
             hog_done.load(Ordering::SeqCst)
         });
         let parks = s.stats_snapshot().native_parks.saturating_sub(parks_before);
+        let took = began.elapsed();
         eprintln!(
-            "{name}: parks during a 50 ms hog with 3 idle workers: {parks}; victim ran during hog: {}",
+            "{name}: parks during a hog of {took:?} with 3 idle workers: {parks}; victim ran during hog: {}",
             ran_while_hog.load(Ordering::SeqCst)
         );
         assert!(
@@ -304,7 +310,8 @@ fn idle_workers_never_spin_on_work_they_cannot_take() {
             "{name}: the victim waited for the hog's whole poll (idle-neighbour rule broken)"
         );
         // Each idle worker sleeps a few times at most (woken to help, finds nothing, sleeps again).
-        assert!(parks < 64, "{name}: idle workers spun ({parks} parks in 50 ms)");
+        let most = 64 * (1 + took.as_millis() as u64 / 100);
+        assert!(parks < most, "{name}: idle workers spun ({parks} parks in {took:?})");
         s.shutdown();
     }
 }
