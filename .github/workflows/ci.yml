@@ -29,8 +29,8 @@ jobs:
       - run: checks/private.sh
       - run: checks/layers.sh
       - run: checks/shared-state.sh --self-test
-      - name: Shared state and discarded sends (warning only for now; does not fail CI)
-        run: checks/shared-state.sh --warn
+      - name: Shared state and discarded sends
+        run: checks/shared-state.sh
       - run: node crates/funga-mycena/browser/verify-browsers.mjs --unit
 
   check:
