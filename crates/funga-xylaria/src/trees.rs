@@ -15,6 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The children of one owner that are being started, run or are being ended.
+///
+/// Kept outside the Stroma runtime because OS process-tree termination takes up to `grace` on
+/// blocking threads and can outlive both the supervising task and the runtime itself after drop.
 #[derive(Clone, Default)]
 pub struct Trees(Arc<(Mutex<Count>, Condvar)>);
 

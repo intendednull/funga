@@ -11,7 +11,7 @@ if [[ -z "${STROMA_MODULES:-}" ]]; then
         --target wasm32-unknown-unknown -p example-make-call
 fi
 tests=(cargo test --locked --features faults -p funga-stroma -p module-tests -p funga-armillaria -p funga-xylaria -p chat-relay
-       --test faults --test hand_on_limits --test windows --test both_ways --test transport --test process)
+       --test faults --test hand_on_limits --test windows --test both_ways --test transport --test process --test review_walk)
 "${tests[@]}" --no-run
 for ((round=1; round<=${STROMA_ROUNDS:-1}; round++)); do
     timeout "${SWEEP_LIMIT:-115}" "${tests[@]}" --no-fail-fast -- fault_sweep

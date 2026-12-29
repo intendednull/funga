@@ -15,12 +15,16 @@ mod unix_main {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    /// Shared between the Stroma `PtyEvent` actor and the outer benchmark thread so the host can
+    /// timestamp echo arrival with `Instant::now()` right inside the actor without crossing another
+    /// runtime hop.
     struct PingState {
         buf: Vec<u8>,
         ready: bool,
         pending_len: usize,
+        failed: Option<String>,
         // outside the runtime: benchmark thread timestamps echo arrival without another runtime hop
-        done_tx: Option<async_channel::Sender<Instant>>,
+        done_tx: Option<async_channel::Sender<Result<Instant, String>>>,
     }
 
     struct BenchOwner {
@@ -44,27 +48,48 @@ mod unix_main {
         state: Config<Arc<Mutex<PingState>>>,
     ) {
         let ev = m.into_inner();
-        if let PtyOutput::Output(bytes) = ev.what {
-            let now = Instant::now();
-            let mut st = state.lock().unwrap();
-            st.buf.extend_from_slice(&bytes);
-            if !st.ready {
-                if st.buf.windows(5).any(|w| w == b"READY") {
-                    st.ready = true;
+        match ev.what {
+            PtyOutput::Output(bytes) => {
+                let now = Instant::now();
+                let mut st = state.lock().unwrap();
+                st.buf.extend_from_slice(&bytes);
+                if !st.ready {
+                    if st.buf.windows(5).any(|w| w == b"READY") {
+                        st.ready = true;
+                        st.buf.clear();
+                        if let Some(tx) = st.done_tx.take() {
+                            // may be lost: one-shot capacity-1 benchmark channel taken once; fails only if the runner exited
+                            let _ = tx.try_send(Ok(now));
+                        }
+                    }
+                } else if st.pending_len > 0 && st.buf.len() >= st.pending_len {
                     st.buf.clear();
+                    st.pending_len = 0;
                     if let Some(tx) = st.done_tx.take() {
                         // may be lost: one-shot capacity-1 benchmark channel taken once; fails only if the runner exited
-                        let _ = tx.try_send(now);
+                        let _ = tx.try_send(Ok(now));
                     }
                 }
-            } else if st.pending_len > 0 && st.buf.len() >= st.pending_len {
-                st.buf.clear();
-                st.pending_len = 0;
+            }
+            PtyOutput::SpawnFailed(why) => {
+                let msg = format!("pty child could not be started: {why}");
+                let mut st = state.lock().unwrap();
+                st.failed = Some(msg.clone());
                 if let Some(tx) = st.done_tx.take() {
                     // may be lost: one-shot capacity-1 benchmark channel taken once; fails only if the runner exited
-                    let _ = tx.try_send(now);
+                    let _ = tx.try_send(Err(msg));
                 }
             }
+            PtyOutput::Exited(exit) => {
+                let msg = format!("pty child exited early ({exit:?})");
+                let mut st = state.lock().unwrap();
+                st.failed = Some(msg.clone());
+                if let Some(tx) = st.done_tx.take() {
+                    // may be lost: one-shot capacity-1 benchmark channel taken once; fails only if the runner exited
+                    let _ = tx.try_send(Err(msg));
+                }
+            }
+            PtyOutput::Started { .. } => {}
         }
     }
 
@@ -84,7 +109,7 @@ mod unix_main {
         samples: usize,
         idle_gap: Duration,
         label: &str,
-    ) {
+    ) -> Result<(), String> {
         let mut latencies = Vec::with_capacity(samples);
         let total = warmup + samples;
         let payload = b"X".to_vec();
@@ -97,6 +122,9 @@ mod unix_main {
             let (tx, rx) = async_channel::bounded(1);
             {
                 let mut st = state.lock().unwrap();
+                if let Some(err) = &st.failed {
+                    return Err(err.clone());
+                }
                 st.buf.clear();
                 st.pending_len = payload.len();
                 st.done_tx = Some(tx);
@@ -106,16 +134,23 @@ mod unix_main {
             let t0 = Instant::now();
             let t1 = rt
                 .block_on(async move {
-                    let res = write
+                    match write
                         .ask(Write {
                             name: "cat".into(),
                             bytes,
                         })
-                        .await;
-                    assert_eq!(res, Ok(Ok(())));
-                    rx.recv().await.expect("pong")
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(format!("pty write refused: {e}")),
+                        Err(e) => return Err(format!("pty write call failed: {e}")),
+                    }
+                    match rx.recv().await {
+                        Ok(res) => res,
+                        Err(_) => Err("pty event channel closed before reply".into()),
+                    }
                 })
-                .expect("round trip");
+                .map_err(|e| format!("runtime failed during round trip: {e:?}"))??;
             if i >= warmup {
                 latencies.push(t1.saturating_duration_since(t0));
             }
@@ -136,9 +171,10 @@ mod unix_main {
             p99.as_secs_f64() * 1000.0,
             max.as_secs_f64() * 1000.0,
         );
+        Ok(())
     }
 
-    pub(super) fn run() {
+    pub(super) fn run() -> Result<(), String> {
         let rt = Runtime::builder().native_workers(2).build();
         // outside the runtime: one-shot benchmark startup channel to the outer timing loop
         let (ready_tx, ready_rx) = async_channel::bounded(1);
@@ -147,42 +183,64 @@ mod unix_main {
             buf: Vec::new(),
             ready: false,
             pending_len: 0,
+            failed: None,
             done_tx: Some(ready_tx),
         }));
-        let (_handle, face) = rt.add(BenchOwner { state: state.clone() }, "bench").expect("bench");
+        let (_handle, face) = rt
+            .add(BenchOwner { state: state.clone() }, "bench")
+            .map_err(|e| format!("failed to add bench plugin: {e}"))?;
 
-        let spec = PtySpec {
-            argv: vec![
+        let custom_argv: Vec<String> = std::env::args().skip(1).collect();
+        let argv = if custom_argv.is_empty() {
+            vec![
                 "sh".into(),
                 "-c".into(),
                 "stty raw -echo && printf READY && exec cat".into(),
-            ],
+            ]
+        } else {
+            custom_argv
+        };
+        let spec = PtySpec {
+            argv,
             ..PtySpec::default()
         };
         let spawn = face.spawn;
-        rt.block_on(async move {
-            assert_eq!(
-                spawn
+        let ready = rt
+            .block_on(async move {
+                match spawn
                     .ask(Spawn {
                         name: "cat".into(),
-                        spec
+                        spec,
                     })
-                    .await,
-                Ok(Ok(()))
-            );
-            ready_rx.recv().await.expect("READY");
-        })
-        .expect("spawn cat");
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(format!("pty spawn refused: {e}")),
+                    Err(e) => return Err(format!("pty spawn call failed: {e}")),
+                }
+                match ready_rx.recv().await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err("pty event channel closed before READY".into()),
+                }
+            })
+            .map_err(|e| format!("runtime failed waiting for READY: {e:?}"))?;
 
-        run_series(&rt, &face, &state, 50, 1000, Duration::ZERO, "back-to-back");
-        run_series(&rt, &face, &state, 20, 300, Duration::from_millis(2), "idle-spaced-2ms");
+        let res = ready
+            .and_then(|()| run_series(&rt, &face, &state, 50, 1000, Duration::ZERO, "back-to-back"))
+            .and_then(|()| run_series(&rt, &face, &state, 20, 300, Duration::from_millis(2), "idle-spaced-2ms"));
 
         let kill = face.kill;
+        // Best-effort cleanup before exit; child may have already exited on error.
         let _ = rt.block_on(async move { kill.ask(Kill { name: "cat".into() }).await });
+        res
     }
 }
 
 #[cfg(unix)]
 fn main() {
-    unix_main::run();
+    if let Err(err) = unix_main::run() {
+        eprintln!("pty_latency: {err}");
+        std::process::exit(1);
+    }
 }
