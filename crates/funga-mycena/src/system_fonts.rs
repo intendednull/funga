@@ -569,6 +569,7 @@ mod tests {
     use super::*;
     use crate::font::{FontMeasurer, TextMeasurer};
 
+    #[cfg(target_os = "linux")]
     const MANY_USER_FONTS: usize = 512;
 
     #[test]
@@ -588,12 +589,14 @@ mod tests {
     }
 
     /// A folder of its own, with these files as links to or copies of real fonts.
+    #[cfg(target_os = "linux")]
     fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mycena-f3-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mycena-fonts-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+    #[cfg(target_os = "linux")] // fontconfig finds the real fonts for it
     fn real(pattern: &str) -> Vec<u8> {
         fc_match_bytes(pattern).expect("DejaVu for the test")
     }
@@ -603,6 +606,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")] // fontconfig finds the real fonts for it
     fn many_fonts_of_the_user_do_not_hide_those_of_the_system() {
         let (user, system) = (folder("user"), folder("system"));
         let mono = real("DejaVu Sans Mono");
@@ -616,6 +620,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")] // fontconfig finds the real fonts for it
     fn a_font_without_letters_is_not_the_sans() {
         let dir = folder("symbols");
         // The fixture has no letters. Its tables say "monospaced"; those of a font of symbols don't.
@@ -637,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")] // fontconfig finds the real fonts for it
     fn a_damaged_font_is_passed_over() {
         let (broken, good) = (folder("broken"), folder("good"));
         let sans = real("DejaVu Sans");
@@ -670,11 +676,27 @@ mod tests {
         assert!(letters(&bundle));
     }
 
-    /// What a person may type into the first field of a first window.
+    /// Whether this computer has a font for that language. Only fontconfig can be asked; macOS has them all.
+    fn has_font_for(language: &str) -> bool {
+        let list = || {
+            std::process::Command::new("fc-list")
+                .arg(format!(":lang={language}"))
+                .output()
+        };
+        cfg!(target_os = "macos") || list().is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+    }
+
+    /// What a person may type into the first field of a first window, as far as this computer has fonts for it.
     #[test]
     fn a_window_has_other_scripts_and_emoji() {
         let m = FontMeasurer::from_bundle(&load_system_fonts().unwrap()).unwrap();
-        let missing = m.missing_glyphs("日本한🙂", crate::FontWeight::Regular, crate::FontFamily::Sans);
-        assert!(missing.is_empty(), "{missing:?}");
+        for (language, text) in [("ja", "日本"), ("ko", "한"), ("und-zsye", "🙂")] {
+            if !has_font_for(language) {
+                println!("not looked at, since there is no font for it: {text}");
+                continue;
+            }
+            let missing = m.missing_glyphs(text, crate::FontWeight::Regular, crate::FontFamily::Sans);
+            assert!(missing.is_empty(), "{missing:?}");
+        }
     }
 }

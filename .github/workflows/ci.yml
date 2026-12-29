@@ -44,6 +44,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fonts for other scripts and emoji
+        if: matrix.check == 'test'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji
       - run: checks/${{ matrix.check }}.sh
       - if: matrix.check == 'modules'
         run: checks/sweeps.sh
