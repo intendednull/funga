@@ -635,7 +635,23 @@ fn staged_remove_cost(key_len: usize) -> i64 {
     cost::TIMER.saturating_add((key_len as i64).saturating_mul(6))
 }
 
+/// The id kept until the handler that declared a state or family commits.
+const DECLARATION: i64 = size_of::<u64>() as i64;
+
+fn declares_owner(op: &OpRef<'_>) -> bool {
+    match op {
+        OpRef::OpenSlot {
+            shape: SHAPE_STATE,
+            flags,
+            ..
+        } => flags & OPEN_FLAG_DECLARE != 0 && flags & OPEN_FLAG_PRIVATE == 0,
+        OpRef::OpenFamily { flags, .. } => flags & FAM_FLAG_WRITABLE != 0,
+        _ => false,
+    }
+}
+
 pub(crate) struct PendingTurn {
+    declarations: Vec<u64>,
     pub(crate) txn: funga_stroma_core::WriteTxn,
     pub(crate) base_charge: i64,
     pub(crate) staged_bytes: i64,
@@ -666,6 +682,7 @@ impl PendingTurn {
     }
     fn has_uncommitted_effects(&self) -> bool {
         self.txn.uncommitted_timer_summary().is_some()
+            || !self.declarations.is_empty()
             || !self.state_ops.is_empty()
             || !self.family_ops.is_empty()
             || !self.named_timer_ops.is_empty()
@@ -2556,6 +2573,9 @@ impl HostState {
         }
         let _mod_ns = funga_stroma_core::seam::enter_sender_mod_name(Some(self.m.name_arc.clone()));
         self.m.sys.commit_txn(pt.txn);
+        if !pt.declarations.is_empty() {
+            self.m.sys.publish_module_owners(self.m.scope, pt.declarations);
+        }
         // Each staged value was reserved in full, so there is always something over.
         let over = pt.base_charge + pt.staged_bytes - net_steady_delta;
         self.m.budget.release(&self.m, over);
@@ -5405,6 +5425,18 @@ impl HostState {
                     });
                 }
             }
+            // Setup accepts all its declarations together. Later opens belong to
+            // the actor whose outbox contains them, even if it waits before committing.
+            if let Some(actor) = default_actor
+                && !self.in_init
+                && declares_owner(&op)
+            {
+                default_has_uncommitted = true;
+                if staging.insert(actor) {
+                    batch_extra_budget = batch_extra_budget.saturating_add(cost::ENVELOPE);
+                }
+                batch_extra_budget = batch_extra_budget.saturating_add(DECLARATION);
+            }
             match op {
                 OpRef::OpenSlot {
                     handle,
@@ -6773,6 +6805,7 @@ impl HostState {
             } else {
                 price.max(0)
             };
+            let declaring = default_actor.filter(|_| !self.in_init && declares_owner(&op));
             match op {
                 OpRef::OpenSlot {
                     handle,
@@ -6813,6 +6846,13 @@ impl HostState {
                     if !prev_had_handle && self.handle(handle).is_some() {
                         p2.new_handles.push((handle, own && !slot_existed_before));
                     }
+                    if let Some(actor) = declaring {
+                        let id = self
+                            .handle(handle)
+                            .ok_or_else(|| refuse(CallError::InvalidHandle))?
+                            .id();
+                        self.stage_owner(p2, actor, id).map_err(refuse)?;
+                    }
                 }
                 OpRef::OpenFamily {
                     fh,
@@ -6841,6 +6881,13 @@ impl HostState {
                     }
                     if !prev_had_fh && self.family_handle(fh).is_some() {
                         p2.new_families.push((fh, writable && !fam_existed_owned));
+                    }
+                    if let Some(actor) = declaring {
+                        let id = self
+                            .family_handle(fh)
+                            .ok_or_else(|| refuse(CallError::InvalidHandle))?
+                            .id();
+                        self.stage_owner(p2, actor, id).map_err(refuse)?;
                     }
                 }
                 OpRef::OpenFamilyMember {
@@ -7874,6 +7921,16 @@ impl HostState {
         all.try_for_each(|later| self.m.still(later))
     }
 
+    fn stage_owner(&mut self, batch: &mut Phase2BatchState, actor: u32, id: u64) -> Result<(), CallError> {
+        batch.touched_pending.insert(actor);
+        self.pending_turn(actor)?;
+        self.reserve(DECLARATION).map_err(|_| CallError::OutOfMemory)?;
+        let turn = self.open_turn(actor);
+        turn.staged_bytes += DECLARATION;
+        turn.declarations.push(id);
+        Ok(())
+    }
+
     /// The turn that `actor_id` has open. It is opened if there is room for it.
     fn pending_turn(&mut self, actor_id: u32) -> Result<&mut PendingTurn, CallError> {
         if !self.pending_turns.contains_key(&actor_id) && self.reserve(cost::ENVELOPE).is_err() {
@@ -7890,6 +7947,7 @@ impl HostState {
             .map(|ga| (ga.rec.id, matches!(ga.trig, Trig::Group { .. })))
             .unwrap_or((0, false));
         self.pending_turns.entry(actor_id).or_insert_with(|| PendingTurn {
+            declarations: Vec::new(),
             txn: if is_group {
                 funga_stroma_core::WriteTxn::new_group(host_aid)
             } else {

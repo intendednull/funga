@@ -1116,19 +1116,24 @@ fn a_restore_that_ends_between_two_portions_deletes_nothing() {
             }
         });
 
-        rt.advance_by(Duration::from_secs(2), 2_000_000);
+        for _ in 0..10_000 {
+            if crashed.load(SeqCst) {
+                break;
+            }
+            rt.run_ready(1);
+        }
         assert!(crashed.load(SeqCst), "crash fired between portions 2 and 3");
         assert_eq!(persist.ready.get().unwrap().unwrap(), PersistReady::Pending);
-        assert_eq!(rt.block_on(rows.len()).unwrap(), 2, "portions 1-2 already in family");
+        assert_eq!(rt.family_len(rows), 2, "portions 1-2 already in family");
         assert_eq!(
             stored_keys(&held),
             (0..6).collect(),
             "crash between portions deletes nothing"
         );
 
-        rt.block_on(persist.retry.ask(PersistRetry)).unwrap().unwrap();
-        rt.advance_by(Duration::from_secs(2), 2_000_000);
+        rt.run_until_settled(2_000_000);
         assert!(persist.ready.get().unwrap().unwrap().is_restored());
+        assert_eq!(beh.calls.load(SeqCst), 2 + 6, "all six portions are sent again");
         rt.block_on(persist.flush.ask(PersistFlush)).unwrap().unwrap().unwrap();
         assert_eq!(rt.block_on(rows.len()).unwrap(), 6);
         assert_eq!(stored_keys(&held), (0..6).collect());

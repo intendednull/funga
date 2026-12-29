@@ -93,7 +93,7 @@ struct RestoreConfig<S, F> {
 }
 
 async fn on_read_stored<S, M, F>(
-    _: In<ReadStored>,
+    step: In<ReadStored>,
     ready: &mut PersistReady,
     get: To<Get>,
     apply: To<M>,
@@ -104,7 +104,7 @@ async fn on_read_stored<S, M, F>(
     M::Reply: RestoreAnswer,
     F: Fn(S) -> M + Send + Sync + 'static,
 {
-    let restore = |_: OwnerId, still_there: bool| {
+    let restore = |owner: OwnerId, still_there: bool| {
         let cfg = &cfg;
         async move {
             let Some(bytes) = get.ask(Get { key: cfg.key.clone() }).await? else {
@@ -112,13 +112,13 @@ async fn on_read_stored<S, M, F>(
             };
             let value = cfg.restore.options.decode(&cfg.key, &bytes)?;
             let envelope = encode_versioned(&value);
-            if !still_there {
+            if !still_there && (cfg.restore.owner)() == Some(owner) {
                 give(apply, (cfg.message)(value)).await?;
             }
             Ok((true, Some(envelope)))
         }
     };
-    cfg.restore.run(ready, restore).await;
+    cfg.restore.run(step.into_inner(), ready, restore).await;
 }
 
 struct SaveConfig {
@@ -153,7 +153,7 @@ async fn save<S: StateKind + Codec>(
     if stored.from != Some(owner) {
         *stored = Stored {
             from: Some(owner),
-            envelope: cfg.known.lock().start.clone(),
+            envelope: cfg.known.lock().start()?.clone(),
         };
     }
     let seq = health.last_synced_seq;
@@ -163,7 +163,7 @@ async fn save<S: StateKind + Codec>(
     } else {
         // Whether a write that fails has arrived is not known, so the next one is not spared.
         stored.envelope = None;
-        cfg.known.lock().start = None;
+        *cfg.known.lock().start()? = None;
         put(cfg.put, &cfg.key, envelope.clone()).await.map(|()| {
             stored.envelope = Some(envelope);
             seq + 1
@@ -211,8 +211,8 @@ where
     fn build(self, key: Key, s: &mut Setup) -> Result<PersistFace, SetupError> {
         let state = self.state;
         check_owned(S::NAME, state.owner().is_some())?;
-        let slots = Slots::new::<S>(&key, s);
         let known = Known::new();
+        let slots = Slots::new::<S, _>(&key, s, known.clone());
         let save = Arc::new(SaveConfig {
             key: self.key.clone(),
             put: self.put,
@@ -229,7 +229,6 @@ where
             options: self.options,
             known,
             save: slots.save,
-            again: slots.restore,
         });
         let read = RestoreConfig {
             key: self.key,
@@ -238,8 +237,14 @@ where
         };
         s.group(slots.ready)
             .declare_send_target(&slots.save)
-            .on_with(slots.restore, on_restore_now::<S, Found>, (slots.read, restore))
+            .on_with(
+                slots.restore,
+                on_restore_now::<S, Found>,
+                (slots.read, slots.restore, restore),
+            )
             .on_with(slots.read, on_read_stored::<S, M, F>, (self.get, self.apply, read));
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        s.actor(super::on_owner, (state, slots.save));
         s.actor(on_change::<S>, (state, slots.face.ready, slots.save));
         s.group(slots.health)
             .local_default::<Stored>()

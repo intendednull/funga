@@ -3312,6 +3312,8 @@ impl NativePluginHandleInner {
 }
 
 pub(crate) struct SetupStartGate {
+    // A nested plugin can finish before its parent's setup fails.
+    scopes: Mutex<Vec<ScopeId>>,
     open: AtomicBool,
     notify: Arc<Notify>,
 }
@@ -3319,6 +3321,7 @@ pub(crate) struct SetupStartGate {
 impl SetupStartGate {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            scopes: Mutex::new(Vec::new()),
             open: AtomicBool::new(false),
             notify: Notify::new(),
         })
@@ -3327,6 +3330,12 @@ impl SetupStartGate {
     #[inline]
     fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
+    }
+
+    /// Owners are visible to the first synchronous pass. Tasks start after that pass.
+    fn publish(&self, sys: &System) {
+        let scopes = std::mem::take(&mut *self.scopes.lock());
+        sys.publish_owners(&scopes);
     }
 
     fn open(&self) {
@@ -4435,6 +4444,9 @@ impl NativeSetupInner {
     }
 
     pub(crate) fn finish(self, label: String) -> PluginHandle {
+        if let Some(gate) = &self.start_gate {
+            gate.scopes.lock().push(self.scope);
+        }
         PluginHandle {
             label,
             inner: NativePluginHandleInner {
@@ -7319,6 +7331,7 @@ impl NativeSetupInner {
                                     stopping_mid_loop = true;
                                     break;
                                 }
+                                child_gate.publish(&sys);
                                 if pass_mode == PassMode::Enabled {
                                     pass.run_initial_pass_sync();
                                 }
@@ -7517,6 +7530,7 @@ impl NativeSetupInner {
                                     stopping_mid_loop = true;
                                     break;
                                 }
+                                child_gate.publish(&sys);
                                 if pass_mode == PassMode::Enabled {
                                     pass.run_initial_pass_sync();
                                 }
@@ -7665,6 +7679,7 @@ pub(crate) fn mount_in_scope<P: Plugin>(
     let handle = setup.imp.finish(label);
     let txn = std::mem::replace(&mut *init_txn.lock(), funga_stroma_core::WriteTxn::new(0));
     sys.commit_txn(txn);
+    start_gate.publish(&sys);
     drop(building);
     if mode_final == PassMode::Enabled {
         pass.run_initial_pass_sync();
@@ -9150,6 +9165,7 @@ fn mount_root<P: Plugin>(
     let handle = setup.imp.finish(label);
     let txn = std::mem::replace(&mut *init_txn.lock(), funga_stroma_core::WriteTxn::new(0));
     sys.commit_txn(txn);
+    start_gate.publish(sys);
     drop(building);
     if mode_final == PassMode::Enabled {
         // Derived states are computed synchronously before reporting ready.

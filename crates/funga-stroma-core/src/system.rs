@@ -871,6 +871,7 @@ pub struct ScopeRec {
     /// Set atomically at entry to `stop_scope` across the entire subtree so no concurrent
     /// child scope, actor, or slot can attach while teardown is in progress.
     pub stopping: bool,
+    published: Published,
     pub stopped: bool,
     pub failed_reason: Option<String>,
 }
@@ -1636,7 +1637,110 @@ type Bridge = Arc<dyn Fn(&Arc<SlotCore>) -> Option<Erased> + Send + Sync>;
 type ModCoordRing = (VecDeque<SlotId>, HashMap<SlotId, ExportedCoord>);
 type SlotCoordKey = (Arc<str>, Vec<u8>, Vec<u8>);
 type SlotMap = Names<SlotCoordKey, SlotCore>;
-type RebirthMap = HashMap<SlotCoordKey, Weak<Notify>>;
+/// A family has no key. A state can have an empty one.
+type OwnerName = (Arc<str>, Vec<u8>, Option<Vec<u8>>);
+
+/// Only the listeners keep a signal alive. The count tells when to discard dead entries.
+#[derive(Default)]
+struct Signals<K>(Mutex<(HashMap<K, Weak<Notify>>, usize)>);
+
+impl<K: Eq + std::hash::Hash> Signals<K> {
+    fn listen(&self, coord: K) -> Arc<Notify> {
+        let mut g = self.0.lock();
+        let (g, prune_at) = &mut *g;
+        if g.len() >= *prune_at {
+            g.retain(|_, w| w.strong_count() > 0);
+            // As many more come before the next time as were gone through this time.
+            *prune_at = (2 * g.len()).max(64);
+        }
+        if let Some(existing) = g.get(&coord).and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        let n = Notify::new();
+        g.insert(coord, Arc::downgrade(&n));
+        n
+    }
+
+    fn wake(&self, coord: K) {
+        let n = {
+            let g = &mut self.0.lock().0;
+            match g.get(&coord).and_then(|w| w.upgrade()) {
+                Some(n) => Some(n),
+                None => {
+                    g.remove(&coord);
+                    None
+                }
+            }
+        };
+        if let Some(notify) = n {
+            notify.notify();
+        }
+    }
+}
+
+/// A native setup gets fresh scopes and accepts all their declarations at once.
+/// A module keeps its scope over a swap, so it accepts each new declaration by id.
+/// State and family ids come from the same sequence.
+enum Published {
+    None,
+    Native,
+    Module(HashSet<u64>),
+}
+
+impl Published {
+    fn contains(&self, id: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Native => true,
+            Self::Module(ids) => ids.contains(&id),
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Native => true,
+            Self::Module(ids) => ids.remove(&id),
+        }
+    }
+}
+
+/// Collect names under the scope lock, then wake listeners outside it.
+#[derive(Default)]
+struct OwnerChanges {
+    states: Vec<Arc<SlotCore>>,
+    families: Vec<FamilyId>,
+}
+
+impl OwnerChanges {
+    fn include(&mut self, scope: &ScopeRec) {
+        self.states.extend(
+            scope
+                .slots
+                .values()
+                .filter(|c| c.shape == "state" && !c.is_family_managed() && scope.published.contains(c.id))
+                .cloned(),
+        );
+        self.families
+            .extend(scope.owned_families.iter().filter(|&&id| scope.published.contains(id)));
+    }
+
+    fn wake(mut self, sys: &System) {
+        let Some(signals) = sys.owner_changes.get() else { return };
+        self.states.sort_unstable_by_key(|c| c.id);
+        self.families.sort_unstable();
+        for c in self.states {
+            signals.wake((c.kind.clone(), c.family_ns.clone(), Some(c.key.clone())));
+        }
+        for id in self.families {
+            let family = sys.families_by_id.lock().get(&id).cloned();
+            if let Some(f) = family {
+                signals.wake((f.kind.clone(), f.ns.clone(), None));
+            }
+        }
+    }
+}
+
 type FamMap = Names<(Arc<str>, Vec<u8>), FamilyIdx>;
 type NamedTimerMap = HashMap<(ScopeId, String), (u64, Arc<ActorRec>)>;
 
@@ -1674,8 +1778,8 @@ pub struct Sys {
     exported_coords: Mutex<(HashMap<u32, ModCoordRing>, HashMap<SlotId, u32>)>,
     /// Weak rebirth notifiers woken whenever a live exported slot is created or adopted at
     /// `(kind, ns, key)` (`Weak<Notify>` auto-prunes once watchers drop).
-    /// With the size at which those that nobody holds any more are thrown out next.
-    slot_rebirth: Mutex<(RebirthMap, usize)>,
+    slot_rebirth: Signals<SlotCoordKey>,
+    owner_changes: OnceLock<Signals<OwnerName>>,
     families: Mutex<FamMap>,
     families_by_id: Mutex<HashMap<FamilyId, Arc<FamilyIdx>>>,
     /// Bounded FIFO tombstone ring of recently removed family IDs (matching `gone_reasons` /
@@ -1832,6 +1936,7 @@ impl System {
             gone_reasons: Mutex::new((VecDeque::new(), HashMap::new())),
             exported_coords: Mutex::new((HashMap::new(), HashMap::new())),
             slot_rebirth: Default::default(),
+            owner_changes: OnceLock::new(),
             families: Default::default(),
             families_by_id: Default::default(),
             gone_families: Mutex::new((VecDeque::new(), HashMap::new())),
@@ -1889,6 +1994,7 @@ impl System {
                 restarted_in_place: false,
                 failures: EventChan::new(),
                 stopping: false,
+                published: Published::None,
                 stopped: false,
                 failed_reason: None,
             },
@@ -1949,37 +2055,41 @@ impl System {
 
     /// Register or fetch the weak rebirth notifier for `(kind, ns, key)` (imports follow the name).
     pub fn slot_rebirth_notify(&self, kind: &str, ns: &[u8], key: &[u8]) -> Arc<Notify> {
-        let mut g = self.slot_rebirth.lock();
-        let (g, prune_at) = &mut *g;
-        if g.len() >= *prune_at {
-            g.retain(|_, w| w.strong_count() > 0);
-            // As many more come before the next time as were gone through this time.
-            *prune_at = (2 * g.len()).max(64);
-        }
-        let coord = (Arc::<str>::from(kind), ns.to_vec(), key.to_vec());
-        if let Some(existing) = g.get(&coord).and_then(|w| w.upgrade()) {
-            return existing;
-        }
-        let n = Notify::new();
-        g.insert(coord, Arc::downgrade(&n));
-        n
+        self.slot_rebirth.listen((kind.into(), ns.to_vec(), key.to_vec()))
     }
 
     fn notify_slot_rebirth(&self, kind: &Arc<str>, ns: &[u8], key: &[u8]) {
-        let coord = (kind.clone(), ns.to_vec(), key.to_vec());
-        let n = {
-            let g = &mut self.slot_rebirth.lock().0;
-            match g.get(&coord).and_then(|w| w.upgrade()) {
-                Some(n) => Some(n),
-                None => {
-                    g.remove(&coord);
-                    None
-                }
+        self.slot_rebirth.wake((kind.clone(), ns.to_vec(), key.to_vec()));
+    }
+
+    /// Follow a state by name. A handle can be wired even during the gap between owners.
+    pub fn watch_state_owner(&self, slot: SlotId) -> Result<Arc<Notify>, CallError> {
+        let name = match self.slot_by_id(slot) {
+            Ok(core) => (core.kind.clone(), core.family_ns.clone(), Some(core.key.clone())),
+            Err(e) => {
+                let coord = self.exported_coord(slot).ok_or(e)?;
+                (coord.kind, coord.ns, Some(coord.key))
             }
         };
-        if let Some(notify) = n {
-            notify.notify();
-        }
+        Ok(self.owner_changes.get_or_init(Default::default).listen(name))
+    }
+
+    /// Like [`Self::watch_state_owner`], for the whole family.
+    pub fn watch_family_owner(&self, id: FamilyId) -> Result<Arc<Notify>, CallError> {
+        let name = match self.family_by_id(id) {
+            Ok(fam) => (fam.kind.clone(), fam.ns.clone(), None),
+            Err(e) => {
+                let (kind, ns, _) = self.gone_families.lock().1.get(&id).cloned().ok_or(e)?;
+                (kind, ns, None)
+            }
+        };
+        Ok(self.owner_changes.get_or_init(Default::default).listen(name))
+    }
+
+    fn exported_coord(&self, slot: SlotId) -> Option<ExportedCoord> {
+        let g = self.exported_coords.lock();
+        let module = g.1.get(&slot)?;
+        g.0.get(module)?.1.get(&slot).cloned()
     }
 
     fn record_exported_coord(&self, core: &SlotCore) {
@@ -2050,14 +2160,7 @@ impl System {
         match self.slot_by_id(slot) {
             Ok(core) => Ok(core),
             Err(orig_err) => {
-                let coord = {
-                    let g = self.exported_coords.lock();
-                    g.1.get(&slot)
-                        .and_then(|owner| g.0.get(owner))
-                        .and_then(|ring| ring.1.get(&slot))
-                        .cloned()
-                };
-                if let Some(c) = coord
+                if let Some(c) = self.exported_coord(slot)
                     && let Some(live) = self.lookup_ns(&c.kind, &c.ns, &c.key)
                     && !live.is_gone()
                     && live.shape == c.shape
@@ -2580,20 +2683,79 @@ impl System {
     }
 
     // Scopes
+
+    /// Accept a successful native setup, including its nested plugins, in one step.
+    pub fn publish_owners(&self, scopes: &[ScopeId]) {
+        let mut changes = OwnerChanges::default();
+        let mut sc = self.scopes.lock();
+        for id in scopes {
+            if let Some(rec) = sc.get_mut(id)
+                && matches!(rec.published, Published::None)
+                && !rec.stopping
+                && !rec.stopped
+            {
+                rec.published = Published::Native;
+                if self.owner_changes.get().is_some() {
+                    changes.include(rec);
+                }
+            }
+        }
+        drop(sc);
+        changes.wake(self);
+    }
+
+    /// Accept this instance's declarations together. Existing exports keep their owners.
+    pub fn publish_module_owners(&self, scope: ScopeId, declared: Vec<u64>) {
+        let mut changes = OwnerChanges::default();
+        let mut sc = self.scopes.lock();
+        let Some(rec) = sc.get_mut(&scope).filter(|s| !s.stopping && !s.stopped) else {
+            return;
+        };
+        if matches!(rec.published, Published::None) {
+            rec.published = Published::Module(HashSet::new());
+        }
+        let Published::Module(ids) = &mut rec.published else {
+            return;
+        };
+        for id in declared {
+            if let Some(slot) = rec.slots.get(&id) {
+                if ids.insert(id) {
+                    changes.states.push(slot.clone());
+                }
+            } else if rec.owned_families.contains(&id) && ids.insert(id) {
+                changes.families.push(id);
+            }
+        }
+        drop(sc);
+        changes.wake(self);
+    }
+
+    /// A declaration can exist before setup has succeeded, even in a running scope.
+    pub fn owner_ready(&self, scope: ScopeId, id: u64) -> bool {
+        self.scopes.lock().get(&scope).is_some_and(|s| s.published.contains(id))
+    }
+
     /// Atomically mark `root` and every currently-registered transitive descendant scope as
     /// `stopping = true` under one `scopes` lock so no concurrent child scope, actor, or slot
     /// can attach anywhere under the tearing-down subtree.
     pub fn mark_scope_stopping(&self, root: ScopeId) {
+        let mut changes = OwnerChanges::default();
         let mut sc = self.scopes.lock();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             if let Some(rec) = sc.get_mut(&id) {
                 if !rec.stopping {
                     rec.stopping = true;
+                    if !matches!(rec.published, Published::None) && self.owner_changes.get().is_some() {
+                        changes.include(rec);
+                    }
+                    rec.published = Published::None;
                 }
                 stack.extend(rec.children.iter().copied());
             }
         }
+        drop(sc);
+        changes.wake(self);
     }
 
     pub fn is_scope_closing(&self, scope: ScopeId) -> bool {
@@ -2632,6 +2794,7 @@ impl System {
                 restarted_in_place,
                 failures: EventChan::new(),
                 stopping: false,
+                published: Published::None,
                 stopped: false,
                 failed_reason: None,
             },
@@ -2675,6 +2838,7 @@ impl System {
                     restarted_in_place: false,
                     failures: EventChan::new(),
                     stopping: false,
+                    published: Published::None,
                     stopped: false,
                     failed_reason: None,
                 },
@@ -4358,13 +4522,20 @@ impl System {
     /// do not leak across module unload or plugin removal). Whoever reads it keeps it and finds what
     /// the next owner puts there.
     pub fn prune_owned_family(&self, fam: &Arc<FamilyIdx>, owner: ScopeId) {
-        {
+        let published = {
             let mut g = fam.owner_scope.lock();
             if *g != Some(owner) {
                 return;
             }
             *g = None;
             *fam.writer_actor.lock() = None;
+            self.scopes.lock().get_mut(&owner).is_some_and(|rec| {
+                rec.owned_families.remove(&fam.id);
+                rec.published.remove(fam.id)
+            })
+        };
+        if published && let Some(signals) = self.owner_changes.get() {
+            signals.wake((fam.kind.clone(), fam.ns.clone(), None));
         }
         self.prune_family(fam, true);
     }
@@ -6409,11 +6580,7 @@ impl System {
                 }
             }
         }
-        if !self.in_teardown(&core.owner.lock())
-            && let Some(sc) = self.scopes.lock().get_mut(&*core.owner.lock())
-        {
-            sc.slots.remove(&core.id);
-        }
+        self.forget_slot(core);
         self.module_lifecycle_notify.notify();
     }
 
@@ -6445,8 +6612,15 @@ impl System {
         }
         self.finalize_removed_slot(core, reason);
     }
-    fn in_teardown(&self, s: &ScopeId) -> bool {
-        self.scopes.lock().get(s).map(|r| r.stopped).unwrap_or(true)
+    fn forget_slot(&self, core: &SlotCore) {
+        let owner = *core.owner.lock();
+        let published = self.scopes.lock().get_mut(&owner).is_some_and(|rec| {
+            rec.slots.remove(&core.id);
+            core.shape == "state" && !core.is_family_managed() && rec.published.remove(core.id)
+        });
+        if published && let Some(signals) = self.owner_changes.get() {
+            signals.wake((core.kind.clone(), core.family_ns.clone(), Some(core.key.clone())));
+        }
     }
 
     /// Move a slot to another owner scope (e.g. a module adopts slots created by early lookups).
@@ -6881,6 +7055,7 @@ impl System {
                 restarted_in_place,
                 failures: EventChan::new(),
                 stopping: false,
+                published: Published::None,
                 stopped: false,
                 failed_reason: None,
             },
@@ -7493,11 +7668,7 @@ impl System {
                 }
             }
         }
-        if !self.in_teardown(&core.owner.lock())
-            && let Some(sc) = self.scopes.lock().get_mut(&*core.owner.lock())
-        {
-            sc.slots.remove(&core.id);
-        }
+        self.forget_slot(core);
         self.module_lifecycle_notify.notify();
     }
 

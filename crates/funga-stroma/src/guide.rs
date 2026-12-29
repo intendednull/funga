@@ -791,6 +791,9 @@ pub mod watching {
     //! ### `Watch`, `Dep`, and `Out`
     //!
     //! - `Watch<S>` re-runs the handler whenever `S` changes to a non-equal value.
+    //! - On the host, wire a `Read<S>` or `FamilyRead<S>` to `WatchOwner` to follow its owner.
+    //!   The handler receives `Some(OwnerId)` after successful setup and `None` while there is no owner.
+    //!   If the owner is replaced between runs, the handler sees the new identity.
     //! - `Dep<S>` reads the latest value of `S` without triggering runs.
     //! - `s.actor_to(f, wiring, out_slot)` writes `Out<T>` without reading the previous output back,
     //!   and suppresses downstream wakes when the new value equals the old one.

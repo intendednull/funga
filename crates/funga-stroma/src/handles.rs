@@ -1125,7 +1125,7 @@ impl<S: StateKind> std::fmt::Debug for Read<S> {
 /// Tells the owner of a state or a family from every other one before and after it, also if they have the same name: see
 /// [`Read::owner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct OwnerId(u64);
+pub struct OwnerId(pub(crate) u64);
 
 impl<S: StateKind> Read<S> {
     /// Who has this state now, or `None` while nobody has: for a plugin that keeps something about a state that is not its own.
@@ -1134,12 +1134,12 @@ impl<S: StateKind> Read<S> {
     /// loaded again, the handle goes on, but the state begins with its first value, and this is another. It stays the same while
     /// the state does: over a restart in place and a swap.
     ///
+    /// A host plugin sees the owner from successful setup until removal begins. Use `WatchOwner` to follow changes.
     /// A module is told this only of what it owns itself, and `None` of all else.
     pub fn owner(self) -> Option<OwnerId> {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            let (_, core) = funga_stroma_core::system::resolve_follow_handle(self.id).ok()?;
-            Some(OwnerId(core.id))
+            crate::owner::Source::State(self.id).owner()
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
@@ -2708,9 +2708,7 @@ where
     pub fn owner(self) -> Option<OwnerId> {
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
-            let (sys, fam) = funga_stroma_core::system::resolve_family_handle(self.id).ok()?;
-            let owner = *fam.owner_scope.lock();
-            owner.filter(|&scope| !sys.is_scope_closing(scope)).map(OwnerId)
+            crate::owner::Source::Family(self.id).owner()
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {

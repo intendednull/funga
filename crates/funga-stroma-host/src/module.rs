@@ -4241,6 +4241,7 @@ pub(crate) fn finish_unload_sync(m: &ModShared, guest: Option<Box<dyn Guest>>, i
     let t0 = m.sys.rt.now();
     let clock = rt_clock_kind(&m.sys.rt);
     m.ended.store(true, Ordering::SeqCst);
+    m.sys.mark_scope_stopping(m.scope);
     m.end_own_tasks();
     teardown_guest_instance_sync(m, guest, inst_scope, false, "module unloaded", true);
     let r = m.sys.stop_scope_sync(m.scope, true, "module unloaded");
@@ -5166,10 +5167,25 @@ impl Driver {
             }
         }
         *self.m.health.empty_exports_after_ready.lock() = empty;
+        // A previous instance can leave exports behind, including from an unsuccessful
+        // swap. Only accept new owners for declarations made in this setup.
+        let declared = self
+            .st_opt()
+            .map(|st| {
+                let states = st
+                    .handles
+                    .values()
+                    .filter(|h| h.declared() && h.is_state())
+                    .map(|h| h.id());
+                let families = st.family_handles.values().filter(|f| f.writable).map(|f| f.id());
+                states.chain(families).collect()
+            })
+            .unwrap_or_default();
         self.ever_ready = true;
         if self.checkin_guest() {
             return Err("module unloaded".into());
         }
+        self.m.sys.publish_module_owners(self.m.scope, declared);
         self.m.set_status(ModStatus::Running);
         Ok(())
     }
@@ -8571,6 +8587,100 @@ mod sandbox_unit_tests {
         ))
         .expect("decl parse");
         (host, m)
+    }
+
+    #[test]
+    fn a_late_state_and_family_appear_only_when_the_opening_turn_commits() {
+        use crate::guest::EntryContext::{DeliverReplies, Init, RunActor};
+        use funga_stroma::decl::SPAWN_MODE_SINGLE;
+        use funga_stroma::v2_wire::*;
+        use funga_stroma::{FamilyRead, Key, Plugin, Read, Setup, SetupError, State};
+
+        #[derive(Clone, PartialEq, State)]
+        #[state(name = "own/Late@1", key = ())]
+        struct Late(u64);
+        #[derive(Clone, PartialEq, State)]
+        #[state(name = "own/Items@1", key = u64)]
+        struct Item(u64);
+        struct Imports;
+        impl Plugin for Imports {
+            type Face = (Read<Late>, FamilyRead<Item>);
+            fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+                Ok((s.import_state(()), s.import_family()))
+            }
+        }
+        let rt = funga_stroma::Runtime::stepped(79);
+        let (_, core) = rt.add(crate::CorePlugins::default(), ()).unwrap();
+        let host = core.loader.unwrap().host;
+        let (_, (state, family)) = rt.add(Imports, ()).unwrap();
+        let decl = decl::parse(
+            &[
+                r#"{"module":"own","format":2,"entry":"stroma2_enter"}"#,
+                r#"{"export":"own/Late@1","shape":"state","key":"*"}"#,
+                r#"{"export":"own/Items@1","shape":"state","key":"*"}"#,
+                r#"{"need":"core/Now@1","shape":"service","dir":"service"}"#,
+            ]
+            .join(
+                "
+",
+            ),
+        )
+        .unwrap();
+        host.grants().grant("own", "core/Now@1", Dir::Service, None, "test");
+        let m = host.prepare_decl("own", decl, LoadOpts::default()).unwrap();
+        let mut st = HostState::new(m.clone(), m.sys.new_scope(m.scope, "instance", Some(m.id)));
+        let mut init = OutboxWriter::new();
+        init.write_spawn_actor(
+            1,
+            &SpawnSpecV2 {
+                name: "open".into(),
+                is_async: true,
+                mode: SPAWN_MODE_SINGLE,
+                triggers: Vec::new(),
+                deps: Vec::new(),
+                outs: Vec::new(),
+                windows: Vec::new(),
+                patterns: Vec::new(),
+                declared_send_targets: Vec::new(),
+                family_kind: String::new(),
+                family_handle: 0,
+            },
+        );
+        st.apply_outbox(init.finish(), Init).unwrap();
+        st.in_init = false;
+        st.commit_init_turn().unwrap();
+        m.sys.publish_module_owners(m.scope, vec![]);
+        let state_signal = m.sys.watch_state_owner(state.slot_id()).unwrap();
+        let family_signal = m.sys.watch_family_owner(family.family_id()).unwrap();
+        let quiet = (state_signal.version(), family_signal.version());
+        for (id, commit) in [(1, false), (2, true)] {
+            let mut open = OutboxWriter::new();
+            open.write_open_slot(&OpenSlotOp {
+                handle: id,
+                kind: "own/Late@1",
+                shape: SHAPE_STATE,
+                ns: &[],
+                key: &[],
+                flags: OPEN_FLAG_DECLARE,
+                shape_fp: 0,
+            });
+            open.write_open_family(id, "own/Items@1", &[MANAGED_FAMILY_NS_TAG], FAM_FLAG_WRITABLE, 0);
+            open.write_sleep(1, id.into(), 1, 0);
+            st.apply_outbox(open.finish(), RunActor { actor_id: 1, token: 0 })
+                .unwrap();
+            assert_eq!((state.owner(), family.owner()), (None, None));
+            assert_eq!((state_signal.version(), family_signal.version()), quiet);
+            let mut end = OutboxWriter::new();
+            end.write_actor_turn_done(1, commit);
+            st.apply_outbox(end.finish(), DeliverReplies { owner_actor: Some(1) })
+                .unwrap();
+            assert_eq!(state.owner().is_some(), commit);
+            assert_eq!(family.owner().is_some(), commit);
+            assert_eq!(state_signal.version() != quiet.0, commit);
+            assert_eq!(family_signal.version() != quiet.1, commit);
+        }
+        st.clear_outbound();
+        st.release_all();
     }
 
     #[test]

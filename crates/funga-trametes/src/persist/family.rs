@@ -2,8 +2,8 @@
 
 use super::family_save::{self, Cursor, FamilySaver, Member, Start, Written, on_change, on_flush, on_save};
 use super::{
-    Known, NotGiven, Options, PersistFace, PersistReady, ReadStored, Restore, RestoreAnswer, Saver, Slots, check_owned,
-    give, largest, on_restore_now,
+    Known, Options, PersistFace, PersistReady, ReadStored, Restore, RestoreAnswer, Saver, Slots, check_owned, give,
+    largest, on_restore_now,
 };
 use crate::envelope::{StoreError, encode_versioned};
 use crate::messages::{KeyQuery, Scan, StoreApi, StoreSync};
@@ -238,7 +238,7 @@ async fn give_all<S, M>(
     apply: To<M>,
     message: impl Fn(Portion<S::Key, S>) -> M,
     members: Vec<(usize, (S::Key, S))>,
-) -> Result<(), NotGiven>
+) -> Result<(), super::RestoreError>
 where
     S: Member,
     M: RequestKind + Codec,
@@ -263,15 +263,14 @@ where
                 "with the last portion of what was stored the owner removed all that was left of the earlier ones: it has to add each \
                  portion to them, and to clear what it had before only if `Portion::first` is set"
                     .into(),
-            )
-            .into());
+            ).into());
         }
     }
     Ok(())
 }
 
 async fn on_read_stored<S, M, F>(
-    _: In<ReadStored>,
+    step: In<ReadStored>,
     ready: &mut PersistReady,
     family: FamilyRead<S>,
     scan: To<Scan>,
@@ -301,7 +300,7 @@ async fn on_read_stored<S, M, F>(
             ))
         }
     };
-    cfg.restore.run(ready, restore).await;
+    cfg.restore.run(step.into_inner(), ready, restore).await;
 }
 
 impl<S, M, F> Plugin for PersistFamilyPlugin<S, M, F>
@@ -316,8 +315,8 @@ where
     fn build(self, key: Key, s: &mut Setup) -> Result<PersistFace, SetupError> {
         let family = self.family;
         check_owned(S::NAME, family.owner().is_some())?;
-        let slots = Slots::new::<S>(&key, s);
         let known = Known::new();
+        let slots = Slots::new::<S, _>(&key, s, known.clone());
         let save = Arc::new(FamilySaver {
             prefix: self.prefix.clone(),
             page: self.page,
@@ -335,7 +334,6 @@ where
             options: self.options,
             known,
             save: slots.save,
-            again: slots.restore,
         });
         let read = RestoreConfig {
             prefix: self.prefix,
@@ -346,8 +344,14 @@ where
         let wiring = (family, self.store.scan, self.apply, read);
         s.group(slots.ready)
             .declare_send_target(&slots.save)
-            .on_with(slots.restore, on_restore_now::<S, Start>, (slots.read, restore))
+            .on_with(
+                slots.restore,
+                on_restore_now::<S, Start>,
+                (slots.read, slots.restore, restore),
+            )
             .on_with(slots.read, on_read_stored::<S, M, F>, wiring);
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        s.actor(super::on_owner, (family, slots.save));
         s.actor(on_change::<S>, (family, slots.face.ready, slots.save));
         s.group(slots.health)
             .local_default::<Cursor>()

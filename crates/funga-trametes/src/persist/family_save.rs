@@ -153,7 +153,7 @@ impl FamilySaver {
             Some((of, seq)) if of == owner => seq,
             _ => {
                 // Taken before the comparison, which has then seen all changes up to it.
-                let after = self.known.lock().start.after;
+                let after = self.known.lock().start()?.after;
                 self.compare(family, owner).await?;
                 after
             }
@@ -181,14 +181,14 @@ impl FamilySaver {
         }
         // Else this belongs to the next owner already.
         Self::still(family, owner)?;
-        self.known.lock().start.stored = None;
+        self.known.lock().start()?.stored = None;
         Ok(seq)
     }
 
     /// Makes the store hold just the members, as far as the restore has told what it holds. The family may change meanwhile: what this
     /// does not see is among the later changes, which are written after it.
     async fn compare<S: Member>(&self, family: FamilyRead<S>, owner: OwnerId) -> Result<(), String> {
-        let mut gone: BTreeSet<String> = match &self.known.lock().start.stored {
+        let mut gone: BTreeSet<String> = match &self.known.lock().start()?.stored {
             Some(stored) => stored.keys().cloned().collect(),
             None => return Ok(()),
         };
@@ -213,27 +213,27 @@ impl FamilySaver {
     /// Writes one member, unless the store is known to have it like this.
     async fn put(&self, key: String, envelope: Vec<u8>) -> Result<(), String> {
         let new = fingerprint(&envelope);
-        if let Some(stored) = &mut self.known.lock().start.stored {
+        if let Some(stored) = &mut self.known.lock().start()?.stored {
             if stored.get(&key) == Some(&Some(new)) {
                 return Ok(());
             }
             stored.insert(key.clone(), None);
         }
         put(self.store.put, &key, envelope).await?;
-        if let Some(stored) = &mut self.known.lock().start.stored {
+        if let Some(stored) = &mut self.known.lock().start()?.stored {
             stored.insert(key, Some(new));
         }
         Ok(())
     }
 
     async fn delete(&self, key: String) -> Result<(), String> {
-        if let Some(stored) = &mut self.known.lock().start.stored {
+        if let Some(stored) = &mut self.known.lock().start()?.stored {
             stored.insert(key.clone(), None);
         }
         let what = format!("could not delete `{key}`");
         match self.store.delete.ask(Delete { key: key.clone() }).await {
             Ok(Ok(_)) => {
-                if let Some(stored) = &mut self.known.lock().start.stored {
+                if let Some(stored) = &mut self.known.lock().start()?.stored {
                     stored.remove(&key);
                 }
                 Ok(())

@@ -260,8 +260,10 @@ impl Rig {
         });
         (doc, rows.collect())
     }
-    /// Nothing tells that the owner of a single state has gone, so whoever wants to know it asks.
     fn until_it_is_noticed_that_nobody_is_there(&self) {
+        self.until("pending", || {
+            self.ready() == [PersistReady::Pending, PersistReady::Pending]
+        });
         for saved in [self.face.saved_doc, self.face.saved_rows] {
             assert!(
                 self.rt
@@ -271,9 +273,6 @@ impl Rig {
                     .is_err()
             );
         }
-        self.until("pending", || {
-            self.ready() == [PersistReady::Pending, PersistReady::Pending]
-        });
     }
     fn owner_goes(&mut self) {
         self.rt.remove(self.owner.take().unwrap());
@@ -424,7 +423,7 @@ fn an_owner_that_goes_during_the_restore_is_no_failure() {
     });
 }
 
-/// What an owner has is there before the message that takes what is stored. A restore in between is no failure: it is tried again.
+/// The message that takes what is stored is declared last, after a pause.
 #[test]
 fn an_owner_that_is_slow_to_come_back_gets_what_is_stored() {
     let mut rig = Rig::new(Runtime::builder().native_workers(4).build());
@@ -445,7 +444,7 @@ fn an_owner_that_is_slow_to_come_back_gets_what_is_stored() {
     assert_eq!(rig.stored().0, Some(78), "changes are saved again");
 }
 
-/// It is not tried for ever: after ten seconds it is a failure that can be seen. The next owner gets what is stored all the same.
+/// As soon as setup ends, a missing message is a visible failure. The next owner still gets what was stored.
 #[test]
 fn an_owner_without_the_message_that_takes_what_is_stored_is_a_failure_in_the_end() {
     let mut rig = Rig::new(Runtime::stepped(3));
@@ -456,8 +455,8 @@ fn an_owner_without_the_message_that_takes_what_is_stored_is_a_failure_in_the_en
         deaf: true,
         ..Owner::default()
     });
-    rig.pass();
-    // Whoever asks in between, however often, doesn't use up the tries.
+    rig.rt.run_until_settled(100_000);
+    assert!(rig.ready().iter().all(|r| r.error().is_some()), "{:?}", rig.ready());
     for _ in 0..100 {
         for saved in [rig.face.saved_doc, rig.face.saved_rows] {
             assert!(
@@ -468,10 +467,6 @@ fn an_owner_without_the_message_that_takes_what_is_stored_is_a_failure_in_the_en
                     .is_err()
             );
         }
-    }
-    assert_eq!(rig.ready(), [PersistReady::Pending, PersistReady::Pending]);
-    for _ in 0..6 {
-        rig.pass();
     }
     assert!(rig.ready().iter().all(|r| r.error().is_some()), "{:?}", rig.ready());
     assert_eq!(rig.stored(), all);
@@ -570,4 +565,74 @@ fn after_an_owner_that_refuses_what_is_stored_the_next_one_gets_it_and_nothing_s
         rig.flush();
         assert_eq!(rig.stored(), (Some(78), all.1.clone()));
     });
+}
+
+#[test]
+fn without_an_owner_removal_is_seen_without_a_flush() {
+    let mut rig = Rig::new(Runtime::stepped(42));
+    rig.owner_goes();
+    rig.rt.run_until_settled(100_000);
+    assert_eq!(rig.ready(), [PersistReady::Pending, PersistReady::Pending]);
+}
+
+#[test]
+fn without_an_owner_a_day_passes_without_a_step() {
+    let mut rig = Rig::new(Runtime::stepped(43));
+    let saved = filled(&rig);
+    rig.owner_goes();
+    rig.until_it_is_noticed_that_nobody_is_there();
+    rig.rt.run_until_settled(100_000);
+    let idle = rig.rt.advance_by(Duration::from_secs(86400), 100);
+    assert_eq!(idle.steps(), 0, "{idle:?}");
+    assert_eq!(rig.stored(), saved);
+    rig.owner_comes(Owner::default());
+    rig.rt.run_until_settled(100_000);
+    assert!(rig.restored());
+    assert_eq!(rig.look(), saved);
+}
+
+#[test]
+fn without_an_owner_a_failed_build_is_invisible() {
+    struct Fails(SaverFace);
+    impl Plugin for Fails {
+        type Face = ();
+        fn build(self, _: Key, s: &mut Setup) -> Result<(), SetupError> {
+            s.state_with((), Doc(3));
+            s.family_slot::<Row>(());
+            assert_eq!((self.0.doc.owner(), self.0.rows.owner()), (None, None));
+            Err(SetupError::new("owner", "failed on purpose", ""))
+        }
+    }
+    let mut rig = Rig::new(Runtime::stepped(44));
+    rig.owner_goes();
+    let Err(error) = rig.rt.add(Fails(rig.face), "failed") else {
+        panic!("build succeeded")
+    };
+    assert_eq!(error.reason, "failed on purpose");
+}
+
+/// An imported message can have a queue even when no owner has ever served it.
+#[test]
+fn the_first_owner_must_also_take_what_is_stored() {
+    let rt = Runtime::stepped(45);
+    let held = MemBacking::new();
+    assert!(held.put("doc", funga_trametes::encode_versioned(&Doc(77))).is_stored());
+    let (_, store) = rt.add(StorePlugin::with_sync_backing(held), "main").unwrap();
+    let saver = Saver {
+        store: store.api,
+        retry_after: Duration::ZERO,
+    };
+    let (_, face) = rt.add(saver, "saver").unwrap();
+    rt.run_until_settled(100_000);
+    assert_eq!((face.doc.owner(), face.rows.owner()), (None, None));
+    rt.add(
+        Owner {
+            deaf: true,
+            ..Owner::default()
+        },
+        "owner",
+    )
+    .unwrap();
+    rt.run_until_settled(100_000);
+    assert!(face.saved_doc.ready.get().unwrap().unwrap().error().is_some());
 }

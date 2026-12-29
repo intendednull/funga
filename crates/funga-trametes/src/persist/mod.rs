@@ -10,16 +10,18 @@
 
 mod family;
 mod family_save;
+mod progress;
 mod state;
 
 pub use family::{PersistFamilyPlugin, Portion};
 pub use family_save::{family_key, member_key};
 pub use state::PersistPlugin;
 
+use self::progress::{Attempt, Decision, Progress};
 use crate::envelope::{self, StoreError};
 use crate::messages::{Put, PutOutcome, StoreSync, check_entry};
 use funga_stroma::{
-    CallError, Codec, Config, Dep, In, Message, OwnerId, Read, Reply, RequestKind, Setup, SetupError, State, StateKind,
+    CallError, Codec, Config, In, Message, OwnerId, Read, Reply, RequestKind, Setup, SetupError, State, StateKind,
     StateSlot, To,
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,8 +33,7 @@ use std::time::Duration;
 pub enum PersistReady {
     /// What is stored has not been read, or not been taken by the owner; or there is no owner, and the next one will be given it.
     ///
-    /// Nothing tells the plugin that an owner has gone, unless members of its family go with it. It is noticed then, or when the next owner
-    /// has come, or at a [`PersistRetry`] or a [`PersistFlush`]. Until that this still says `Restored`.
+    /// When the owner goes, the plugin returns to `Pending` as soon as it handles the change.
     #[default]
     Pending,
     /// The state is what was stored, or `anything` is false and nothing was. From now on changes are saved.
@@ -113,12 +114,16 @@ impl<T: Codec, E: Codec + std::fmt::Display> RestoreAnswer for Result<T, E> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "$module/PersistRestore@1", reply = ())]
-struct RestoreNow;
+#[message(name = "$module/PersistRestore@2", reply = ())]
+struct RestoreNow(ReadStored);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "$module/PersistRead@1", reply = ())]
-struct ReadStored;
+#[message(name = "$module/PersistRead@2", reply = ())]
+enum ReadStored {
+    Begin,
+    RetryIfInterrupted,
+    Check,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "$module/PersistSave@1", reply = ())]
@@ -162,37 +167,49 @@ impl<S: StateKind + Codec> Options<S> {
     }
 }
 
-/// Why the owner has not got what is stored.
-struct NotGiven {
-    error: StoreError,
-    /// Nobody was there to take it, so nobody has refused it either.
-    nobody: bool,
+/// A module can stop between taking a request and answering it, and keep the same owner.
+enum RestoreError {
+    Stopped,
+    Failed(StoreError),
 }
 
-impl From<StoreError> for NotGiven {
+impl From<StoreError> for RestoreError {
     fn from(error: StoreError) -> Self {
-        Self { error, nobody: false }
+        Self::Failed(error)
     }
 }
 
-impl From<CallError> for NotGiven {
+impl From<CallError> for RestoreError {
     fn from(error: CallError) -> Self {
-        StoreError::from(error).into()
+        match error {
+            CallError::Stopped => Self::Stopped,
+            other => Self::Failed(other.into()),
+        }
     }
 }
 
 /// Gives the owner what was stored.
-async fn give<M>(apply: To<M>, message: M) -> Result<(), NotGiven>
+async fn give<M>(apply: To<M>, message: M) -> Result<(), RestoreError>
 where
     M: RequestKind + Codec,
     M::Reply: RestoreAnswer,
 {
-    let refused = |why: String| StoreError::Backend(format!("what was stored was not taken back: {why}"));
-    let answer = apply.ask(message).await.map_err(|e: CallError| NotGiven {
-        nobody: matches!(e, CallError::Gone(_) | CallError::Stopped),
-        error: refused(e.to_string()),
+    let refused = |why: String| {
+        RestoreError::Failed(StoreError::Backend(format!(
+            "what was stored was not taken back: {why}"
+        )))
+    };
+    // An import can hold a request until someone declares the message. The owner has
+    // finished setup, so a missing message here is a failure to restore.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+    if apply.status() == funga_stroma::Status::Empty {
+        return Err(refused(format!("no one serves {}", M::NAME)));
+    }
+    let answer = apply.ask(message).await.map_err(|e| match e {
+        CallError::Stopped => RestoreError::Stopped,
+        other => refused(other.to_string()),
     })?;
-    answer.refusal().map_or(Ok(()), |why| Err(refused(why).into()))
+    answer.refusal().map_or(Ok(()), |why| Err(refused(why)))
 }
 
 /// Whether the plugin is part of a WebAssembly module, and not of the program that loads modules.
@@ -210,32 +227,9 @@ fn largest<M: RequestKind>(to: To<M>) -> usize {
     queue.per_message()
 }
 
-/// Which owner was given what is stored, and what the restore leaves for the first attempt to save. It is not part of a commit, and it
-/// is still here when the group that saves has crashed.
-struct Known<T>(Arc<Mutex<Given<T>>>);
-
-struct Given<T> {
-    /// The owner that has taken it, and whether there was anything.
-    to: Option<(OwnerId, bool)>,
-    /// The last one to whom it was tried to give it.
-    tried: Option<OwnerId>,
-    /// An owner that did not take the message yet, and how often it was looked for.
-    awaited: Option<(OwnerId, u32)>,
-    start: T,
-}
-
-impl<T> Given<T> {
-    /// Has it given to `owner` anew after a while. Until then the owner counts as tried, so nobody else asks for it sooner. `false` if
-    /// that was done often enough, or if there is no clock.
-    fn look_again(&mut self, owner: OwnerId, restore: To<RestoreNow>) -> bool {
-        let looks = match self.awaited {
-            Some((awaited, looks)) if awaited == owner => looks + 1,
-            _ => 1,
-        };
-        self.awaited = Some((owner, looks));
-        looks <= LOOKS && funga_stroma::after(AWAIT, LOOK_AFTER, restore, RestoreNow).is_ok()
-    }
-}
+/// Both groups keep this across a crash. The lock is held only for a transition
+/// or to compare a value, never while waiting for the store or the owner.
+struct Known<T>(Arc<Mutex<Progress<OwnerId, T>>>);
 
 impl<T> Clone for Known<T> {
     fn clone(&self) -> Self {
@@ -243,25 +237,12 @@ impl<T> Clone for Known<T> {
     }
 }
 
-impl<T: Default> Known<T> {
+impl<T> Known<T> {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(Given {
-            to: None,
-            tried: None,
-            awaited: None,
-            start: T::default(),
-        })))
+        Self(Arc::default())
     }
 
-    /// What `ready` says if `now` has taken what is stored already. It is not read or given again then: the owner's state may be newer,
-    /// and whoever saves may be at work with what the first restore has found.
-    fn taken_by(&self, now: Option<OwnerId>) -> Option<PersistReady> {
-        let (to, anything) = self.lock().to?;
-        (Some(to) == now).then_some(PersistReady::Restored { anything })
-    }
-
-    /// Nothing that holds this can stop halfway, so what a panic elsewhere left is whole.
-    fn lock(&self) -> MutexGuard<'_, Given<T>> {
+    fn lock(&self) -> MutexGuard<'_, Progress<OwnerId, T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -271,63 +252,63 @@ struct Restore<S, T> {
     owner: Box<dyn Fn() -> Option<OwnerId> + Send + Sync>,
     options: Options<S>,
     known: Known<T>,
-    /// Asked for when the owner has gone, because whoever saves then looks for the next one.
+    /// Ask for another attempt if the owner changed during the restore.
     save: To<SaveNow>,
-    /// The restore itself, for when nobody was there to take what is stored.
-    again: To<RestoreNow>,
 }
 
 impl<S: StateKind + Codec, T: Default> Restore<S, T> {
-    /// Runs a restore, which is told who the owner is and whether it has the state already, and says whether anything was stored. If there is no
-    /// owner, whoever saves is asked to look for the next one.
-    ///
-    /// While a plugin is being set up, others see one of its slots after the other. So an owner may be there and the message that takes
-    /// what is stored not yet: then it is tried again after a while, up to [`LOOKS`] times.
-    async fn run<F: Future<Output = Result<(bool, T), NotGiven>>>(
+    /// Only the owner that took what was stored can go on to save changes.
+    async fn run<F: Future<Output = Result<(bool, T), RestoreError>>>(
         &self,
+        step: ReadStored,
         ready: &mut PersistReady,
         restore: impl FnOnce(OwnerId, bool) -> F,
     ) {
-        let Some(owner) = (self.owner)() else {
+        let changed = |ready: &mut PersistReady| {
             *ready = PersistReady::Pending;
             let _ = self.save.try_send(SaveNow);
-            return;
         };
-        // Two restores may have been asked for before the first one began. They run one after the other, so this is sure.
-        if let Some(restored) = self.known.taken_by(Some(owner)) {
-            *ready = restored;
-            return;
-        }
-        self.known.lock().tried = Some(owner);
-        // A module that restarts in place still has its state, which may be newer than what is stored.
+        let attempt = self.known.lock().step(step, (self.owner)());
         let still_there = ready.is_restored();
-        let restored = restore(owner, still_there).await;
+        let (owner, restored) = match attempt {
+            Attempt::Skip => return,
+            Attempt::Changed => return changed(ready),
+            Attempt::Exhausted(owner) => (
+                owner,
+                Err(StoreError::Backend("the restore was interrupted twice".into())),
+            ),
+            Attempt::Read(owner) => {
+                let result = match restore(owner, still_there).await {
+                    Ok(restored) => Ok(restored),
+                    Err(RestoreError::Failed(e)) => Err(e),
+                    Err(RestoreError::Stopped) if step == ReadStored::Begin => return,
+                    Err(RestoreError::Stopped) => Err(CallError::Stopped.into()),
+                };
+                (owner, result)
+            }
+        };
         let mut known = self.known.lock();
-        if (self.owner)() != Some(owner) {
-            // It went meanwhile, whatever was the answer. The next one gets it.
-            *ready = PersistReady::Pending;
-            known.tried = None;
-            let _ = self.save.try_send(SaveNow);
-            return;
+        if known.changed(owner, (self.owner)()) {
+            return changed(ready);
         }
         *ready = match restored {
             Ok((anything, start)) => {
-                (known.to, known.start) = (Some((owner, anything)), start);
+                known.given(owner, start);
                 PersistReady::Restored { anything }
             }
             // What the module has is right, and what is stored can only be older. Without knowing it, all is saved again.
-            Err(NotGiven { error: e, .. }) if still_there => {
+            Err(e) if still_there => {
                 funga_stroma::log(&format!("what is stored could not be compared after a restart: {e}"));
-                (known.to, known.start) = (Some((owner, true)), T::default());
+                known.given(owner, T::default());
                 PersistReady::Restored { anything: true }
             }
-            Err(NotGiven { nobody: true, .. }) if known.look_again(owner, self.again) => PersistReady::Pending,
-            Err(NotGiven { error: e, .. }) => {
+            Err(e) => {
                 // A plugin of the program would be marked as failed for good, also when the next owner has taken what is stored.
                 match self.options.halt && IN_A_MODULE {
                     true => envelope::halt(&e),
                     false => funga_stroma::log(&format!("what is stored was not restored: {e}")),
                 }
+                known.failed(owner);
                 PersistReady::Failed(e)
             }
         };
@@ -335,20 +316,27 @@ impl<S: StateKind + Codec, T: Default> Restore<S, T> {
 }
 
 fn on_restore_now<S: StateKind + Codec, T: Default + Send + 'static>(
-    _: In<RestoreNow>,
+    request: In<RestoreNow>,
     ready: &mut PersistReady,
     read: To<ReadStored>,
+    again: To<RestoreNow>,
     cfg: Config<Arc<Restore<S, T>>>,
 ) -> Result<(), CallError> {
-    if let Some(restored) = cfg.known.taken_by((cfg.owner)()) {
-        *ready = restored;
+    let step = request.into_inner().0;
+    let mut progress = cfg.known.lock();
+    if !progress.needs(step) {
         return Ok(());
     }
-    // If it is restored and nobody is known to have taken it, the module was restarted.
-    if !ready.is_restored() || cfg.known.lock().to.is_some() {
+    // A module keeps its own state across a restart. It can be newer than the store.
+    if step == ReadStored::Begin && (!IN_A_MODULE || !ready.is_restored()) {
         *ready = PersistReady::Pending;
     }
-    read.try_send(ReadStored)
+    progress.schedule(
+        step,
+        (cfg.owner)(),
+        |msg| read.try_send(msg),
+        |next| again.try_send(RestoreNow(next)),
+    )
 }
 
 /// The slots that both plugins have.
@@ -362,7 +350,7 @@ struct Slots {
 }
 
 impl Slots {
-    fn new<S: StateKind>(key: &funga_stroma::Key, s: &mut Setup) -> Self {
+    fn new<S: StateKind, T: Send + 'static>(key: &funga_stroma::Key, s: &mut Setup, known: Known<T>) -> Self {
         // A module that is restarted finds its states again, `ready` too, and then does not put what is stored over newer values.
         // One that was replaced by a build with another version of the state begins with an empty state, so there `ready` has to be
         // a new one as well: hence the name of the kind in its key.
@@ -373,7 +361,7 @@ impl Slots {
         let save = s.private_message::<SaveNow>(key);
         let retry = s.private_message::<PersistRetry>(key);
         let flush = s.private_message::<PersistFlush>(key);
-        s.actor(on_retry, (retry, ready.read_only(), restore, save));
+        s.actor(on_retry::<T>, (retry, known, save));
         Self {
             ready,
             health,
@@ -389,9 +377,8 @@ impl Slots {
         }
     }
 
-    /// The first restore, and a look for an owner if there is none yet.
+    /// Ask the saver to check the owner even if the state has no value yet.
     fn begin(&self) {
-        let _ = self.restore.try_send(RestoreNow);
         let _ = self.save.try_send(SaveNow);
     }
 }
@@ -405,19 +392,11 @@ fn check_owned(what: &str, owned: bool) -> Result<(), SetupError> {
     Err(SetupError::new(what, "a module can save only what it owns itself", fix))
 }
 
-fn on_retry(
-    _: In<PersistRetry>,
-    ready: Dep<PersistReady>,
-    restore: To<RestoreNow>,
-    save: To<SaveNow>,
-) -> Result<Reply<()>, CallError> {
-    // If the queue is full, that is on its way already.
-    let _ = match ready.value().is_restored() {
-        true => save.try_send(SaveNow),
-        // Also if it is pending: whoever was restoring may have crashed.
-        false => restore.try_send(RestoreNow),
-    };
-    Ok(Reply(()))
+fn on_retry<T: Send + 'static>(_: In<PersistRetry>, known: Config<Known<T>>, save: To<SaveNow>) -> Reply<()> {
+    known.lock().retry();
+    // If the queue is full, an attempt is on its way already.
+    let _ = save.try_send(SaveNow);
+    Reply(())
 }
 
 /// Stores one value; anything but "stored" is an error.
@@ -444,19 +423,16 @@ struct Saver {
 
 /// Names the timer. It belongs to the plugin that sets it, so two of them don't get in each other's way.
 const RETRY: &str = "persist-retry";
-/// The timer for the next look for an owner, and how long it takes.
-const LOOK: &str = "persist-look";
-const LOOK_AFTER: Duration = Duration::from_millis(250);
-/// The timer for an owner that does not take what is stored yet. Another name than [`LOOK`], since whoever saves sets that one at the same
-/// time, and the later of two timers with one name replaces the other.
-const AWAIT: &str = "persist-await";
-/// How often an owner is looked at that does not take what is stored, before that is a failure.
-const LOOKS: u32 = 40;
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+fn on_owner(_: funga_stroma::WatchOwner, save: To<SaveNow>) {
+    // An attempt already in the queue will also see the current owner.
+    let _ = save.try_send(SaveNow);
+}
 
 impl Saver {
-    /// The owner whose changes are to be saved now, or why there are none. If there is another owner than the one that was given
-    /// what is stored, the restore is asked for; if there is none, that is said by `ready`, and it is looked for again after a
-    /// while, because nothing tells that one has come if it brings no value.
+    /// Save only for the owner that took what was stored. Otherwise ask for a restore
+    /// or have `ready` say that the owner has gone.
     fn owner<T: Default>(
         &self,
         ready: &PersistReady,
@@ -464,32 +440,28 @@ impl Saver {
         known: &Known<T>,
         health: &mut PersistHealth,
     ) -> Result<OwnerId, String> {
-        let (to, tried) = {
-            let known = known.lock();
-            (known.to.map(|(to, _)| to), known.tried)
-        };
-        let why = match (ready, now) {
-            (PersistReady::Restored { .. }, Some(now)) if to == Some(now) => return Ok(now),
-            (_, None) => {
-                if *ready != PersistReady::Pending {
-                    let _ = self.restore.try_send(RestoreNow);
+        let mut progress = known.lock();
+        match progress.observe(now) {
+            Decision::Save(owner) if ready.is_restored() => return Ok(owner),
+            Decision::Failed => {
+                if let Some(e) = ready.error() {
+                    health.last_error = Some(e.to_string());
+                    return Err(format!("nothing is saved, because the restore failed: {e}"));
                 }
-                let _ = funga_stroma::after(LOOK, LOOK_AFTER, self.save, SaveNow);
-                "nothing is saved while the state has no owner".to_owned()
             }
-            (PersistReady::Failed(e), Some(now)) if tried == Some(now) => {
-                health.last_error = Some(e.to_string());
-                return Err(format!("nothing is saved, because the restore failed: {e}"));
-            }
-            (_, Some(now)) => {
-                if tried != Some(now) {
-                    // If the queue is full, it is asked for already.
-                    let _ = self.restore.try_send(RestoreNow);
+            Decision::Ask => {
+                if let Err(e) = self.restore.try_send(RestoreNow(ReadStored::Begin)) {
+                    *progress = Progress::Idle;
+                    return Err(e.to_string());
                 }
-                "nothing is saved before the restore has ended".to_owned()
             }
-        };
-        Err(why)
+            Decision::Wait | Decision::Save(_) => {}
+        }
+        Err(if now.is_none() {
+            "nothing is saved while the state has no owner".into()
+        } else {
+            "nothing is saved before the restore has ended".into()
+        })
     }
 
     /// The owner has gone during an attempt. That is no failure to be told: the next attempt, asked for here, looks who the owner is.
@@ -528,5 +500,60 @@ impl Saver {
             }
         }
         saved
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use funga_stroma::{Key, Plugin, Runtime};
+
+    #[derive(Debug, Clone, PartialEq, Eq, State)]
+    #[state(name = "test/Number@1", key = ())]
+    struct Number(u64);
+
+    struct TestRestore;
+    impl Plugin for TestRestore {
+        type Face = (Slots, Known<()>);
+
+        fn build(self, key: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let state = s.state_with((), Number(0)).read_only();
+            let known = Known::new();
+            let slots = Slots::new::<Number, _>(&key, s, known.clone());
+            let cfg = Arc::new(Restore {
+                owner: Box::new(move || state.owner()),
+                options: Options::<Number>::new(),
+                known: known.clone(),
+                save: slots.save,
+            });
+            async fn read(step: In<ReadStored>, ready: &mut PersistReady, cfg: Config<Arc<Restore<Number, ()>>>) {
+                cfg.run(step.into_inner(), ready, |_, _| async { Ok((true, ())) }).await;
+            }
+            s.group(slots.ready)
+                .on_with(
+                    slots.restore,
+                    on_restore_now::<Number, ()>,
+                    (slots.read, slots.restore, cfg.clone()),
+                )
+                .on_with(slots.read, read, cfg);
+            Ok((slots, known))
+        }
+    }
+
+    #[test]
+    fn a_full_read_mailbox_drains_before_the_restore_is_tried_again() {
+        let rt = Runtime::stepped(5);
+        let (_, (slots, known)) = rt.add(TestRestore, ()).unwrap();
+        assert_eq!(known.lock().observe(None), Decision::Ask);
+        slots.restore.try_send(RestoreNow(ReadStored::Begin)).unwrap();
+        // Let the request run before the checks in the private mailbox.
+        for _ in 0..funga_stroma::Queue::DEFAULT.places {
+            slots.read.try_send(ReadStored::Check).unwrap();
+        }
+        assert_eq!(slots.read.try_send(ReadStored::Check), Err(CallError::Full));
+        let outcome = rt.run_until_settled(1_000);
+        assert!(outcome.steps() < 1_000, "{outcome:?}");
+        let ready = slots.face.ready.get().unwrap().unwrap();
+        assert!(ready.is_restored(), "{ready:?}, {:?}", *known.lock());
     }
 }

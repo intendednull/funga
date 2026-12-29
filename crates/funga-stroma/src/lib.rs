@@ -15,6 +15,10 @@ pub mod faults;
 pub mod guide;
 pub mod handler;
 pub mod handles;
+#[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+mod owner;
+#[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+pub use owner::WatchOwner;
 pub mod params;
 pub mod pass;
 pub mod plugin;

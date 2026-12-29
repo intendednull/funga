@@ -158,7 +158,7 @@ fn whatever_makes_a_restore_fail_the_stored_value_stays_and_the_failure_is_told(
         ("the owner refuses it", whole.clone(), Owner::Refuses),
         ("the owner fails", whole.clone(), Owner::Fails),
         ("the owner panics", whole.clone(), Owner::Panics),
-        ("the owner is gone", whole, Owner::IsGone),
+        ("the restore message is gone", whole, Owner::IsGone),
     ];
     let mut lost = Vec::new();
     for (what, stored, owner) in ways {
@@ -166,11 +166,6 @@ fn whatever_makes_a_restore_fail_the_stored_value_stays_and_the_failure_is_told(
         assert!(store.held.put(KEY, stored.clone()).is_stored());
         store.get_fails.store(what == "the store fails", SeqCst);
         let (rt, app) = start(&store, owner);
-        if what == "the owner is gone" {
-            // It could be one that is still being set up, so it is waited for.
-            assert_eq!(app.persist.ready.get().unwrap(), Some(PersistReady::Pending));
-            rt.advance_by(Duration::from_secs(12), 100_000);
-        }
         let told = failure(&app.persist.ready.get().unwrap().unwrap()).is_some();
         set(&rt, &app, 5);
         store.get_fails.store(false, SeqCst);
@@ -435,4 +430,93 @@ fn a_change_at_any_moment_of_the_start_is_saved() {
         lost.len(),
         &lost[..lost.len().min(5)]
     );
+}
+
+#[test]
+fn an_interrupted_restore_starts_again_by_itself_but_retries_are_bounded() {
+    for seed in 1..=200 {
+        for once in [true, false] {
+            let store = Store::default();
+            assert!(store.held.put(KEY, encode_versioned(&Doc(77))).is_stored());
+            let rt = Runtime::stepped(seed);
+            let waits = AtomicU32::new(0);
+            rt.set_await_hook(move |p| {
+                if p.target.contains("PersistReady@1") && (waits.fetch_add(1, SeqCst) == 0 || !once) {
+                    CrashAction::Crash("interrupted".into())
+                } else {
+                    CrashAction::Continue
+                }
+            });
+            let (_, face) = rt.add(StorePlugin::with_sync_backing(store.clone()), "main").unwrap();
+            let (_, app) = rt
+                .add(
+                    App {
+                        api: face.api,
+                        owner: Owner::Takes,
+                    },
+                    (),
+                )
+                .unwrap();
+            let outcome = rt.advance_by(Duration::from_secs(60), 10_000);
+            assert!(outcome.steps() < 10_000, "{outcome:?}");
+            let ready = app.persist.ready.get().unwrap().unwrap();
+            assert_eq!(store.puts.load(SeqCst), 0, "seed {seed}, {ready:?}");
+            if once {
+                assert_eq!(rt.injected_crashes(), 1);
+                assert!(ready.is_restored(), "{ready:?}");
+                assert_eq!(app.doc.get().unwrap(), Some(Doc(77)));
+            } else {
+                assert_eq!(rt.injected_crashes(), 2, "seed {seed}, {ready:?}");
+                assert!(ready.error().is_some(), "{ready:?}");
+                rt.clear_await_hook();
+                rt.block_on(app.persist.retry.ask(PersistRetry)).unwrap().unwrap();
+                rt.run_until_settled(10_000);
+                assert!(app.persist.ready.get().unwrap().unwrap().is_restored());
+            }
+            assert_eq!(store.held.get(KEY).unwrap(), Some(encode_versioned(&Doc(77))));
+        }
+    }
+}
+
+/// At one percent, a turn can hold only one of the 64 places of any private mailbox.
+#[test]
+fn a_restore_can_start_with_one_staged_place() {
+    for (sender, total, crashes) in [(1, 50, 0), (25, 1, 1), (1, 1, 2)] {
+        let store = Store::default();
+        assert!(store.held.put(KEY, encode_versioned(&Doc(77))).is_stored());
+        let rt = Runtime::builder()
+            .stepped(4)
+            .staged_tell_sender_share_pct(sender)
+            .staged_tell_total_share_pct(total)
+            .build();
+        let waits = AtomicU32::new(0);
+        rt.set_await_hook(move |p| {
+            if p.target.contains("PersistReady@1") && waits.fetch_add(1, SeqCst) < crashes {
+                CrashAction::Crash("interrupted".into())
+            } else {
+                CrashAction::Continue
+            }
+        });
+        let (_, face) = rt.add(StorePlugin::with_sync_backing(store.clone()), "main").unwrap();
+        let (_, app) = rt
+            .add(
+                App {
+                    api: face.api,
+                    owner: Owner::Takes,
+                },
+                (),
+            )
+            .unwrap();
+        let outcome = rt.run_until_settled(10_000);
+        assert!(outcome.steps() < 10_000, "{outcome:?}");
+        let ready = app.persist.ready.get().unwrap().unwrap();
+        assert_eq!(rt.injected_crashes(), u64::from(crashes));
+        if crashes == 2 {
+            assert!(ready.error().is_some(), "{ready:?}");
+        } else {
+            assert!(ready.is_restored(), "{ready:?}");
+            assert_eq!(app.doc.get().unwrap(), Some(Doc(77)));
+        }
+        assert_eq!(store.puts.load(SeqCst), 0);
+    }
 }
