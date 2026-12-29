@@ -132,6 +132,11 @@ fn kills_and_restarts_from_several_threads_leave_a_module_that_runs() {
         assert!(t0.elapsed() < Duration::from_secs(10), "{status:?}: {health:?}");
         std::thread::sleep(Duration::from_millis(1));
     }
+    let health = m.m.health();
+    assert!(
+        health.restarts <= health.kills + health.requested_restarts,
+        "{health:?}"
+    );
     // Nor does a kill on its way outlive the module.
     std::thread::scope(|s| {
         s.spawn(|| (0..50).for_each(|_| rig.host.kill(&m.m)));

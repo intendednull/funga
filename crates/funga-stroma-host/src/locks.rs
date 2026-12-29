@@ -4,7 +4,7 @@
 //! other. A debug build looks at each lock whether it keeps to that, and panics if it does not. It also finds a thread that takes
 //! the same lock twice, which hangs at once with a mutex, and with a read lock as soon as somebody waits to write.
 //!
-//! The runtime's own locks come after `controls`, `live` and `exports`: these three are given back before the runtime is called.
+//! The runtime's own locks come after `live` and `exports`: both are given back before the runtime is called.
 //! They come before all others: the runtime asks for the account of a module while it holds the queue of a slot, and the rows of
 //! a family are gone through while the grants are asked about each.
 #![cfg_attr(
@@ -15,9 +15,7 @@ use std::ops::{Deref, DerefMut};
 
 /// The order. A lock with a larger number may be taken while one with a smaller number is held.
 pub(crate) mod rank {
-    /// What was asked for, and `Ctl::kill` and `Ctl::preempt` with it.
-    pub(crate) const CONTROLS: u8 = 0;
-    /// Who has the instance.
+    /// The instance and its pending controls.
     pub(crate) const LIVE: u8 = 1;
     pub(crate) const EXPORTS: u8 = 2;
     /// What each slot and family was charged. One at a time.
@@ -172,26 +170,26 @@ mod tests {
 
     #[test]
     fn locks_are_taken_in_order() {
-        let (controls, live) = (
-            Mutex::<_, { rank::CONTROLS }>::new(()),
+        let (live, exports) = (
             Mutex::<_, { rank::LIVE }>::new(()),
+            Mutex::<_, { rank::EXPORTS }>::new(()),
         );
         for _ in 0..2 {
-            let _controls = controls.lock();
             let _live = live.lock();
+            let _exports = exports.lock();
         }
-        let _live = live.lock();
+        let _exports = exports.lock();
     }
 
     #[test]
-    #[should_panic(expected = "lock order: 0 is taken while 1 is held")]
+    #[should_panic(expected = "lock order: 1 is taken while 2 is held")]
     fn the_wrong_order_is_noticed_by_one_thread_alone() {
-        let (controls, live) = (
-            Mutex::<_, { rank::CONTROLS }>::new(()),
+        let (live, exports) = (
             Mutex::<_, { rank::LIVE }>::new(()),
+            Mutex::<_, { rank::EXPORTS }>::new(()),
         );
+        let _exports = exports.lock();
         let _live = live.lock();
-        let _controls = controls.lock();
     }
 
     #[test]

@@ -383,8 +383,8 @@ fn clamp_seen_ver(v: u64) -> u64 {
 #[derive(Default)]
 pub struct Ctl {
     pub(crate) pause: AtomicBool,
-    /// Asked for and not carried out yet. Whoever carries it out takes it back ([`ModShared::take_kill`]); a restart that is
-    /// asked for later overtakes it.
+    /// A kill still to be carried out. A later request may replace a pending start,
+    /// but the guest being killed cannot commit even if a restart has been requested.
     pub(crate) kill: AtomicBool,
     pub(crate) throttle_pct: AtomicU32,
     pub(crate) stop: AtomicBool,
@@ -783,6 +783,7 @@ pub(crate) const GRANTS_CHANGED: u32 = u32::MAX - 3;
 pub(crate) struct DirtyQ {
     q: Mutex<(VecDeque<u32>, funga_stroma_core::SwSet<u32>)>,
     waker: Mutex<Option<Waker>>,
+    closed: AtomicBool,
     pub(crate) marks: AtomicU64,
 }
 impl DirtyQ {
@@ -790,12 +791,28 @@ impl DirtyQ {
         self.marks.fetch_add(1, Ordering::Relaxed);
         {
             let mut g = self.q.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
             if g.1.insert(a) {
                 g.0.push_back(a);
             }
         }
         // Not under the lock: whoever is woken may mark something itself.
         let waker = self.waker.lock().clone();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+    /// A late wake for an unloaded module has no more work to schedule.
+    fn close(&self) {
+        {
+            let mut q = self.q.lock();
+            self.closed.store(true, Ordering::Release);
+            q.0.clear();
+            q.1.clear();
+        }
+        let waker = self.waker.lock().take();
         if let Some(w) = waker {
             w.wake();
         }
@@ -814,6 +831,9 @@ impl DirtyQ {
         drop(before);
         if let Some(a) = self.pop() {
             return Poll::Ready(a);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(CONTROL);
         }
         Poll::Pending
     }
@@ -1013,19 +1033,119 @@ impl Drop for Charge {
 }
 
 // Shared module record
-/// Host-owned live guest instance container enabling host-direct `unload` and `kill` without
-/// waiting for a module worker turn when the module is not inside a WASM call.
-#[derive(Default)]
-pub(crate) struct LiveInstance {
-    pub(crate) guest: Option<Box<dyn Guest>>,
-    pub(crate) inst_scope: ScopeId,
-    pub(crate) in_call: bool,
-    /// A kill ends the instance just now, on the thread of whoever asked for it. `in_call` holds too, and the next instance
-    /// starts only after that.
-    killing: bool,
-    pub(crate) unloaded: bool,
-    pub(crate) tearing_down: bool,
-    pub(crate) unload_report: Option<UnloadReport>,
+mod lifecycle;
+pub(crate) use lifecycle::SwapReply;
+use lifecycle::{DirectFinish, GuestHold, KillAction, Lifecycle};
+
+/// For Funga's own tests only; not for external use and may change at any time.
+#[cfg(any(test, feature = "faults"))]
+#[doc(hidden)]
+pub mod __lifecycle_hook {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum At {
+        BeforeStart,
+        Setup,
+        BeforePublish,
+        Empty,
+        Refused,
+        Control,
+        BeforePermWait,
+        AsapPoll,
+        Backoff,
+        Last,
+        Turn,
+        Returned,
+        Direct,
+        DirectPublish,
+        Claimed,
+        Delay,
+    }
+
+    type Hook = (At, Box<dyn FnOnce()>);
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn step(at: At) {
+        let f = HOOK.with(|h| {
+            let mut slot = h.borrow_mut();
+            if slot.as_ref().is_some_and(|(point, _)| *point == at) {
+                slot.take().map(|(_, f)| f)
+            } else {
+                None
+            }
+        });
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    pub fn next(at: At, f: impl FnOnce() + 'static) -> bool {
+        HOOK.with(|h| h.borrow_mut().replace((at, Box::new(f))).is_none())
+    }
+
+    pub fn clear() {
+        HOOK.with(|h| {
+            let _ = h.borrow_mut().take();
+        });
+    }
+
+    pub fn is_empty() -> bool {
+        HOOK.with(|h| h.borrow().is_none())
+    }
+}
+
+/// For Funga's own tests only; not for external use and may change at any time.
+#[cfg(feature = "faults")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleProbe {
+    pub spent: u64,
+    pub has_control: bool,
+    pub is_asked: bool,
+    pub must_end: bool,
+    pub dirty_empty: bool,
+    pub in_call: bool,
+    pub has_guest: bool,
+}
+
+/// For Funga's own tests only; not for external use and may change at any time.
+#[cfg(feature = "faults")]
+impl Host {
+    #[doc(hidden)]
+    pub fn __lifecycle_probe(&self, m: &impl ModHandle) -> LifecycleProbe {
+        let m = m.mod_shared();
+        let life = m.live.lock();
+        LifecycleProbe {
+            spent: life.spent,
+            has_control: life.has_control(),
+            is_asked: m.is_asked(),
+            must_end: m.ctl.must_end(),
+            dirty_empty: m.dirty.is_empty(),
+            in_call: life.in_call,
+            has_guest: life.guest.is_some(),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn __trigger_unheeded(&self, m: &impl ModHandle) {
+        let m = m.mod_shared();
+        let asked = m.ctl.asked.load(Ordering::SeqCst);
+        let instance = m.ctl.instance.load(Ordering::SeqCst);
+        m.live.lock().unheeded(m, asked, instance);
+    }
+
+    #[doc(hidden)]
+    pub fn __set_restart(&self, m: &impl ModHandle, r: ModRestart) {
+        *m.mod_shared().restart.lock() = r;
+    }
+
+    #[doc(hidden)]
+    pub fn __health(&self, m: &impl ModHandle) -> ModHealthSnapshot {
+        m.mod_shared().health()
+    }
 }
 
 pub(crate) struct HostNamedTimerEntry {
@@ -1036,7 +1156,7 @@ pub(crate) struct HostNamedTimerEntry {
 
 /// Shared per-module host record (private fields; read-only getters and snapshots only).
 ///
-/// Its locks have an order (`locks::rank`): `controls`, `live` and `exports` first, then what was charged, the timers, the texts, the
+/// Its locks have an order (`locks::rank`): `live` and `exports` first, then what was charged, the timers, the texts, the
 /// grants, the registry, the declaration and the budget. All others are taken alone. The first three are given back before the
 /// runtime is called, a guest is dropped or a slot changes its status, for any of these may come back here.
 pub struct ModShared {
@@ -1095,7 +1215,6 @@ pub struct ModShared {
     pub(crate) decl_diffs: Mutex<Vec<DeclDiff>>,
     pub(crate) status_notify: Arc<Notify>,
     pub(crate) exports: Mutex<Vec<Arc<SlotCore>>, { rank::EXPORTS }>,
-    pub(crate) controls: Mutex<VecDeque<Control>, { rank::CONTROLS }>,
     pub(crate) restart: Mutex<ModRestart>,
     pub(crate) missing: Mutex<funga_stroma_core::func::MissingDep>,
     pub(crate) boundary: Arc<Boundary>,
@@ -1103,7 +1222,7 @@ pub struct ModShared {
     pub(crate) instance_gen: AtomicU64,
     pub(crate) last_swap_ns: AtomicU64,
     /// Host-owned live WASM instance slot.
-    pub(crate) live: Mutex<LiveInstance, { rank::LIVE }>,
+    pub(crate) live: Mutex<Lifecycle, { rank::LIVE }>,
     pub(crate) live_cv: Condvar,
     pub(crate) live_notify: Arc<Notify>,
     /// True while `Driver::run` is parked in its idle poll with no pending grants, lifecycle, or
@@ -2002,7 +2121,6 @@ impl ModShared {
     ///
     /// On a clock that is stepped by hand nothing runs beside a guest, so nobody could interrupt it.
     pub(crate) fn insist(&self) {
-        self.ctl.asked.fetch_add(1, Ordering::SeqCst);
         if self.sys.rt.is_virtual_clock() || self.insisting.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -2031,8 +2149,7 @@ impl ModShared {
                         wait = Duration::from_millis(2);
                     } else {
                         if ms >= patience {
-                            let first = m.ctl.unheeded.swap(instance, Ordering::SeqCst) != instance;
-                            m.health.kills.fetch_add(u64::from(first), Ordering::Relaxed);
+                            m.live.lock().unheeded(&m, now.0, instance);
                         }
                         if m.ctl.must_end() {
                             m.preempt_for_stop();
@@ -2045,38 +2162,6 @@ impl ModShared {
                 rt.sleep(wait).await;
             }
         });
-    }
-    fn is_asked(&self) -> bool {
-        let c = &self.ctl;
-        [&c.kill, &c.preempt, &c.stopping]
-            .iter()
-            .any(|a| a.load(Ordering::SeqCst))
-            && self.live.lock().unload_report.is_none()
-    }
-    /// Whether a kill was asked for, which the caller now carries out. The one of an unload stays: nothing comes after it.
-    pub(crate) fn take_kill(&self) -> bool {
-        let mut q = self.controls.lock();
-        if self.ctl.stop.load(Ordering::SeqCst) {
-            return self.ctl.kill.load(Ordering::SeqCst);
-        }
-        let asked = self.ctl.kill.swap(false, Ordering::SeqCst);
-        if asked {
-            q.retain(|c| !matches!(c, Control::RestartAfterKill { ended: false, .. }));
-        }
-        self.health.kills.fetch_add(u64::from(asked), Ordering::Relaxed);
-        asked
-    }
-    /// Whether another start is asked for already: then a setup that was interrupted has not failed.
-    fn start_is_asked(&self) -> bool {
-        let starts = |c: &Control| !matches!(c, Control::Swap(..));
-        self.controls.lock().iter().any(starts)
-    }
-    /// There is no instance, and none on its way: a kill has nothing to end. The controls that wait came after it.
-    fn forget_kill_of_nothing(&self) {
-        let _q = self.controls.lock();
-        if !self.ctl.stop.load(Ordering::SeqCst) {
-            self.ctl.kill.store(false, Ordering::SeqCst);
-        }
     }
     /// Clear urgent-stop priority when starting or restarting a live instance.
     pub(crate) fn clear_urgent_stop(&self) {
@@ -2155,6 +2240,13 @@ impl ModShared {
         guard
     }
     pub(crate) fn set_status(&self, s: ModStatus) {
+        let Some(s) = self.live.lock().transition(self, s) else {
+            return;
+        };
+        self.publish_status(s);
+    }
+
+    pub(crate) fn publish_status(&self, s: ModStatus) {
         let failed_reason = match &s {
             ModStatus::Stopped | ModStatus::Unloaded => {
                 self.set_ending(funga_stroma_core::ActorEnding::Stopped("stopped".into()));
@@ -2190,7 +2282,6 @@ impl ModShared {
             ModStatus::Loading | ModStatus::Starting | ModStatus::Restarting | ModStatus::WaitingForPermission(_)
         );
         let stopped = s == ModStatus::Stopped;
-        *self.status.lock() = s;
         if stopped {
             for e in self.exports_now().iter().filter(|e| !e.is_gone()) {
                 e.set_status(Status::Stopped);
@@ -2209,79 +2300,6 @@ impl ModShared {
             self.sys.module_is_settled(self.id, &exports);
         }
         self.status_notify.notify();
-    }
-    pub(crate) fn control(&self, c: Control) {
-        self.controls.lock().push_back(c);
-        self.dirty.mark(CONTROL);
-    }
-    /// Enqueue a control and arm `preempt` atomically under `self.controls.lock()` before marking
-    /// `CONTROL` dirty or calling `interrupt_now()`. Guarantees both:
-    /// 1. An immediately interrupted worker never sees `controls.is_empty()` (no false crash).
-    /// 2. A worker that pops this control cannot be hit by a late `preempt = true` store while
-    ///    running the replacement instance's `stroma_init`.
-    pub(crate) fn control_now(&self, c: Control) {
-        {
-            let mut q = self.controls.lock();
-            let restart = matches!(c, Control::Restart(_));
-            q.push_back(c);
-            self.ctl.preempt.store(true, Ordering::SeqCst);
-            if restart && !self.ctl.stop.load(Ordering::SeqCst) {
-                self.ctl.kill.store(false, Ordering::SeqCst);
-            }
-            self.ctl.resume();
-        }
-        self.dirty.mark(CONTROL);
-        self.interrupt_now();
-        self.insist();
-    }
-    /// The next one, but not before a kill is carried out: whatever waits came after it.
-    pub(crate) fn pop_control(&self) -> Option<Control> {
-        let mut q = self.controls.lock();
-        if self.ctl.kill.load(Ordering::SeqCst) && !self.ctl.stop.load(Ordering::SeqCst) {
-            return None;
-        }
-        let c = q.pop_front();
-        if q.is_empty() {
-            if !self.ctl.stop.load(Ordering::SeqCst) {
-                self.ctl.preempt.store(false, Ordering::SeqCst);
-            }
-        } else {
-            self.dirty.mark(CONTROL);
-        }
-        c
-    }
-    /// The next instance takes the place of the last one: `false` as long as a kill still ends that. From here on what was ordered
-    /// of the last one does not reach this one. What waits in `controls` does.
-    fn begin_instance(&self) -> Result<bool, String> {
-        let q = self.controls.lock();
-        let mut live = self.live.lock();
-        if live.unloaded || live.tearing_down {
-            return Err("module unloaded".into());
-        }
-        if self.ctl.kill.load(Ordering::SeqCst) {
-            return Err("killed by host".into());
-        }
-        if live.killing {
-            return Ok(false);
-        }
-        live.in_call = true;
-        self.ctl.instance.fetch_add(1, Ordering::SeqCst);
-        self.no_preempt_without(&q);
-        if !self.ctl.stop.load(Ordering::SeqCst) {
-            self.clear_urgent_stop();
-        }
-        Ok(true)
-    }
-    pub(crate) fn clear_preempt_if_idle(&self) {
-        self.no_preempt_without(&self.controls.lock());
-    }
-    /// Nothing waits in `q`: the instance is not interrupted for it.
-    fn no_preempt_without(&self, q: &VecDeque<Control>) {
-        if q.is_empty() && !self.ctl.stop.load(Ordering::SeqCst) {
-            self.ctl.preempt.store(false, Ordering::SeqCst);
-        } else if !q.is_empty() {
-            self.dirty.mark(CONTROL);
-        }
     }
 }
 
@@ -2313,14 +2331,10 @@ pub(crate) struct SwapPayload {
 }
 
 pub(crate) enum Control {
-    Swap(SwapPayload, Arc<dyn Fn(Result<Duration, String>) + Send + Sync>),
+    Swap(SwapPayload, SwapReply),
     Restart(String),
-    /// What follows a kill that the driver did not carry out itself. `ended`: it has ended an instance; otherwise there was none
-    /// just then, and it took the place of what the driver was about to do.
-    RestartAfterKill {
-        why: String,
-        ended: bool,
-    },
+    /// A direct kill has already charged the restart allowance.
+    Retry,
     Reclaim,
 }
 
@@ -3348,14 +3362,13 @@ impl Host {
             decl_diffs: Mutex::new(Vec::new()),
             status_notify: Notify::new(),
             exports: Mutex::new(vec![]),
-            controls: Mutex::new(VecDeque::new()),
             restart: Mutex::new(opts.restart),
             missing: Mutex::new(opts.missing),
             boundary: Arc::new(Boundary::default()),
             engine_name: Mutex::new("?"),
             instance_gen: AtomicU64::new(0),
             last_swap_ns: AtomicU64::new(0),
-            live: Mutex::new(LiveInstance::default()),
+            live: Mutex::new(Lifecycle::default()),
             live_cv: Condvar::new(),
             live_notify: Notify::new(),
             driver_parked: AtomicBool::new(false),
@@ -3843,12 +3856,16 @@ impl Host {
         Ok(())
     }
 
+    /// Ask `m` to give up its running instance until needed or asked again, according to
+    /// [`ModRestart::reclaim`]. See [`Host::kill`] for how it orders with a kill.
     pub fn reclaim(&self, m: &impl ModHandle) {
-        m.mod_shared().control_now(Control::Reclaim);
+        m.mod_shared().control(Control::Reclaim);
     }
 
+    /// Ask `m` to finish or interrupt its current work and start a fresh instance, resetting
+    /// its restart count. See [`Host::kill`] for how it orders with a kill.
     pub fn restart(&self, m: &impl ModHandle, why: &str) {
-        m.mod_shared().control_now(Control::Restart(why.into()));
+        m.mod_shared().control(Control::Restart(why.into()));
     }
 
     /// End the instance that `m` runs. From here on nothing that it does becomes real: what its handlers have not committed is
@@ -3858,18 +3875,18 @@ impl Host {
     /// The module then starts again if [`ModRestart::max`] leaves it a restart, and each kill takes one; otherwise it is
     /// [`ModStatus::Stopped`], and its exports are too. This takes no turn of the module, and no worker if it is idle.
     ///
-    /// | the module                    | is killed                                 | is asked to restart                    |
-    /// |-------------------------------|-------------------------------------------|----------------------------------------|
-    /// | has not run yet               | does not run; restart or stopped          | starts                                 |
-    /// | is setting up                 | the setup is undone; restart or stopped   | the setup is interrupted, then starts  |
-    /// | is in a turn, or waits in one | the turn is undone; restart or stopped    | the turn is interrupted, then starts   |
-    /// | is between two turns          | restart or stopped                        | has its last turn, then starts         |
-    /// | waits to start after a crash  | restart or stopped                        | starts at once                         |
-    /// | waits for a permission        | waits on, or stopped                      | waits on                               |
-    /// | is reclaimed                  | waits on, or stopped                      | starts                                 |
-    /// | is swapped                    | the swap is refused; restart or stopped   | as in the setup; the swap is refused   |
-    /// | is stopped or has failed      | nothing                                   | starts                                 |
-    /// | is unloaded                   | nothing                                   | nothing                                |
+    /// | the module                    | is killed                                 | is asked to restart                                      |
+    /// |-------------------------------|-------------------------------------------|----------------------------------------------------------|
+    /// | has not run yet               | does not run; restart or stopped          | starts                                                   |
+    /// | is setting up                 | the setup is undone; restart or stopped   | the setup is interrupted, then starts                    |
+    /// | is in a turn, or waits in one | the turn is undone; restart or stopped    | the turn is interrupted, then starts                     |
+    /// | is between two turns          | restart or stopped                        | has its last turn, then starts                           |
+    /// | waits to start after a crash  | restart or stopped                        | starts at once                                           |
+    /// | waits for a permission        | waits on, or stopped                      | waits on                                                 |
+    /// | is reclaimed                  | waits on, or stopped                      | starts                                                   |
+    /// | is swapped                    | the swap is refused; restart or stopped   | as in the setup; swap succeeds or is refused, then starts |
+    /// | is stopped or has failed      | nothing                                   | starts                                                   |
+    /// | is unloaded                   | nothing                                   | nothing                                                  |
     ///
     /// Of a kill and a restart, a reclaim or a swap the later one counts. A kill overtakes those that wait, and a swap among them
     /// is refused; a restart overtakes a kill that is not carried out yet. A restart, a reclaim or an unload that the module does
@@ -3877,77 +3894,52 @@ impl Host {
     /// same time. A turn that ends by itself before it is interrupted counts, unless the module was killed.
     pub fn kill(&self, m: &impl ModHandle) {
         let m = m.mod_shared();
-        let mut refused = Vec::new();
-        let taken = {
-            let mut q = m.controls.lock();
-            let mut live = m.live.lock();
-            if live.unloaded || live.tearing_down {
-                return;
+        let action = m.live.lock().kill(m);
+        match action {
+            KillAction::Done(refused) => {
+                lifecycle::refuse(refused, "killed by host");
             }
-            for c in std::mem::take(&mut *q) {
-                match c {
-                    Control::Swap(_, done) => refused.push(done),
-                    // An earlier kill was carried out: this is what follows it.
-                    c @ Control::RestartAfterKill { ended: true, .. } => q.push_back(c),
-                    Control::Restart(_) | Control::Reclaim | Control::RestartAfterKill { .. } => {}
+            KillAction::Direct {
+                guest,
+                inst_scope,
+                refused,
+            } => {
+                lifecycle::refuse(refused, "killed by host");
+                teardown_guest_instance_sync(m, Some(guest), inst_scope, true, "killed by host", false);
+                #[cfg(any(test, feature = "faults"))]
+                __lifecycle_hook::step(__lifecycle_hook::At::Direct);
+                loop {
+                    let step = m.live.lock().finish_direct_kill(m);
+                    match step {
+                        DirectFinish::Unload => {
+                            finish_unload_sync(m, None, 0);
+                            break;
+                        }
+                        DirectFinish::Publish(status) => {
+                            if let Some(status) = status {
+                                m.publish_status(status);
+                            }
+                            #[cfg(any(test, feature = "faults"))]
+                            __lifecycle_hook::step(__lifecycle_hook::At::DirectPublish);
+                        }
+                        DirectFinish::Done { wake } => {
+                            if wake {
+                                m.dirty.mark(CONTROL);
+                            }
+                            break;
+                        }
+                    }
                 }
+                m.live_notify.notify();
             }
-            // Between two instances: the driver may have left its wait for one of those that were just taken away.
-            let between = matches!(
-                *m.status.lock(),
-                ModStatus::Loading | ModStatus::Starting | ModStatus::Restarting
-            );
-            if between && !live.in_call && live.guest.is_none() && q.is_empty() {
-                q.push_back(Control::RestartAfterKill {
-                    why: "killed by host".into(),
-                    ended: false,
-                });
+            KillAction::Armed(refused) => {
+                lifecycle::refuse(refused, "killed by host");
+                m.ctl.resume();
+                m.preempt_for_stop();
+                m.dirty.mark(CONTROL);
+                m.insist();
             }
-            if q.is_empty() {
-                m.ctl.preempt.store(false, Ordering::SeqCst);
-            }
-            if !live.in_call && live.guest.is_some() {
-                let g = live.guest.take();
-                (live.in_call, live.killing) = (true, true);
-                Some((g, std::mem::replace(&mut live.inst_scope, 0)))
-            } else {
-                m.ctl.kill.store(true, Ordering::SeqCst);
-                None
-            }
-        };
-        for done in refused {
-            done(Err("killed by host".into()));
         }
-        if let Some((guest, inst_scope)) = taken {
-            m.health.kills.fetch_add(1, Ordering::Relaxed);
-            teardown_guest_instance_sync(m, guest, inst_scope, true, "killed by host", false);
-            if m.restart.lock().max == 0 {
-                m.set_status(ModStatus::Stopped);
-            } else {
-                m.set_status(ModStatus::Restarting);
-                m.control(Control::RestartAfterKill {
-                    why: "killed by host".into(),
-                    ended: true,
-                });
-            }
-            let unload = {
-                let mut live = m.live.lock();
-                (live.in_call, live.killing) = (false, false);
-                // Whoever asked for that meanwhile waits for it.
-                live.tearing_down = live.unloaded;
-                m.live_cv.notify_all();
-                live.unloaded
-            };
-            if unload {
-                finish_unload_sync(m, None, 0);
-            }
-            m.live_notify.notify();
-            return;
-        }
-        m.ctl.resume();
-        m.preempt_for_stop();
-        m.dirty.mark(CONTROL);
-        m.insist();
     }
 
     /// Host-direct unload helper:
@@ -3958,27 +3950,30 @@ impl Host {
     ///   `stop + preempt` (and `kill` if `arm_kill`), fires `preempt_for_stop()` / `interrupt_now()`,
     ///   and returns `None` so the caller awaits `live_cv` / `live_notify` while the interrupted call unwinds.
     pub(crate) fn unload_direct_or_arm(m: &ModShared, arm_kill: bool) -> Option<UnloadReport> {
-        let taken = {
+        // Withdraw owner acceptance before setting `unloaded`, unless a graceful unload is
+        // letting a running turn finish. Otherwise `start()` could publish an owner right
+        // before `checkin_guest()` tears the scope down.
+        if arm_kill || m.status() != ModStatus::Running {
+            m.sys.mark_scope_stopping(m.scope);
+        }
+        let (refused, taken) = {
             let mut live = m.live.lock();
             if let Some(rep) = live.unload_report.clone() {
                 return Some(rep);
             }
-            live.unloaded = true;
-            m.ctl.stop.store(true, Ordering::SeqCst);
-            m.ctl.preempt.store(true, Ordering::SeqCst);
-            if arm_kill {
-                m.ctl.kill.store(true, Ordering::SeqCst);
-            }
-            m.ctl.resume();
-            if !live.in_call && !live.tearing_down {
+            let refused = live.unload(m, arm_kill);
+            let taken = if !live.in_call && !live.tearing_down {
                 live.tearing_down = true;
                 let g = live.guest.take();
                 let sc = std::mem::replace(&mut live.inst_scope, 0);
                 Some((g, sc))
             } else {
                 None
-            }
+            };
+            (refused, taken)
         };
+        lifecycle::refuse(refused, "module unloaded");
+        m.ctl.resume();
         if let Some((guest, inst_scope)) = taken {
             return Some(finish_unload_sync(m, guest, inst_scope));
         }
@@ -3993,7 +3988,8 @@ impl Host {
     }
 
     /// Non-blocking unload initiation (safe on single-threaded stepped and `wasm32` runtimes).
-    /// Tears down directly on the caller when idle.
+    /// Tears down directly on the caller when idle. Unload takes precedence over any pending
+    /// kill, restart, reclaim or swap; a queued swap is refused.
     pub fn unload_nowait(&self, m: &impl ModHandle) {
         let m = m.mod_shared();
         let _ = Self::unload_direct_or_arm(m, true);
@@ -4021,7 +4017,8 @@ impl Host {
     }
 
     /// Async unload (safe on single-threaded stepped and `wasm32` runtimes without blocking OS threads).
-    /// Needs no turn of the module or any module worker when the module is idle.
+    /// Needs no turn of the module or any module worker when the module is idle. Unload takes
+    /// precedence over any pending kill, restart, reclaim or swap; a queued swap is refused.
     pub async fn unload_async(&self, m: &impl ModHandle) -> Result<UnloadReport, String> {
         let m = m.mod_shared();
         if let Some(rep) = Self::unload_direct_or_arm(m, true) {
@@ -4032,7 +4029,7 @@ impl Host {
             if let Some(rep) = Self::try_complete_unload_now(m) {
                 return Ok(rep);
             }
-            m.ctl.kill.store(true, Ordering::SeqCst);
+            m.force_unload();
             m.preempt_for_stop();
             listener.changed().await;
         }
@@ -4041,7 +4038,8 @@ impl Host {
     /// Cooperative-then-forceful async unload usable on all runtimes (including `wasm32` browser
     /// hosts): when the module is idle, finishes immediately on the host with no module turns;
     /// when a call is in flight, allows up to `grace` before arming `kill` and invoking the
-    /// interrupt hook.
+    /// interrupt hook. Unload takes precedence over any pending kill, restart, reclaim or swap;
+    /// a queued swap is refused.
     pub async fn unload_graceful_async(&self, m: &impl ModHandle, grace: Duration) -> Result<UnloadReport, String> {
         let m = m.mod_shared();
         if let Some(rep) = Self::unload_direct_or_arm(m, false) {
@@ -4065,8 +4063,7 @@ impl Host {
                 }
             }
         }
-        m.ctl.preempt.store(true, Ordering::SeqCst);
-        m.ctl.kill.store(true, Ordering::SeqCst);
+        m.force_unload();
         m.preempt_for_stop();
         loop {
             if let Some(rep) = Self::try_complete_unload_now(m) {
@@ -4121,13 +4118,10 @@ impl Host {
     ) -> Result<SwapReport, String> {
         let gap_clock = rt_clock_kind(&self.sys.rt);
         let (tx, rx) = funga_stroma_core::chan::request::reply_pair::<Result<Duration, String>>(None);
-        let tx = Arc::new(parking_lot::Mutex::new(Some(tx)));
         m.control(Control::Swap(
             payload,
-            Arc::new(move |r| {
-                if let Some(t) = tx.lock().take() {
-                    t.send(Ok(r));
-                }
+            SwapReply::new(move |r| {
+                tx.send(Ok(r));
             }),
         ));
         let gap = rx.await.map_err(|e| e.to_string())??;
@@ -4228,7 +4222,7 @@ pub(crate) fn teardown_guest_instance_sync(
         }
     }
     while let Some(x) = m.dirty.pop() {
-        if x == CONTROL && !m.controls.lock().is_empty() {
+        if x == CONTROL && m.has_control() {
             m.dirty.mark(CONTROL);
             break;
         }
@@ -4260,14 +4254,12 @@ pub(crate) fn finish_unload_sync(m: &ModShared, guest: Option<Box<dyn Guest>>, i
     };
     {
         let mut live = m.live.lock();
-        live.in_call = false;
-        live.tearing_down = false;
-        live.unloaded = true;
+        live.unloaded(m);
         live.unload_report = Some(rep.clone());
         m.live_cv.notify_all();
     }
     m.live_notify.notify();
-    m.dirty.mark(CONTROL);
+    m.dirty.close();
     rep
 }
 
@@ -4313,7 +4305,7 @@ pub(crate) async fn run_module_driver(
         return;
     }
     let mut d = Driver::new_sharded(m.clone(), factory, imports, use_shard);
-    if !d.wait_until_required_permissions_restored(true).await {
+    if !d.wait_until_required_permissions_restored(true, None).await {
         return;
     }
     if m.is_unloaded() {
@@ -4519,7 +4511,6 @@ pub(crate) struct Driver {
     pub(crate) factory: Arc<dyn GuestFactory>,
     pub(crate) guest: Option<Box<dyn Guest>>,
     pub(crate) inst_scope: ScopeId,
-    crashes: u32,
     ever_ready: bool,
     /// Set whenever a WASM guest call returned `Err` (trap or async epoch interrupt), so
     /// `teardown` never invokes `EntryBody::Stop` on a guest instance whose Rust `RefCell` or
@@ -4558,7 +4549,7 @@ enum Waited {
 }
 
 enum Checkout {
-    Ready,
+    Ready(GuestHold),
     NoGuest,
     Unloaded,
 }
@@ -4575,7 +4566,6 @@ impl Driver {
             factory,
             guest: None,
             inst_scope: 0,
-            crashes: 0,
             ever_ready: false,
             guest_corrupted: false,
             trap_counted_in_call: false,
@@ -4594,13 +4584,13 @@ impl Driver {
         }
         if self.guest.is_some() {
             live.in_call = true;
-            return Checkout::Ready;
+            return Checkout::Ready(GuestHold::new(self.m.clone()));
         }
         if let Some(g) = live.guest.take() {
             live.in_call = true;
             self.guest = Some(g);
             self.inst_scope = live.inst_scope;
-            Checkout::Ready
+            Checkout::Ready(GuestHold::new(self.m.clone()))
         } else {
             Checkout::NoGuest
         }
@@ -4609,14 +4599,20 @@ impl Driver {
     /// Return the checked-out guest instance back to `ModShared::live`, or immediately run
     /// synchronous unload finalization if `Host::unload*` arrived while the call was in flight.
     /// Returns `true` when the module has been unloaded and `Driver::run` must exit.
-    fn checkin_guest(&mut self) -> bool {
+    fn checkin_guest(&mut self, hold: Option<GuestHold>) -> bool {
         let unload_work = {
             let mut live = self.m.live.lock();
             if live.killing {
+                if let Some(h) = hold {
+                    h.disarm();
+                }
                 return live.unloaded;
             }
             if live.unloaded {
                 live.in_call = false;
+                if let Some(h) = hold {
+                    h.disarm();
+                }
                 let need_finish = live.unload_report.is_none() && !live.tearing_down;
                 if need_finish {
                     live.tearing_down = true;
@@ -4635,6 +4631,9 @@ impl Driver {
                 }
                 live.inst_scope = self.inst_scope;
                 live.in_call = false;
+                if let Some(h) = hold {
+                    h.disarm();
+                }
                 self.m.live_cv.notify_all();
                 None
             }
@@ -4648,6 +4647,12 @@ impl Driver {
             return true;
         }
         self.m.live_notify.notify();
+        #[cfg(any(test, feature = "faults"))]
+        __lifecycle_hook::step(if self.m.live.lock().guest.is_some() {
+            __lifecycle_hook::At::Returned
+        } else {
+            __lifecycle_hook::At::Empty
+        });
         false
     }
 
@@ -4707,21 +4712,17 @@ impl Driver {
 
     /// If an initial start (`!self.ever_ready`) fails during instantiation or `Init`,
     /// scrub every runtime object created under `self.m.scope` during the failed attempt while
-    /// keeping static declared export records in `Status::Failed`.
+    /// keeping the static exports until the next lifecycle decision.
     fn cleanup_failed_initial_start(&mut self, static_export_ids: &HashSet<u64>, reason: &str) {
         if self.ever_ready {
             return;
         }
-        // After a kill the status of the module says what becomes of them, and of those who wait there.
-        // The same if it waits for a permission, or is to start again.
-        let killed = self.m.ctl.kill.load(Ordering::SeqCst);
-        let goes_on = killed || self.unmet.is_some() || self.m.start_is_asked();
+        // Only a terminal failure may drain the static exports. A pending swap or
+        // restart must still be able to serve requests that arrived during setup.
         let declared = |e: &Arc<SlotCore>| static_export_ids.contains(&e.id);
         for e in &self.m.exports_now() {
             if !declared(e) {
                 self.m.sys.remove_slot(e, reason);
-            } else if !goes_on {
-                ModShared::fail_slot_and_drain(&self.m.sys, e, reason);
             }
         }
         self.m.exports.lock().retain(declared);
@@ -4896,8 +4897,8 @@ impl Driver {
         if self.m.ctl.stop.load(Ordering::SeqCst) || !self.m.take_kill() {
             return false;
         }
-        self.crashes += 1;
-        let stays = self.crashes > self.m.restart.lock().max;
+        let spent = self.m.live.lock().spent;
+        let stays = spent > u64::from(self.m.restart.lock().max);
         if stays {
             self.m.set_status(ModStatus::Stopped);
         }
@@ -4912,6 +4913,8 @@ impl Driver {
 
     /// [`Self::start`] has not brought an instance: whether there is one after all. It was killed, or it failed.
     async fn not_started(&mut self, why: String) -> bool {
+        #[cfg(any(test, feature = "faults"))]
+        __lifecycle_hook::step(__lifecycle_hook::At::Refused);
         if self.m.is_unloaded() {
             return false;
         }
@@ -4920,7 +4923,7 @@ impl Driver {
             return self.after_kill().await;
         }
         if self.unmet.is_some() {
-            return Box::pin(self.wait_until_required_permissions_restored(true)).await;
+            return Box::pin(self.wait_until_required_permissions_restored(true, None)).await;
         }
         if self.m.start_is_asked() {
             self.m.set_status(ModStatus::Restarting);
@@ -4952,18 +4955,21 @@ impl Driver {
         missing
     }
 
-    fn has_guest(&self) -> bool {
-        self.guest.is_some() || self.m.live.lock().guest.is_some()
-    }
-
     pub async fn start(&mut self) -> Result<(), String> {
         self.unmet = None;
         let mut changes = self.m.live_notify.listener();
-        while !self.m.begin_instance()? {
-            changes.changed().await;
-        }
+        #[cfg(any(test, feature = "faults"))]
+        __lifecycle_hook::step(__lifecycle_hook::At::BeforeStart);
+        let hold = loop {
+            match self.m.begin_instance()? {
+                Some(h) => break h,
+                None => changes.changed().await,
+            }
+        };
         self.guest_corrupted = false;
         self.m.set_status(ModStatus::Starting);
+        #[cfg(any(test, feature = "faults"))]
+        __lifecycle_hook::step(__lifecycle_hook::At::Setup);
         let exports = self.m.exports_now();
         for e in exports.iter().filter(|e| !matches!(e.status(), Status::Ready)) {
             e.set_status(Status::Starting);
@@ -4996,7 +5002,8 @@ impl Driver {
                 let _ = self.m.sys.stop_scope_sync(self.inst_scope, false, &e);
                 self.inst_scope = 0;
                 self.cleanup_failed_initial_start(&static_export_ids, &e);
-                let _ = self.checkin_guest();
+                self.m.live.lock().guest_torn_down(&self.m);
+                let _ = self.checkin_guest(Some(hold));
                 return Err(e);
             }
         };
@@ -5006,7 +5013,7 @@ impl Driver {
         }
         if self.m.is_unloaded() {
             self.guest = Some(g);
-            let _ = self.checkin_guest();
+            let _ = self.checkin_guest(Some(hold));
             return Err("module unloaded".into());
         }
         *self.m.engine_name.lock() = g.engine();
@@ -5029,7 +5036,7 @@ impl Driver {
             let full_msg = self.m.keep_text(&format!("init failed: {e}; guest log: {tail}"));
             self.m.note_trace(&full_msg);
             if self.m.is_unloaded() {
-                let _ = self.checkin_guest();
+                let _ = self.checkin_guest(Some(hold));
                 return Err("module unloaded".into());
             }
             let is_limit = matches!(e, GuestErr::FuelExhausted(_) | GuestErr::WallTimeout(_))
@@ -5047,10 +5054,9 @@ impl Driver {
             if is_limit {
                 self.m.health.limit_kills.fetch_add(1, Ordering::Relaxed);
             }
-            self.teardown(true, &sanitize_guest_err(&e), false).await;
+            self.teardown(true, &sanitize_guest_err(&e), false, Some(hold)).await;
             self.cleanup_failed_initial_start(&static_export_ids, &full_msg);
             self.m.clear_urgent_stop();
-            let _ = self.checkin_guest();
             return Err(full_msg);
         }
 
@@ -5086,7 +5092,7 @@ impl Driver {
                 let full_msg = self.m.keep_text(&format!("init failed: {e}; guest log: {tail}"));
                 self.m.note_trace(&full_msg);
                 if self.m.is_unloaded() {
-                    let _ = self.checkin_guest();
+                    let _ = self.checkin_guest(Some(hold));
                     return Err("module unloaded".into());
                 }
                 let is_limit = matches!(e, GuestErr::FuelExhausted(_) | GuestErr::WallTimeout(_))
@@ -5105,10 +5111,9 @@ impl Driver {
                 if is_limit {
                     self.m.health.limit_kills.fetch_add(1, Ordering::Relaxed);
                 }
-                self.teardown(true, &sanitize_guest_err(&e), false).await;
+                self.teardown(true, &sanitize_guest_err(&e), false, Some(hold)).await;
                 self.cleanup_failed_initial_start(&static_export_ids, &full_msg);
                 self.m.clear_urgent_stop();
-                let _ = self.checkin_guest();
                 return Err(full_msg);
             }
         }
@@ -5120,17 +5125,17 @@ impl Driver {
             if let Some(mut st) = self.st_opt() {
                 st.abort_init_turn();
             }
-            let _ = self.checkin_guest();
+            let _ = self.checkin_guest(Some(hold));
             return Err("module unloaded".into());
         }
         let halted_opt = self.st_opt().and_then(|mut st| st.take_halted_failed());
         if let Some(halted) = halted_opt {
-            return Err(self.setup_failed(halted, &static_export_ids).await);
+            return Err(self.setup_failed(halted, &static_export_ids, hold).await);
         }
         let setup_err_opt = self.st_opt().and_then(|st| st.setup_error.clone());
         if let Some(setup_err) = setup_err_opt {
             self.unmet = self.st_opt().and_then(|mut st| st.unmet.take());
-            return Err(self.setup_failed(setup_err, &static_export_ids).await);
+            return Err(self.setup_failed(setup_err, &static_export_ids, hold).await);
         }
         let diffs = self
             .st_opt()
@@ -5140,16 +5145,18 @@ impl Driver {
             *self.m.decl_diffs.lock() = diffs.clone();
             let summary = diffs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("; ");
             let msg = format!("declared-vs-actual mismatch: {summary}");
-            return Err(self.setup_failed(msg, &static_export_ids).await);
+            return Err(self.setup_failed(msg, &static_export_ids, hold).await);
         }
 
         // Start succeeded; commit everything staged during `Init` atomically.
         if self.m.ctl.must_end() {
-            return Err(self.setup_failed("killed by host".into(), &static_export_ids).await);
+            return Err(self
+                .setup_failed("killed by host".into(), &static_export_ids, hold)
+                .await);
         }
         let committed = self.st_opt().map_or(Ok(()), |mut st| st.commit_init_turn());
         if let Err(e) = committed {
-            return Err(self.setup_failed(e.to_string(), &static_export_ids).await);
+            return Err(self.setup_failed(e.to_string(), &static_export_ids, hold).await);
         }
         *self.m.decl_diffs.lock() = Vec::new();
         self.after_call().await;
@@ -5182,27 +5189,27 @@ impl Driver {
             })
             .unwrap_or_default();
         self.ever_ready = true;
-        if self.checkin_guest() {
+        // Publish the owners and status while the driver still holds the guest.
+        // Once returned, the guest can be killed and the module unloaded directly.
+        if !self.m.is_unloaded() {
+            #[cfg(any(test, feature = "faults"))]
+            __lifecycle_hook::step(__lifecycle_hook::At::BeforePublish);
+            self.m.sys.publish_module_owners(self.m.scope, declared);
+            self.m.set_status(ModStatus::Running);
+        }
+        if self.checkin_guest(Some(hold)) {
             return Err("module unloaded".into());
         }
-        self.m.sys.publish_module_owners(self.m.scope, declared);
-        self.m.set_status(ModStatus::Running);
         Ok(())
     }
 
     /// The setup has run and does not count: it is undone, and the module has failed for this reason.
-    async fn setup_failed(&mut self, why: String, static_export_ids: &HashSet<u64>) -> String {
+    async fn setup_failed(&mut self, why: String, static_export_ids: &HashSet<u64>, hold: GuestHold) -> String {
         if let Some(mut st) = self.st_opt() {
             st.abort_init_turn();
         }
-        self.teardown(false, &why, false).await;
+        self.teardown(false, &why, false, Some(hold)).await;
         self.cleanup_failed_initial_start(static_export_ids, &why);
-        if !self.m.ctl.kill.load(Ordering::SeqCst) && self.unmet.is_none() {
-            for e in &self.m.exports_now() {
-                e.set_status(Status::Failed(why.clone()));
-            }
-        }
-        let _ = self.checkin_guest();
         why
     }
 
@@ -5298,13 +5305,16 @@ impl Driver {
         }
     }
 
-    async fn teardown(&mut self, crash: bool, reason: &str, remove_exported: bool) {
+    async fn teardown(&mut self, crash: bool, reason: &str, remove_exported: bool, mut hold: Option<GuestHold>) {
         if self.guest.is_none() {
             let mut live = self.m.live.lock();
             if let Some(g) = live.guest.take() {
                 self.guest = Some(g);
                 self.inst_scope = std::mem::replace(&mut live.inst_scope, 0);
                 live.in_call = true;
+                if hold.is_none() {
+                    hold = Some(GuestHold::new(self.m.clone()));
+                }
             } else if live.inst_scope != 0 && self.inst_scope == 0 {
                 self.inst_scope = std::mem::replace(&mut live.inst_scope, 0);
             }
@@ -5316,7 +5326,7 @@ impl Driver {
             && !self.m.ctl.stop.load(Ordering::Acquire)
         {
             // From here on it has its own time.
-            self.m.ctl.stopping.store(true, Ordering::SeqCst);
+            self.m.live.lock().last_turn(&self.m, true);
             self.m.insist();
             let mut stop_buf = Vec::with_capacity(64);
             let was_restarted = self.m.restarted_in_place.load(Ordering::Acquire);
@@ -5341,7 +5351,7 @@ impl Driver {
                 entry.encode_into(&mut stop_buf);
             }
             let _ = self.enter_and_apply(&stop_buf, EntryContext::Stop, || {}).await;
-            self.m.ctl.stopping.store(false, Ordering::SeqCst);
+            self.m.live.lock().last_turn(&self.m, false);
             if let Some(mut st) = self.st_opt() {
                 st.set_in_stop(false);
                 // What the module's handlers had staged goes before anybody hears that they ended.
@@ -5363,14 +5373,13 @@ impl Driver {
             let inst_scope = std::mem::replace(&mut self.inst_scope, 0);
             teardown_guest_instance_sync(&self.m, None, inst_scope, crash, reason, remove_exported);
         }
-        let _ = self.checkin_guest();
+        self.m.live.lock().guest_torn_down(&self.m);
+        let _ = self.checkin_guest(hold);
     }
 
-    async fn restart_requested(&mut self, reason: String) -> bool {
+    async fn restart_requested(&mut self, reason: String, hold: Option<GuestHold>) -> bool {
         self.m.set_status(ModStatus::Restarting);
-        self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
-        self.m.health.requested_restarts.fetch_add(1, Ordering::Relaxed);
-        self.teardown(false, &reason, false).await;
+        self.teardown(false, &reason, false, hold).await;
         if self.m.is_unloaded() {
             return false;
         }
@@ -5378,7 +5387,11 @@ impl Driver {
             self.m.set_status(ModStatus::Stopped);
             return false;
         }
-        self.m.clear_preempt_if_idle();
+        if !self.host_view().check_permissions(&self.m, &self.imports).is_empty() {
+            #[cfg(any(test, feature = "faults"))]
+            __lifecycle_hook::step(__lifecycle_hook::At::BeforePermWait);
+            return self.wait_until_required_permissions_restored(true, None).await;
+        }
         self.m.restarted_in_place.store(true, Ordering::Release);
         match self.start().await {
             Ok(()) => true,
@@ -5386,10 +5399,9 @@ impl Driver {
         }
     }
 
-    async fn restart_after_crash(&mut self, reason: String) -> bool {
+    async fn restart_after_crash(&mut self, reason: String, hold: Option<GuestHold>) -> bool {
         self.m.set_status(ModStatus::Restarting);
-        self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
-        self.teardown(true, &reason, false).await;
+        self.teardown(true, &reason, false, hold).await;
         if self.m.is_unloaded() {
             return false;
         }
@@ -5399,35 +5411,33 @@ impl Driver {
     /// Start again after a while, if a restart is left. A kill on the way takes another. Whether the module runs, or was asked
     /// for something else; if not it has failed, or is stopped if it was a kill that took the last restart.
     async fn start_again(&mut self, mut reason: String, mut killed: bool) -> bool {
+        if !killed {
+            self.m.live.lock().charge();
+        }
         loop {
             let pol = *self.m.restart.lock();
-            self.crashes += 1;
-            if self.crashes > pol.max {
-                if killed {
-                    self.m.set_status(ModStatus::Stopped);
-                    return false;
-                }
-                let why = format!("gave up after {} crashes: {reason}", self.crashes - 1);
-                for e in &self.m.exports_now() {
-                    e.set_status(Status::Failed(why.clone()));
-                    if let Some(Erased::Req(r)) = self.m.sys.erased(e) {
-                        for env in r.try_recv_all() {
-                            if let Some(reply) = env.reply {
-                                reply(Err(CallError::Failed(why.clone())));
-                            }
-                        }
-                    }
-                }
-                self.m.set_status(ModStatus::Failed(why));
+            let spent = self.m.live.lock().spent;
+            if self.m.has_control() {
+                self.m.dirty.mark(CONTROL);
+                return true;
+            }
+            if spent > u64::from(pol.max) {
+                let status = if killed {
+                    ModStatus::Stopped
+                } else {
+                    ModStatus::Failed(format!("gave up after {} crashes: {reason}", spent - 1))
+                };
+                self.m.set_status(status);
                 return false;
             }
             self.m.set_status(ModStatus::Restarting);
-            self.m.clear_preempt_if_idle();
-            let d = (pol.base * 2u32.saturating_pow(self.crashes - 1)).min(pol.max_delay);
+            let d = (pol.base * 2u32.saturating_pow(spent.saturating_sub(1) as u32)).min(pol.max_delay);
+            #[cfg(any(test, feature = "faults"))]
+            __lifecycle_hook::step(__lifecycle_hook::At::Backoff);
             match self.wait_to_start(d).await {
                 Waited::Unloaded => return false,
                 Waited::Control => {
-                    if !self.m.controls.lock().is_empty() {
+                    if self.m.has_control() {
                         self.m.dirty.mark(CONTROL);
                     }
                     return true;
@@ -5444,7 +5454,13 @@ impl Driver {
                     }
                 }
             }
-            self.m.take_kill();
+            #[cfg(any(test, feature = "faults"))]
+            __lifecycle_hook::step(__lifecycle_hook::At::Delay);
+            if !self.m.take_kill() {
+                // A later request took the place of the kill seen while waiting.
+                self.m.dirty.mark(CONTROL);
+                return true;
+            }
             self.m.clear_urgent_stop();
             (reason, killed) = ("killed by host".into(), true);
         }
@@ -5458,7 +5474,7 @@ impl Driver {
                     Some(Waited::Unloaded)
                 } else if self.m.ctl.kill.load(Ordering::SeqCst) {
                     Some(Waited::Killed)
-                } else if self.m.ctl.stop.load(Ordering::SeqCst) || !self.m.controls.lock().is_empty() {
+                } else if self.m.ctl.stop.load(Ordering::SeqCst) || self.m.has_control() {
                     Some(Waited::Control)
                 } else {
                     None
@@ -5506,11 +5522,7 @@ impl Driver {
         }
     }
 
-    async fn execute_swap(
-        &mut self,
-        payload: SwapPayload,
-        done: Arc<dyn Fn(Result<Duration, String>) + Send + Sync>,
-    ) -> bool {
+    async fn execute_swap(&mut self, payload: SwapPayload, done: SwapReply, hold: Option<GuestHold>) -> bool {
         let SwapPayload {
             factory,
             mut decl,
@@ -5522,9 +5534,9 @@ impl Driver {
         let t0 = self.m.sys.rt.now();
         resolve_decl_for_module(&mut decl, &self.m.name);
         self.m.apply_load_overrides(&mut decl);
-        self.teardown(false, "swapped", false).await;
+        self.teardown(false, "swapped", false, hold).await;
         if self.m.is_unloaded() {
-            done(Err("module unloaded".into()));
+            done.refuse("module unloaded");
             return false;
         }
         let prev_decl = self.m.decl.read().clone();
@@ -5541,7 +5553,7 @@ impl Driver {
             .register_and_verify_ceilings_with_bindings(&self.m.name, &decl, &binding_map)
         {
             self.m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-            done(Err(e.clone()));
+            done.refuse(e.clone());
             return self.not_started(e).await;
         }
         if let Err(e) = host.create_exports(&self.m, &decl) {
@@ -5550,7 +5562,7 @@ impl Driver {
                 .grants
                 .register_and_verify_ceilings_with_bindings(&self.m.name, &prev_decl, &binding_map);
             self.m.uses_plain_clock.store(prev_plain_clock, Ordering::Release);
-            done(Err(e.clone()));
+            done.refuse(e.clone());
             return self.not_started(e).await;
         }
         *self.m.decl.write() = (*decl).clone();
@@ -5561,7 +5573,7 @@ impl Driver {
         let missing = host.check_permissions(&self.m, &self.imports);
         if !missing.is_empty() {
             *self.m.wasm_sha256.write() = wasm_sha256;
-            self.crashes = 0;
+            self.m.live.lock().swapped();
             if self.ever_ready {
                 self.m.restarted_in_place.store(true, Ordering::Release);
             }
@@ -5573,10 +5585,10 @@ impl Driver {
             }
             let took = Duration::from_nanos(self.m.sys.rt.now().0.saturating_sub(t0.0));
             self.m.last_swap_ns.store(took.as_nanos() as u64, Ordering::Relaxed);
-            done(Ok(took));
+            done.ok(took);
             return false;
         }
-        self.crashes = 0;
+        self.m.live.lock().swapped();
         if self.ever_ready {
             self.m.restarted_in_place.store(true, Ordering::Release);
         }
@@ -5586,15 +5598,15 @@ impl Driver {
             Ok(()) => {
                 *self.m.wasm_sha256.write() = wasm_sha256;
                 self.m.last_swap_ns.store(took.as_nanos() as u64, Ordering::Relaxed);
-                done(Ok(took));
+                done.ok(took);
                 true
             }
             // The new one waits, as one whose declaration says what it lacks.
             Err(_) if self.unmet.is_some() && !self.m.is_unloaded() && !self.m.ctl.kill.load(Ordering::SeqCst) => {
                 *self.m.wasm_sha256.write() = wasm_sha256;
                 self.m.last_swap_ns.store(took.as_nanos() as u64, Ordering::Relaxed);
-                done(Ok(took));
-                Box::pin(self.wait_until_required_permissions_restored(true)).await
+                done.ok(took);
+                Box::pin(self.wait_until_required_permissions_restored(true, None)).await
             }
             Err(e) => {
                 let _ =
@@ -5612,22 +5624,52 @@ impl Driver {
                     self.m.note_failure_now();
                     self.m.note_error(&e);
                 }
-                done(Err(e.clone()));
+                done.refuse(e.clone());
                 self.not_started(e).await
             }
         }
     }
 
-    async fn handle_reclaim(&mut self) -> bool {
-        self.teardown(false, "reclaimed", false).await;
+    async fn handle_reclaim(&mut self, hold: Option<GuestHold>) -> bool {
+        self.teardown(false, "reclaimed", false, hold).await;
         if self.m.is_unloaded() {
-            let _ = self.checkin_guest();
             return false;
         }
         self.m.set_status(ModStatus::Reclaimed);
         let kind = self.m.restart.lock().reclaim;
         match kind {
-            ReclaimRestart::StayStopped => self.wait_failed().await,
+            ReclaimRestart::StayStopped => loop {
+                if self.m.is_unloaded() || self.m.ctl.stop.load(Ordering::SeqCst) {
+                    return false;
+                }
+                if self.killed_in_waiting() {
+                    return self.wait_failed().await;
+                }
+                if self.m.has_control() {
+                    self.m.dirty.mark(CONTROL);
+                    return true;
+                }
+                std::future::poll_fn(|cx| {
+                    if self.m.is_unloaded()
+                        || self.m.ctl.stop.load(Ordering::SeqCst)
+                        || self.m.ctl.kill.load(Ordering::SeqCst)
+                        || self.m.has_control()
+                    {
+                        return Poll::Ready(());
+                    }
+                    while self.m.dirty.poll_next(cx).is_ready() {
+                        if self.m.is_unloaded()
+                            || self.m.ctl.stop.load(Ordering::SeqCst)
+                            || self.m.ctl.kill.load(Ordering::SeqCst)
+                            || self.m.has_control()
+                        {
+                            return Poll::Ready(());
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+            },
             ReclaimRestart::AsapWhenRoom => {
                 loop {
                     if self.m.is_unloaded() || self.m.ctl.stop.load(Ordering::SeqCst) {
@@ -5636,8 +5678,9 @@ impl Driver {
                     if self.killed_in_waiting() {
                         return self.wait_failed().await;
                     }
-                    if !self.m.controls.lock().is_empty() {
-                        return Box::pin(self.wait_until_required_permissions_restored(!self.ever_ready)).await;
+                    if self.m.has_control() {
+                        self.m.dirty.mark(CONTROL);
+                        return true;
                     }
                     if self.m.budget.under_pressure() {
                         self.m.sys.rt.sleep(Duration::from_millis(5)).await;
@@ -5653,15 +5696,17 @@ impl Driver {
                                 || self.m.is_unloaded()
                                 || self.m.ctl.stop.load(Ordering::SeqCst)
                                 || self.m.ctl.kill.load(Ordering::SeqCst)
-                                || !self.m.controls.lock().is_empty()
+                                || self.m.has_control()
                             {
                                 return Poll::Ready(());
                             }
                             if gl.poll_changed(cx).is_ready() || ml.poll_changed(cx).is_ready() {
                                 return Poll::Ready(());
                             }
+                            #[cfg(any(test, feature = "faults"))]
+                            __lifecycle_hook::step(__lifecycle_hook::At::AsapPoll);
                             while let Poll::Ready(x) = self.m.dirty.poll_next(cx) {
-                                if x == CONTROL && !self.m.controls.lock().is_empty() {
+                                if x == CONTROL && self.m.has_control() {
                                     return Poll::Ready(());
                                 }
                                 if host.grants.version.load(Ordering::SeqCst) != v
@@ -5717,12 +5762,12 @@ impl Driver {
                     if self.m.ctl.stop.load(Ordering::SeqCst) {
                         return false;
                     }
-                    if !self.m.controls.lock().is_empty() {
+                    if self.m.has_control() {
                         break;
                     }
                     let w = std::future::poll_fn(|cx| {
                         let killed = self.m.ctl.kill.load(Ordering::SeqCst);
-                        if self.m.is_unloaded() || killed || !self.m.controls.lock().is_empty() {
+                        if self.m.is_unloaded() || killed || self.m.has_control() {
                             return Poll::Ready(());
                         }
                         for l in ls.iter_mut() {
@@ -5731,7 +5776,7 @@ impl Driver {
                             }
                         }
                         while let Poll::Ready(x) = self.m.dirty.poll_next(cx) {
-                            if x == CONTROL && !self.m.controls.lock().is_empty() {
+                            if x == CONTROL && self.m.has_control() {
                                 return Poll::Ready(());
                             }
                             let killed = self.m.ctl.kill.load(Ordering::SeqCst);
@@ -5745,19 +5790,21 @@ impl Driver {
                     if self.m.is_unloaded() {
                         return false;
                     }
-                    if !self.m.controls.lock().is_empty() {
+                    if self.m.has_control() {
                         break;
                     }
                 }
                 if self.m.is_unloaded() {
                     return false;
                 }
-                if !self.m.controls.lock().is_empty() {
+                if self.m.has_control() {
                     self.m.dirty.mark(CONTROL);
                     return true;
                 }
                 if !self.host_view().check_permissions(&self.m, &self.imports).is_empty() {
-                    return Box::pin(self.wait_until_required_permissions_restored(!self.ever_ready)).await;
+                    #[cfg(any(test, feature = "faults"))]
+                    __lifecycle_hook::step(__lifecycle_hook::At::BeforePermWait);
+                    return Box::pin(self.wait_until_required_permissions_restored(true, None)).await;
                 }
                 if self.ever_ready {
                     self.m.restarted_in_place.store(true, Ordering::Release);
@@ -5773,24 +5820,36 @@ impl Driver {
         }
     }
 
-    async fn wait_until_required_permissions_restored(&mut self, is_initial: bool) -> bool {
+    async fn wait_until_required_permissions_restored(&mut self, need_start: bool, hold: Option<GuestHold>) -> bool {
         let host = self.host_view();
         let initial_missing = self.missing(&host);
         if initial_missing.is_empty() {
-            if is_initial && let Err(e) = self.start().await {
-                if self.m.is_unloaded() {
-                    return false;
+            if let Some(h) = hold
+                && self.checkin_guest(Some(h))
+            {
+                return false;
+            }
+            if need_start {
+                if self.ever_ready {
+                    self.m.restarted_in_place.store(true, Ordering::Release);
                 }
-                if !self.m.ctl.kill.load(Ordering::SeqCst) && self.unmet.is_none() {
-                    self.m.note_failure_now();
-                    self.m.note_error(&e);
+                if let Err(e) = self.start().await {
+                    if self.m.is_unloaded() {
+                        return false;
+                    }
+                    if !self.m.start_is_asked() && self.unmet.is_none() {
+                        self.m.note_failure_now();
+                        self.m.note_error(&e);
+                    }
+                    return self.not_started(e).await || self.wait_failed().await;
                 }
-                return self.not_started(e).await || self.wait_failed().await;
             }
             return !self.m.is_unloaded();
         }
-        if !is_initial {
-            self.teardown(false, "waiting for permission", false).await;
+        if !need_start {
+            self.teardown(false, "waiting for permission", false, hold).await;
+        } else if let Some(h) = hold {
+            let _ = self.checkin_guest(Some(h));
         }
         if self.m.is_unloaded() {
             return false;
@@ -5808,30 +5867,32 @@ impl Driver {
                 }
                 return false;
             }
-            while let Some(c) = self.m.pop_control() {
+            while let Some((c, hold)) = self.m.pop_control() {
                 match c {
                     Control::Restart(_why) => {
-                        self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
-                        self.m.health.requested_restarts.fetch_add(1, Ordering::Relaxed);
-                        self.crashes = 0;
+                        if hold.is_some() {
+                            self.teardown(false, "waiting for permission", false, hold).await;
+                        }
                         if self.ever_ready {
                             self.m.restarted_in_place.store(true, Ordering::Release);
                         }
                     }
-                    Control::RestartAfterKill { .. } => {
-                        self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
+                    Control::Retry => {
+                        if hold.is_some() {
+                            self.teardown(true, "killed by host", false, hold).await;
+                        }
                     }
                     Control::Reclaim => {
-                        return self.handle_reclaim().await;
+                        return self.handle_reclaim(hold).await;
                     }
                     Control::Swap(payload, done) => {
-                        if self.execute_swap(payload, done).await {
+                        if self.execute_swap(payload, done, hold).await {
                             return true;
                         }
                         if self.m.is_unloaded() {
                             return false;
                         }
-                        if matches!(self.m.status(), ModStatus::Failed(_)) {
+                        if matches!(self.m.status(), ModStatus::Failed(_) | ModStatus::Stopped) {
                             return self.wait_failed().await;
                         }
                     }
@@ -5858,7 +5919,7 @@ impl Driver {
                     || self.m.is_unloaded()
                     || self.m.ctl.stop.load(Ordering::SeqCst)
                     || self.m.ctl.kill.load(Ordering::SeqCst)
-                    || !self.m.controls.lock().is_empty()
+                    || self.m.has_control()
                 {
                     return Poll::Ready(());
                 }
@@ -5866,7 +5927,7 @@ impl Driver {
                     return Poll::Ready(());
                 }
                 while let Poll::Ready(x) = self.m.dirty.poll_next(cx) {
-                    if x == CONTROL && !self.m.controls.lock().is_empty() {
+                    if x == CONTROL && self.m.has_control() {
                         return Poll::Ready(());
                     }
                     if host.grants.version.load(Ordering::SeqCst) != v
@@ -5912,26 +5973,31 @@ impl Driver {
         let mut seen_grants_ver = self.st_opt().map_or(cur_gv0, |st| st.seen_grants_ver);
         loop {
             if self.m.is_unloaded() {
-                let _ = self.checkin_guest();
+                let _ = self.checkin_guest(None);
                 return;
             }
-            if self.m.ctl.kill.load(Ordering::SeqCst) {
-                if self.has_guest() {
-                    self.m.take_kill();
-                    self.teardown(true, "killed by host", false).await;
-                    if !self.after_kill().await && !self.wait_failed().await {
-                        return;
-                    }
-                    continue;
+            if self.m.is_killing() {
+                let mut changes = self.m.live_notify.listener();
+                while self.m.is_killing() {
+                    changes.changed().await;
                 }
-                let earlier = |c: &Control| matches!(c, Control::RestartAfterKill { ended: true, .. });
-                if !self.m.controls.lock().iter().any(earlier) {
-                    self.m.forget_kill_of_nothing();
-                } else {
-                    // The start that an earlier kill left it. This one takes the next.
-                    self.m.take_kill();
-                    self.m.controls.lock().retain(|c| !earlier(c));
-                    self.crashes += 1;
+                continue;
+            }
+            if self.m.ctl.kill.load(Ordering::SeqCst) {
+                // Claim the guest before taking its kill so the host cannot take
+                // the same guest for a direct kill in between.
+                let claimed = match self.checkout_guest() {
+                    Checkout::Unloaded => return,
+                    Checkout::Ready(hold) => {
+                        #[cfg(any(test, feature = "faults"))]
+                        __lifecycle_hook::step(__lifecycle_hook::At::Claimed);
+                        let taken = self.m.take_kill();
+                        self.teardown(true, "killed by host", false, Some(hold)).await;
+                        taken
+                    }
+                    Checkout::NoGuest => self.m.take_kill(),
+                };
+                if claimed {
                     if !self.after_kill().await && !self.wait_failed().await {
                         return;
                     }
@@ -5940,10 +6006,16 @@ impl Driver {
             }
             let cur_gv = self.m.grants.version.load(Ordering::SeqCst);
             if cur_gv != seen_grants_ver && matches!(self.m.status(), ModStatus::Running) {
-                seen_grants_ver = cur_gv;
                 if !self.host_view().check_permissions(&self.m, &self.imports).is_empty() {
-                    if !self.wait_until_required_permissions_restored(false).await {
-                        let _ = self.checkin_guest();
+                    let hold = match self.checkout_guest() {
+                        Checkout::Unloaded => return,
+                        Checkout::NoGuest => continue,
+                        Checkout::Ready(hold) => hold,
+                    };
+                    #[cfg(any(test, feature = "faults"))]
+                    __lifecycle_hook::step(__lifecycle_hook::At::BeforePermWait);
+                    if !self.wait_until_required_permissions_restored(false, Some(hold)).await {
+                        let _ = self.checkin_guest(None);
                         return;
                     }
                     grants_listener = self.m.grants.notify.listener();
@@ -5951,6 +6023,7 @@ impl Driver {
                     seen_grants_ver = self.m.grants.version.load(Ordering::SeqCst);
                     continue;
                 }
+                seen_grants_ver = cur_gv;
                 self.mark_all_actors_dirty();
             }
             let mut slept = false;
@@ -5976,70 +6049,79 @@ impl Driver {
             })
             .await;
             if self.m.is_unloaded() {
-                let _ = self.checkin_guest();
+                let _ = self.checkin_guest(None);
                 return;
             }
             if next == GRANTS_CHANGED {
-                seen_grants_ver = self.m.grants.version.load(Ordering::SeqCst);
+                if self.m.is_killing() {
+                    continue;
+                }
+                let cur_gv = self.m.grants.version.load(Ordering::SeqCst);
                 if matches!(self.m.status(), ModStatus::Running) {
                     if !self.host_view().check_permissions(&self.m, &self.imports).is_empty() {
-                        if !self.wait_until_required_permissions_restored(false).await {
-                            let _ = self.checkin_guest();
+                        let hold = match self.checkout_guest() {
+                            Checkout::Unloaded => return,
+                            Checkout::NoGuest => continue,
+                            Checkout::Ready(hold) => hold,
+                        };
+                        #[cfg(any(test, feature = "faults"))]
+                        __lifecycle_hook::step(__lifecycle_hook::At::BeforePermWait);
+                        if !self.wait_until_required_permissions_restored(false, Some(hold)).await {
+                            let _ = self.checkin_guest(None);
                             return;
                         }
                         grants_listener = self.m.grants.notify.listener();
                         mod_lifecycle_listener = self.m.sys.module_lifecycle_notify.listener();
                         seen_grants_ver = self.m.grants.version.load(Ordering::SeqCst);
                     } else {
+                        seen_grants_ver = cur_gv;
                         self.mark_all_actors_dirty();
                     }
+                } else {
+                    seen_grants_ver = cur_gv;
                 }
                 continue;
             }
             if next == CONTROL {
-                let c = self.m.pop_control();
-                match c {
+                #[cfg(any(test, feature = "faults"))]
+                __lifecycle_hook::step(__lifecycle_hook::At::Control);
+                let taken = self.m.pop_control();
+                match taken {
                     None => {}
-                    Some(Control::Restart(why)) => {
-                        if !self.host_view().check_permissions(&self.m, &self.imports).is_empty() {
-                            self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
-                            self.m.health.requested_restarts.fetch_add(1, Ordering::Relaxed);
-                            self.crashes = 0;
-                            if !self.wait_until_required_permissions_restored(!self.ever_ready).await {
-                                let _ = self.checkin_guest();
-                                return;
-                            }
-                            grants_listener = self.m.grants.notify.listener();
-                            mod_lifecycle_listener = self.m.sys.module_lifecycle_notify.listener();
-                            seen_grants_ver = self.m.grants.version.load(Ordering::SeqCst);
-                        } else if !self.restart_requested(why).await && !self.wait_failed().await {
-                            return;
-                        }
-                    }
-                    // Started again already.
-                    Some(Control::RestartAfterKill { .. }) if self.has_guest() => {}
-                    Some(Control::RestartAfterKill { why, .. }) => {
-                        self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
-                        if !self.start_again(why, true).await && !self.wait_failed().await {
-                            return;
-                        }
-                    }
-                    Some(Control::Reclaim) => {
-                        if !self.handle_reclaim().await {
+                    Some((Control::Restart(why), hold)) => {
+                        if !self.restart_requested(why, hold).await && !self.wait_failed().await {
                             return;
                         }
                         grants_listener = self.m.grants.notify.listener();
                         mod_lifecycle_listener = self.m.sys.module_lifecycle_notify.listener();
                         seen_grants_ver = self.m.grants.version.load(Ordering::SeqCst);
                     }
-                    Some(Control::Swap(payload, done)) => {
-                        if !self.execute_swap(payload, done).await {
+                    Some((Control::Retry, hold)) => {
+                        if hold.is_some() {
+                            self.teardown(true, "killed by host", false, hold).await;
+                        }
+                        if !self.after_kill().await && !self.wait_failed().await {
+                            return;
+                        }
+                    }
+                    Some((Control::Reclaim, hold)) => {
+                        if !self.handle_reclaim(hold).await {
+                            return;
+                        }
+                        grants_listener = self.m.grants.notify.listener();
+                        mod_lifecycle_listener = self.m.sys.module_lifecycle_notify.listener();
+                        seen_grants_ver = self.m.grants.version.load(Ordering::SeqCst);
+                    }
+                    Some((Control::Swap(payload, done), hold)) => {
+                        if !self.execute_swap(payload, done, hold).await {
                             if self.m.is_unloaded() {
                                 return;
                             }
                             if matches!(self.m.status(), ModStatus::WaitingForPermission(_)) {
-                                if !self.wait_until_required_permissions_restored(!self.ever_ready).await {
-                                    let _ = self.checkin_guest();
+                                #[cfg(any(test, feature = "faults"))]
+                                __lifecycle_hook::step(__lifecycle_hook::At::BeforePermWait);
+                                if !self.wait_until_required_permissions_restored(true, None).await {
+                                    let _ = self.checkin_guest(None);
                                     return;
                                 }
                             } else if !self.wait_failed().await {
@@ -6058,15 +6140,16 @@ impl Driver {
                 self.m.sys.rt.sleep(Duration::from_millis(2)).await;
                 continue;
             }
-            match self.checkout_guest() {
+            let hold = match self.checkout_guest() {
                 Checkout::Unloaded => return,
                 Checkout::NoGuest => continue,
-                Checkout::Ready => {
+                Checkout::Ready(hold) => {
                     if slept && let Some(g) = self.guest.as_mut() {
                         g.on_wake();
                     }
+                    hold
                 }
-            }
+            };
             self.trap_counted_in_call = false;
             let r = if next == REPLIES {
                 self.process_replies().await
@@ -6082,14 +6165,14 @@ impl Driver {
                 {
                     p.finish(Err(CallError::Crashed("interrupted by host".into())));
                 }
-                let _ = self.checkin_guest();
+                let _ = self.checkin_guest(Some(hold));
                 return;
             }
             if let Some(halted) = self.st_opt().and_then(|mut st| st.take_halted_failed()) {
                 self.m.note_failure_now();
-                self.teardown(false, &halted, false).await;
+                self.teardown(false, &halted, false, Some(hold)).await;
                 if self.m.is_unloaded() {
-                    let _ = self.checkin_guest();
+                    let _ = self.checkin_guest(None);
                     return;
                 }
                 self.m.fail_exports_and_drain(&halted);
@@ -6103,20 +6186,12 @@ impl Driver {
             if let Err(e) = r {
                 self.guest_corrupted = true;
                 self.m.note_failure_now();
-                let (was_preempt, queued) = {
-                    let q = self.m.controls.lock();
-                    let p = self.m.ctl.preempt.load(Ordering::SeqCst);
-                    let has_q = !q.is_empty();
-                    if !has_q && !self.m.ctl.stop.load(Ordering::SeqCst) {
-                        self.m.ctl.preempt.store(false, Ordering::SeqCst);
-                    }
-                    (p, has_q)
-                };
+                let was_preempt = self.m.ctl.preempt.load(Ordering::SeqCst);
                 if !self.m.ctl.stop.load(Ordering::SeqCst) && self.m.take_kill() {
                     if self.m.health.last_error.lock().is_none() {
                         self.m.note_error(e.to_string());
                     }
-                    self.teardown(true, "killed by host", false).await;
+                    self.teardown(true, "killed by host", false, Some(hold)).await;
                     if !self.after_kill().await && !self.wait_failed().await {
                         return;
                     }
@@ -6129,20 +6204,10 @@ impl Driver {
                     }) {
                         p.finish(Err(CallError::Crashed("interrupted by host".into())));
                     }
-                    if self.checkin_guest() {
+                    if self.checkin_guest(Some(hold)) {
                         return;
                     }
-                    if !queued && !self.m.ctl.stop.load(Ordering::SeqCst) {
-                        if !self
-                            .restart_after_crash("interrupted with no control pending".into())
-                            .await
-                            && !self.wait_failed().await
-                        {
-                            return;
-                        }
-                    } else {
-                        self.m.dirty.mark(CONTROL);
-                    }
+                    self.m.dirty.mark(CONTROL);
                     continue;
                 }
                 let full_why = e.to_string();
@@ -6165,7 +6230,7 @@ impl Driver {
                     if is_limit {
                         self.m.health.limit_kills.fetch_add(1, Ordering::Relaxed);
                         if !self.m.restart.lock().restart_on_limit {
-                            self.teardown(true, &sanitized, false).await;
+                            self.teardown(true, &sanitized, false, Some(hold)).await;
                             self.m.clear_urgent_stop();
                             if !self.m.is_unloaded() {
                                 self.m.fail_exports_and_drain(&sanitized);
@@ -6181,12 +6246,12 @@ impl Driver {
                     self.m.count_trap();
                 }
                 self.m.clear_urgent_stop();
-                if !self.restart_after_crash(sanitized).await && !self.wait_failed().await {
+                if !self.restart_after_crash(sanitized, Some(hold)).await && !self.wait_failed().await {
                     return;
                 }
                 continue;
             }
-            if self.checkin_guest() {
+            if self.checkin_guest(Some(hold)) {
                 return;
             }
             if self.m.sys.rt.is_single_threaded() && !self.m.sys.rt.is_virtual_clock() && !self.m.dirty.is_empty() {
@@ -6205,63 +6270,24 @@ impl Driver {
         }
     }
 
+    /// The main loop alone takes controls. A swap stays in the queue until then,
+    /// so a kill or unload can still refuse it.
     async fn wait_failed(&mut self) -> bool {
-        loop {
-            if self.m.is_unloaded() {
-                return false;
-            }
-            self.m.forget_kill_of_nothing();
-            if self.m.controls.lock().is_empty() {
-                let next = std::future::poll_fn(|cx| {
-                    if self.m.is_unloaded() {
-                        return Poll::Ready(CONTROL);
-                    }
-                    self.m.dirty.poll_next(cx)
-                })
-                .await;
+        std::future::poll_fn(|cx| {
+            loop {
                 if self.m.is_unloaded() {
-                    return false;
+                    return Poll::Ready(false);
                 }
-                if next != CONTROL && self.m.controls.lock().is_empty() {
-                    continue;
-                }
-            }
-            let c = self.m.pop_control();
-            match c {
-                Some(Control::Restart(_)) => {
-                    self.crashes = 0;
-                    if !self.host_view().check_permissions(&self.m, &self.imports).is_empty() {
-                        self.m.health.restarts.fetch_add(1, Ordering::Relaxed);
-                        self.m.health.requested_restarts.fetch_add(1, Ordering::Relaxed);
-                        return Box::pin(self.wait_until_required_permissions_restored(!self.ever_ready)).await;
-                    }
-                    if self.ever_ready {
-                        self.m.restarted_in_place.store(true, Ordering::Release);
-                    }
-                    match self.start().await {
-                        Ok(()) => return true,
-                        Err(e) => {
-                            if self.m.is_unloaded() {
-                                return false;
-                            }
-                            if !self.ever_ready {
-                                self.m
-                                    .set_ending(funga_stroma_core::ActorEnding::NeverStarted(e.clone()));
-                            }
-                            if self.not_started(e).await {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                Some(Control::Swap(payload, done)) => {
-                    self.m.controls.lock().push_front(Control::Swap(payload, done));
+                if self.m.start_is_asked() {
                     self.m.dirty.mark(CONTROL);
-                    return true;
+                    return Poll::Ready(true);
                 }
-                _ => {}
+                if self.m.dirty.poll_next(cx).is_pending() {
+                    return Poll::Pending;
+                }
             }
-        }
+        })
+        .await
     }
 
     async fn process_replies(&mut self) -> Result<(), GuestErr> {
@@ -8559,6 +8585,8 @@ fn family_rows(m: &Arc<ModShared>, fam: &WatchedFamily, values: bool, has: Optio
 }
 
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
 mod sandbox_unit_tests {
     use super::*;
 
@@ -8566,7 +8594,12 @@ mod sandbox_unit_tests {
         host_and_mod_on(&funga_stroma::Runtime::stepped(77), hard, soft, strict)
     }
 
-    fn host_and_mod_on(app: &funga_stroma::Runtime, hard: i64, soft: u64, strict: bool) -> (Host, Arc<ModShared>) {
+    pub(super) fn host_and_mod_on(
+        app: &funga_stroma::Runtime,
+        hard: i64,
+        soft: u64,
+        strict: bool,
+    ) -> (Host, Arc<ModShared>) {
         use funga_stroma_core::seam::RuntimeHostAccess;
         let sys = System::new(app.host_rt().clone());
         let host = Host::new(sys, hard);
@@ -8926,44 +8959,194 @@ mod sandbox_unit_tests {
         assert_eq!(looks(0), TIMER);
     }
 
+    /// A driver with no actors. A new instance finishes setup in the same poll.
+    pub(super) struct IdleFactory;
+    struct IdleGuest(HostState, Vec<u8>);
+    impl GuestFactory for IdleFactory {
+        fn instantiate(&self, st: HostState) -> Result<Box<dyn Guest>, String> {
+            Ok(Box::new(IdleGuest(
+                st,
+                funga_stroma::v2_wire::OutboxWriter::new().finish().to_vec(),
+            )))
+        }
+        fn engine(&self) -> &'static str {
+            "idle"
+        }
+    }
+    impl Guest for IdleGuest {
+        fn st(&mut self) -> HostStateGuard<'_> {
+            HostStateGuard::Ref(&mut self.0)
+        }
+        fn enter<'a>(&'a mut self, input: &'a [u8]) -> GFut<'a, EnterOutcome> {
+            if self.0.m.name == "walk" {
+                match lifecycle_tests::turn(input) {
+                    Ok(outbox) => self.1 = outbox,
+                    Err(e) => return Box::pin(async move { Err(e) }),
+                }
+            }
+            let rc = self.1.len() as i32;
+            Box::pin(async move { Ok(EnterOutcome { rc, panic_msg: None }) })
+        }
+        fn st_and_outbox(&mut self) -> (HostStateGuard<'_>, &[u8]) {
+            (HostStateGuard::Ref(&mut self.0), &self.1)
+        }
+        fn memory_bytes(&mut self) -> usize {
+            0
+        }
+        fn engine(&self) -> &'static str {
+            "idle"
+        }
+    }
+
+    #[test]
+    fn a_kill_between_instances_does_not_lose_the_wakeup() {
+        kill_between_instances(true);
+    }
+
+    #[test]
+    fn a_kill_between_instances_counts_once() {
+        kill_between_instances(false);
+    }
+
+    fn kill_between_instances(checked: bool) {
+        let rt = funga_stroma::Runtime::stepped(77);
+        let (host, m) = host_and_mod_on(&rt, 1 << 20, 0, false);
+        *m.restart.lock() = ModRestart {
+            max: 1,
+            base: Duration::ZERO,
+            ..Default::default()
+        };
+        m.set_status(ModStatus::Restarting);
+        let mut driver = Driver::new_sharded(m.clone(), Arc::new(IdleFactory), Vec::new(), false);
+        driver.ever_ready = true;
+        let mut run = std::pin::pin!(driver.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        if checked {
+            // Suspend after the driver's kill check, before it takes the control.
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+        }
+        host.restart(&m, "start");
+        host.kill(&m);
+        // Both operations share one wakeup.
+        assert_eq!(m.dirty.len(), 1);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            m.is_idle(),
+            "checked={checked}, status={:?}, waiting={}, marks={}",
+            m.status(),
+            usize::from(m.has_control()),
+            m.dirty.len()
+        );
+        let health = m.health();
+        assert_eq!((health.kills, health.restarts, health.requested_restarts), (1, 1, 0));
+        host.kill(&m);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(m.status(), ModStatus::Stopped);
+        host.unload_nowait(&m);
+        assert!(run.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn a_later_restart_replaces_the_start_left_by_a_pending_kill() {
+        let (host, m) = test_host_and_mod(1 << 20, 0, false);
+        m.set_status(ModStatus::Restarting);
+        host.kill(&m);
+        host.restart(&m, "start");
+        assert!(matches!(m.pop_control(), Some((Control::Restart(_), None))));
+        assert!(m.pop_control().is_none());
+        assert!(!m.ctl.must_end());
+    }
+
+    #[test]
+    fn a_direct_kill_consumes_a_kill_of_the_same_guest() {
+        let rt = funga_stroma::Runtime::stepped(77);
+        let (host, m) = host_and_mod_on(&rt, 1 << 20, 0, false);
+        *m.restart.lock() = ModRestart {
+            max: 1,
+            base: Duration::ZERO,
+            ..Default::default()
+        };
+        let mut driver = Driver::new_sharded(m.clone(), Arc::new(IdleFactory), Vec::new(), false);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            std::pin::pin!(driver.start()).as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let Checkout::Ready(hold) = driver.checkout_guest() else {
+            panic!("expected ready guest");
+        };
+        // A kill arrives after the turn has committed but before the driver returns the guest.
+        host.kill(&m);
+        assert!(!driver.checkin_guest(Some(hold)));
+        host.kill(&m);
+        let mut run = std::pin::pin!(driver.run());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert!(m.is_idle(), "{:?}", m.status());
+        assert_eq!(m.health().kills, 1);
+        host.unload_nowait(&m);
+        assert!(run.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn a_later_reclaim_or_swap_replaces_a_pending_kill_between_instances() {
+        let (host, m) = test_host_and_mod(1 << 20, 0, false);
+        m.set_status(ModStatus::Restarting);
+        host.kill(&m);
+        host.reclaim(&m);
+        assert!(matches!(m.pop_control(), Some((Control::Reclaim, None))));
+        assert!(m.pop_control().is_none());
+        host.kill(&m);
+        let payload = SwapPayload {
+            factory: Arc::new(IdleFactory),
+            decl: Box::new(m.decl.read().clone()),
+            imports: Vec::new(),
+            uses_plain_clock: false,
+            wasm_sha256: String::new(),
+            wasm_bytes_for_inst: Arc::from([]),
+        };
+        m.control(Control::Swap(payload, SwapReply::new(|_| {})));
+        assert!(matches!(m.pop_control(), Some((Control::Swap(..), None))));
+        assert!(m.pop_control().is_none());
+        assert!(!m.ctl.must_end());
+        host.kill(&m);
+        host.unload_nowait(&m);
+        host.restart(&m, "asked");
+        assert!(m.begin_instance().is_err());
+        assert_eq!(m.status(), ModStatus::Unloaded);
+    }
+
     #[test]
     fn a_kill_that_takes_a_restart_away_between_two_instances_leaves_one_in_its_place() {
         let (host, m) = test_host_and_mod(1 << 20, 0, false);
-        let waits = || {
-            m.controls
-                .lock()
-                .iter()
-                .filter(|c| matches!(c, Control::RestartAfterKill { .. }))
-                .count()
-        };
         // The driver has left its wait for this restart, and there is no instance.
         m.set_status(ModStatus::Restarting);
         host.restart(&m, "asked");
         host.kill(&m);
         host.kill(&m);
-        assert_eq!(m.controls.lock().len(), 1);
-        assert_eq!(waits(), 1);
+        assert!(m.start_is_asked());
         // If the driver sees the kill itself, that is all of it.
         assert!(m.take_kill());
-        assert_eq!(waits(), 0);
+        assert!(!m.start_is_asked());
         // Nobody waits for a module that has failed: there the kill is the last word.
         m.set_status(ModStatus::Failed("so".into()));
         host.restart(&m, "asked");
         host.kill(&m);
-        assert!(m.controls.lock().is_empty());
+        assert!(!m.start_is_asked());
     }
 
     #[test]
     fn what_one_instance_did_not_heed_is_not_held_against_the_next() {
         let (_, m) = test_host_and_mod(1 << 20, 0, false);
-        m.begin_instance().expect("starts");
+        let hold1 = m.begin_instance().expect("starts").expect("hold");
         let first = m.ctl.instance.load(Ordering::SeqCst);
-        m.live.lock().in_call = false;
-        m.begin_instance().expect("starts again");
+        drop(hold1);
+        let _hold2 = m.begin_instance().expect("starts again").expect("hold");
         // Somebody measured how long the first one took, and says so only now.
-        m.ctl.unheeded.store(first, Ordering::SeqCst);
+        m.control(Control::Restart("asked".into()));
+        let asked = m.ctl.asked.load(Ordering::SeqCst);
+        m.live.lock().unheeded(&m, asked, first);
         assert!(!m.ctl.must_end());
-        m.ctl.unheeded.store(first + 1, Ordering::SeqCst);
+        m.live.lock().unheeded(&m, asked, first + 1);
         assert!(m.ctl.must_end());
     }
 

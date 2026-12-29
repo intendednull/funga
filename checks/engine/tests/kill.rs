@@ -27,6 +27,7 @@ enum During {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Event {
     Kill,
+    KillThenRestart,
     Restart,
     Crash,
 }
@@ -105,6 +106,10 @@ fn load(restarts: u32, needs_permission: bool) -> Rig {
             };
             match (event, module) {
                 (Some(Event::Kill), Some((host, m))) => host.kill(&m),
+                (Some(Event::KillThenRestart), Some((host, m))) => {
+                    host.kill(&m);
+                    host.restart(&m, "asked");
+                }
                 (Some(Event::Restart), Some((host, m))) => host.restart(&m, "asked"),
                 (Some(Event::Crash), _) => return Err(GuestErr::Trap("for the test".into())),
                 _ => {}
@@ -412,4 +417,23 @@ fn after_a_kill_no_other_turn_of_the_batch_begins() {
     rig.pass();
     assert_eq!(rig.entries(), [During::Run]);
     assert!(answers.iter().all(|a| *a.lock().unwrap() != Some(true)));
+}
+
+#[test]
+fn restarting_a_killed_guest_cannot_commit_the_old_turn() {
+    for restarts in [0, 1] {
+        let rig = load(restarts, false);
+        rig.pass();
+        rig.entries();
+        rig.next(During::Run, Event::KillThenRestart);
+        let answer = rig.go();
+        rig.pass();
+        assert_eq!(rig.entries(), [During::Run, During::Setup]);
+        assert_eq!(rig.m.status(), ModStatus::Running);
+        assert_eq!(rig.out(), None);
+        assert_eq!(*answer.lock().unwrap(), Some(false));
+        let next = rig.go();
+        rig.pass();
+        assert_eq!((*next.lock().unwrap(), rig.out()), (Some(true), Some(7)));
+    }
 }

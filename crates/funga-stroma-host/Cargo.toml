@@ -10,6 +10,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+# For Funga's own tests only; not for external use and may change at any time.
 faults = ["funga-stroma/faults", "funga-stroma-core/faults"]
 default = []
 # Another engine than Wasmtime, for a host that runs in a browser. What an ordinary plugin can reach stays the same:

@@ -1,5 +1,7 @@
 # 0.1.2
 
+- A kill racing a module restart, swap or reclaim can no longer leave the module stuck in `Restarting`, count the same kill twice or let a killed turn publish its results.
+- A kill of a module that waits for a permission or was reclaimed now counts against its restarts, as documented.
 - New: `funga-mycena`, user interfaces for the desktop, and pieces for bringing them into a browser. Every screen is a plugin, and a test can click, type and scroll without a window.
   `funga-mycena-pictures` reads and scales pictures for it.
 - Mounting and removing many plugins costs about as much for each as for the first: 5,000 with eight slots each mount in under a second instead of half a minute.

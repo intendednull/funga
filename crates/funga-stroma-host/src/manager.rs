@@ -603,7 +603,8 @@ impl Host {
 
     /// Hand over a pre-compiled `StagedModule` to an already-loaded module `m`. Checks export
     /// kind-prefix ownership, shape fingerprints, host `LoadOpts` memory overrides, and required
-    /// permissions before stopping the running instance.
+    /// permissions before stopping the running instance. A kill or unload arriving while the
+    /// swap is queued or setting up refuses the swap; see [`Host::kill`].
     pub fn swap_staged(&self, m: &Arc<ModShared>, staged: StagedModule) -> Result<SwapReport, String> {
         self.swap_staged_typed(m, staged).map_err(|e| e.to_string())
     }
@@ -636,7 +637,9 @@ impl Host {
         self.swap_staged_async_typed(m, staged).await.map_err(|e| e.to_string())
     }
 
-    /// Compile, check permissions, stop the old instance, and start the new one under the same slots.
+    /// Compile, check permissions, stop the old instance, and start the new one under the same
+    /// slots. A kill or unload arriving while the swap is queued or setting up refuses the swap;
+    /// see [`Host::kill`].
     pub fn swap(&self, m: &Arc<ModShared>, bytes: &[u8], engine: &Arc<WtEngine>) -> Result<SwapReport, String> {
         let staged = self.stage(bytes, engine)?;
         let compile = staged.compile;
@@ -647,7 +650,8 @@ impl Host {
         Ok(rep)
     }
 
-    /// Async ordinary swap (safe on single-threaded stepped `Runtime`).
+    /// Async ordinary swap (safe on single-threaded stepped `Runtime`). A kill or unload arriving
+    /// while the swap is queued or setting up refuses the swap; see [`Host::kill`].
     pub async fn swap_async(
         &self,
         m: &Arc<ModShared>,
@@ -674,7 +678,7 @@ impl Host {
         let (tx, rx) = std::sync::mpsc::channel();
         m.control(Control::Swap(
             payload,
-            Arc::new(move |r| {
+            crate::module::SwapReply::new(move |r| {
                 let _ = tx.send(r);
             }),
         ));
@@ -689,7 +693,8 @@ impl Host {
 
     /// Unload module `m`. When idle, teardown runs directly on the caller without scheduling the
     /// module or its worker; if a WASM call is in flight, interrupts it and waits up to `timeout`
-    /// for unwind.
+    /// for unwind. Unload takes precedence over any pending kill, restart, reclaim or swap; a
+    /// queued swap is refused.
     pub fn unload(&self, m: &impl ModHandle, timeout: Duration) -> Result<UnloadReport, String> {
         let m = m.mod_shared();
         if let Some(rep) = Self::unload_direct_or_arm(m, true) {
@@ -705,7 +710,7 @@ impl Host {
                 return Err(format!("unload of {} did not finish within {timeout:?}", m.name));
             }
             let wait = (deadline - now).min(Duration::from_millis(2));
-            m.ctl.kill.store(true, Ordering::SeqCst);
+            m.force_unload();
             m.preempt_for_stop();
             let mut live = m.live.lock();
             if let Some(rep) = live.unload_report.clone() {
