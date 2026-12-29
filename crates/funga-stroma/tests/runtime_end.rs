@@ -4,7 +4,7 @@ use funga_stroma::{
     CallError, In, Key, Local, Message, Plugin, Reply, Runtime, RuntimeEnd, Setup, SetupError, To, local_with,
 };
 use funga_stroma_core::seam::RuntimeHostAccess;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -191,8 +191,11 @@ fn the_last_handle_may_be_dropped_in_a_task_of_the_runtime() {
         let (end, d) = (rt.end_watch(), drops.clone());
         let inside = rt.for_inside();
         let last = rt.clone();
+        // Set when the handles are counted.
+        let go = Arc::new(AtomicBool::new(false));
+        let may_go = go.clone();
         rt.spawn_background("drops the last", async move {
-            while d.1.load(Ordering::SeqCst) < 3 {
+            while d.1.load(Ordering::SeqCst) < 3 || !may_go.load(Ordering::SeqCst) {
                 funga_stroma::sleep(Duration::from_millis(1)).await.unwrap();
             }
             let end = last.end_watch();
@@ -203,6 +206,7 @@ fn the_last_handle_may_be_dropped_in_a_task_of_the_runtime() {
         assert_eq!(rt.outside_handles(), 2);
         drop(rt);
         assert_eq!(end.outside_handles(), 1, "the clone in the task counts");
+        go.store(true, Ordering::SeqCst);
         if stepped {
             inside.advance_by(Duration::from_millis(5), 10_000);
         }

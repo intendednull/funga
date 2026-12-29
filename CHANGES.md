@@ -1,5 +1,7 @@
-# Unreleased
+# 0.1.2
 
+- New: `funga-mycena`, user interfaces for the desktop, and pieces for bringing them into a browser. Every screen is a plugin, and a test can click, type and scroll without a window.
+  `funga-mycena-pictures` reads and scales pictures for it.
 - Mounting and removing many plugins costs about as much for each as for the first: 5,000 with eight slots each mount in under a second instead of half a minute.
 - The stepped runtime takes the same steps for the same seed also when plugins are removed. Recorded traces of such runs may differ from those of 0.1.1.
 

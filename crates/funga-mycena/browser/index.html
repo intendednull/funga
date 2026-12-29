@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mycena Canvas Host</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: #14161a;
+      }
+      #stage {
+        position: relative;
+        display: inline-block;
+        line-height: 0;
+      }
+      #mycena-canvas {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage">
+      <canvas id="mycena-canvas"></canvas>
+    </div>
+
+    <script type="module">
+      import { loadStaticFonts, renderDisplayList } from "./mycena-canvas.js";
+      import {
+        DomInputOverlay,
+        InputSequence,
+        MOD_CTRL,
+        MOD_SHIFT,
+        PointerInputController,
+        applyCursor,
+      } from "./dom-input.js";
+
+      const params = new URLSearchParams(location.search);
+      const fontBase = params.get("fontBase") || "./fonts";
+      const displayListUrl = params.get("displayList") || "./display-list.json";
+
+      const stage = document.getElementById("stage");
+      const canvas = document.getElementById("mycena-canvas");
+      const ctx = canvas.getContext("2d");
+
+      const liveEvents = [];
+      const liveSequence = new InputSequence();
+      const overlay = new DomInputOverlay(stage, (evt) => liveEvents.push(evt), {
+        sequence: liveSequence,
+      });
+      const pointerController = new PointerInputController(canvas, (evt) => liveEvents.push(evt), {
+        sequence: liveSequence,
+        domOverlay: overlay,
+      });
+      window.__mycenaPointerController = pointerController;
+
+      let fontPromise = null;
+      window.__mycenaFontStatus = null;
+      window.__mycenaLastRender = null;
+      window.__mycenaLiveEvents = liveEvents;
+
+      async function ensureFonts(base = fontBase) {
+        if (!fontPromise) {
+          fontPromise = loadStaticFonts(base).then((status) => {
+            window.__mycenaFontStatus = status;
+            return status;
+          });
+        }
+        return fontPromise;
+      }
+
+      function makeSampleCover() {
+        const c = document.createElement("canvas");
+        c.width = 48;
+        c.height = 32;
+        const cctx = c.getContext("2d");
+        cctx.fillStyle = "rgb(56, 114, 196)";
+        cctx.fillRect(0, 0, 48, 32);
+        cctx.fillStyle = "rgb(235, 168, 72)";
+        cctx.fillRect(6, 6, 36, 20);
+        return c;
+      }
+
+      const defaultImages = new Map([["sample-cover", makeSampleCover()]]);
+
+      window.__mycenaRender = async (displayList, opts = {}) => {
+        await ensureFonts(opts.fontBase || fontBase);
+        const result = renderDisplayList(ctx, displayList, { images: opts.images ?? defaultImages });
+        if (displayList?.bg) {
+          document.body.style.background = `rgba(${displayList.bg.r}, ${displayList.bg.g}, ${displayList.bg.b}, ${(displayList.bg.a ?? 255) / 255})`;
+        }
+        overlay.update(displayList?.focused_input_rect ?? null, { focus: Boolean(opts.focus) });
+        applyCursor(canvas, displayList?.cursor ?? "Default");
+        window.__mycenaLastRender = result;
+        return result;
+      };
+
+      window.__mycenaTestDomInput = () => {
+        const events = [];
+        const testHost = document.createElement("div");
+        Object.assign(testHost.style, {
+          position: "fixed",
+          left: "0",
+          top: "0",
+          width: "400px",
+          height: "120px",
+          pointerEvents: "none",
+          opacity: "0",
+        });
+        document.body.appendChild(testHost);
+
+        const harnessSeq = new InputSequence();
+        const harness = new DomInputOverlay(testHost, (evt) => events.push(evt), {
+          sequence: harnessSeq,
+        });
+        const checks = {};
+        try {
+          // 1. Mount standard multiline <textarea>
+          const ta = harness.update(
+            {
+              id: "note-input",
+              rect: { x: 10, y: 10, w: 300, h: 64 },
+              multiline: true,
+              masked: false,
+              font_size: 14,
+              family: "Sans",
+              caret_rect: { x: 18, y: 18, w: 2, h: 18 },
+            },
+            { focus: true },
+          );
+          checks.textareaMounted = ta?.tagName === "TEXTAREA";
+          checks.textareaPositioned = ta?.style.left === "10px" && ta?.style.top === "10px" && ta?.style.width === "300px" && ta?.style.height === "64px";
+
+          // 2. Real DOM typing event
+          ta.dispatchEvent(new InputEvent("input", { data: "hello", inputType: "insertText", bubbles: true }));
+          checks.typingEmitted = events.some((e) => e.kind?.TextInsert?.text === "hello");
+
+          // 3. Paste event (defineProperty handles Firefox's read-only synthetic ClipboardEvent.clipboardData)
+          let clipboard = null;
+          try {
+            clipboard = new DataTransfer();
+            clipboard.setData("text/plain", "pasted snippet");
+          } catch {
+            clipboard = null;
+          }
+          const pasteEvt = clipboard
+            ? new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true })
+            : Object.assign(new Event("paste", { bubbles: true, cancelable: true }), {
+                clipboardData: { getData: (t) => (t === "text/plain" ? "pasted snippet" : "") },
+              });
+          if (clipboard && pasteEvt.clipboardData?.getData("text/plain") !== "pasted snippet") {
+            Object.defineProperty(pasteEvt, "clipboardData", { value: clipboard });
+          }
+          ta.dispatchEvent(pasteEvt);
+          checks.pasteEmitted = events.some((e) => e.kind?.Paste?.text === "pasted snippet");
+
+          // 4. Shift+Enter vs Enter
+          const beforeEnterCount = events.length;
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: false, bubbles: true, cancelable: true }));
+          const enterEvents = events.slice(beforeEnterCount).filter((e) => e.kind?.KeyDown?.key === "Enter");
+          checks.shiftEnterVsEnter =
+            enterEvents.length === 2 &&
+            enterEvents[0].kind.KeyDown.modifiers === MOD_SHIFT &&
+            enterEvents[1].kind.KeyDown.modifiers === 0;
+
+          // 5. Strict IME composition guard: Enter, Escape, Backspace MUST be blocked while composing
+          const beforeImeCount = events.length;
+          ta.dispatchEvent(new CompositionEvent("compositionstart", { data: "n", bubbles: true }));
+          ta.dispatchEvent(new CompositionEvent("compositionupdate", { data: "ni", bubbles: true }));
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+          ta.dispatchEvent(new InputEvent("input", { data: "ni", inputType: "insertCompositionText", isComposing: true, bubbles: true }));
+          const duringIme = events.slice(beforeImeCount);
+          const leakedKey = duringIme.some((e) => e.kind?.KeyDown !== undefined);
+          const leakedInsert = duringIme.some((e) => e.kind?.TextInsert !== undefined);
+
+          ta.dispatchEvent(new CompositionEvent("compositionend", { data: "你", bubbles: true }));
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          const afterIme = events.slice(beforeImeCount);
+          const submittedAfterEnd = afterIme.filter((e) => e.kind?.KeyDown?.key === "Enter").length === 1;
+          const compEnded = afterIme.some((e) => e.kind?.CompositionEnd?.text === "你");
+          checks.imeGuardPassed =
+            !leakedKey &&
+            !leakedInsert &&
+            compEnded &&
+            submittedAfterEnd &&
+            harness.suppressedDuringComposition === 3;
+
+          // 6. Password masking switches to <input type="password">
+          const pw = harness.update(
+            {
+              id: "secret-password",
+              rect: { x: 10, y: 80, w: 220, h: 32 },
+              multiline: false,
+              masked: true,
+              font_size: 14,
+              family: "Sans",
+              caret_rect: { x: 16, y: 86, w: 2, h: 18 },
+            },
+            { focus: false },
+          );
+          checks.maskedUsesPasswordInput = pw?.tagName === "INPUT" && pw?.type === "password";
+
+          // 7. Blur emits unit variant string "FocusLost"
+          ta.dispatchEvent(new FocusEvent("blur"));
+          checks.focusLostEmitted = events.some((e) => e.kind === "FocusLost");
+
+          // 8. Monotonic InputEvent sequence numbers
+          checks.monotonicSeq = events.every((e, i) => i === 0 || e.seq === events[i - 1].seq + 1);
+
+          // 9. Pointer capture, move coalescing, PointerCancel & CSS cursor mapping
+          const ptrEvents = [];
+          const ptrCanvas = document.createElement("canvas");
+          Object.assign(ptrCanvas.style, { width: "200px", height: "100px" });
+          testHost.appendChild(ptrCanvas);
+          const ptrCtrl = new PointerInputController(ptrCanvas, (evt) => ptrEvents.push(evt), {
+            sequence: harnessSeq,
+            domOverlay: harness,
+            keyTarget: ptrCanvas,
+          });
+          try {
+            ptrCanvas.dispatchEvent(new PointerEvent("pointerdown", { clientX: 20, clientY: 20, button: 0, pointerId: 1, bubbles: true }));
+            ptrCanvas.dispatchEvent(new PointerEvent("pointermove", { clientX: 40, clientY: 20, pointerId: 1, bubbles: true }));
+            ptrCanvas.dispatchEvent(new PointerEvent("pointermove", { clientX: 90, clientY: 20, pointerId: 1, bubbles: true }));
+            ptrCanvas.dispatchEvent(new PointerEvent("pointermove", { clientX: -30, clientY: 20, pointerId: 1, bubbles: true }));
+            ptrCtrl.flushPendingMove();
+            const moves = ptrEvents.filter((e) => e.kind?.PointerMove !== undefined);
+            checks.pointerMovesCoalesced = moves.length === 1 && moves[0].kind.PointerMove.x === -30;
+            ptrCanvas.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 1, bubbles: true }));
+            checks.pointerCancelEmitted = ptrEvents.some((e) => e.kind === "PointerCancel");
+            checks.cursorMapped =
+              applyCursor(ptrCanvas, "ColResize") === "col-resize" &&
+              ptrCanvas.style.cursor === "col-resize";
+
+            // 9b. Wheel, non-input keys, PointerLeave, touch hover clear, and shared seq counter.
+            ptrCanvas.dispatchEvent(new WheelEvent("wheel", { clientX: 30, clientY: 25, deltaX: 0, deltaY: 120, deltaMode: 0, bubbles: true, cancelable: true }));
+            checks.wheelEmitted = ptrEvents.some((e) => e.kind?.Wheel?.delta_y === 120);
+
+            ptrCanvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+            ptrCanvas.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true }));
+            checks.nonInputKeysEmitted =
+              ptrEvents.some((e) => e.kind?.KeyDown?.key === "Escape") &&
+              ptrEvents.some((e) => e.kind?.KeyDown?.key === "c" && e.kind?.KeyDown?.modifiers === MOD_CTRL);
+
+            ptrCanvas.dispatchEvent(new PointerEvent("pointerleave", { pointerId: 1, bubbles: false }));
+            const leaveCountAfterMouse = ptrEvents.filter((e) => e.kind === "PointerLeave").length;
+            ptrCanvas.dispatchEvent(new PointerEvent("pointerup", { clientX: 15, clientY: 15, button: 0, pointerId: 2, pointerType: "touch", bubbles: true }));
+            const leaveCountAfterTouch = ptrEvents.filter((e) => e.kind === "PointerLeave").length;
+            checks.pointerLeaveAndTouchClear = leaveCountAfterMouse >= 1 && leaveCountAfterTouch === leaveCountAfterMouse + 1;
+
+            document.dispatchEvent(new Event("visibilitychange"));
+            checks.visibilityChangeEmitted = ptrEvents.some((e) => typeof e.kind?.WindowVisibility?.visible === "boolean");
+
+            // Verify DomInputOverlay and PointerInputController share ONE strictly monotonic seq counter.
+            const lastDomSeqBeforePtr = events[events.length - 1]?.seq ?? 0;
+            checks.sharedSequenceCounter =
+              ptrEvents.length > 0 &&
+              ptrEvents[0].seq === lastDomSeqBeforePtr + 1 &&
+              ptrEvents.every((e, i) => i === 0 || e.seq === ptrEvents[i - 1].seq + 1);
+          } finally {
+            ptrCtrl.dispose();
+          }
+
+          // 9c. Android soft-keyboard backspace: keydown(keyCode=229) + input(deleteContentBackward).
+          const beforeAndroidBs = events.length;
+          const androidKd = new KeyboardEvent("keydown", { key: "Unidentified", bubbles: true, cancelable: true });
+          Object.defineProperty(androidKd, "keyCode", { value: 229 });
+          ta.dispatchEvent(androidKd);
+          ta.dispatchEvent(new InputEvent("input", { data: null, inputType: "deleteContentBackward", isComposing: false, bubbles: true }));
+          const androidBsEvents = events.slice(beforeAndroidBs).filter((e) => e.kind?.KeyDown?.key === "Backspace");
+          // Normal desktop Backspace + input(deleteContentBackward) must still emit ONLY ONE Backspace!
+          const beforeDesktopBs = events.length;
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+          ta.dispatchEvent(new InputEvent("input", { data: null, inputType: "deleteContentBackward", isComposing: false, bubbles: true }));
+          const desktopBsEvents = events.slice(beforeDesktopBs).filter((e) => e.kind?.KeyDown?.key === "Backspace");
+          checks.androidBackspaceHandled =
+            androidBsEvents.length === 1 && desktopBsEvents.length === 1;
+
+          // 10. Read-only textarea & pasted image event
+          const imgPasteCountBefore = events.length;
+          const imgTa = harness.update(
+            {
+              id: "note-img",
+              rect: { x: 10, y: 10, w: 300, h: 64 },
+              multiline: true,
+              masked: false,
+              read_only: false,
+              font_size: 14,
+              family: "Sans",
+              caret_rect: { x: 18, y: 18, w: 2, h: 18 },
+            },
+            { focus: false },
+          );
+          const imgPasteEvt = Object.assign(new Event("paste", { bubbles: true, cancelable: true }), {
+            clipboardData: {
+              items: [
+                {
+                  type: "image/png",
+                  getAsFile: () => ({
+                    __mycenaBytes: new Uint8Array([137, 80, 78, 71]),
+                    __mycenaWidth: 16,
+                    __mycenaHeight: 16,
+                  }),
+                },
+              ],
+              getData: () => "",
+            },
+          });
+          imgTa.dispatchEvent(imgPasteEvt);
+          checks.pasteImageEmitted = events
+            .slice(imgPasteCountBefore)
+            .some(
+              (e) =>
+                e.kind?.PasteImage?.mime === "image/png" &&
+                e.kind?.PasteImage?.bytes?.length === 4,
+            );
+
+          const roTa = harness.update(
+            {
+              id: "readonly-log",
+              rect: { x: 10, y: 10, w: 300, h: 64 },
+              multiline: true,
+              masked: false,
+              read_only: true,
+              font_size: 14,
+              family: "Sans",
+              caret_rect: { x: 18, y: 18, w: 2, h: 18 },
+            },
+            { focus: false },
+          );
+          const beforeRoPaste = events.length;
+          roTa.dispatchEvent(imgPasteEvt);
+          checks.readOnlyBlocksDomPaste =
+            roTa.readOnly === true && events.length === beforeRoPaste;
+
+          // 11. System colour scheme & logical window size only emit on real change
+          const envEvents = [];
+          const envCanvas = document.createElement("canvas");
+          Object.assign(envCanvas.style, { width: "320px", height: "180px" });
+          testHost.appendChild(envCanvas);
+          let mockScheme = "dark";
+          const mqlListeners = [];
+          const mockMatchMedia = (query) => ({
+            get matches() {
+              if (query.includes("dark")) return mockScheme === "dark";
+              if (query.includes("light")) return mockScheme === "light";
+              return false;
+            },
+            addEventListener: (_ev, fn) => mqlListeners.push(fn),
+            removeEventListener: (_ev, fn) => {
+              const idx = mqlListeners.indexOf(fn);
+              if (idx >= 0) mqlListeners.splice(idx, 1);
+            },
+          });
+          const envCtrl = new PointerInputController(envCanvas, (evt) => envEvents.push(evt), {
+            sequence: harnessSeq,
+            matchMedia: mockMatchMedia,
+            keyTarget: envCanvas,
+          });
+          try {
+            // Initial scheme emitted once ("Dark"); duplicate fires emit 0; Light & Unknown emit once each.
+            mqlListeners.forEach((fn) => fn());
+            mockScheme = "light";
+            mqlListeners.forEach((fn) => fn());
+            mqlListeners.forEach((fn) => fn());
+            mockScheme = "unknown";
+            mqlListeners.forEach((fn) => fn());
+            const schemes = envEvents
+              .filter((e) => e.kind?.ColorSchemeChanged !== undefined)
+              .map((e) => e.kind.ColorSchemeChanged.scheme);
+            // Resize emitted once for same size, deduplicated on repeat.
+            envCtrl.syncWindowSize();
+            envCtrl.syncWindowSize();
+            const resizes = envEvents.filter((e) => e.kind?.Resize !== undefined);
+            checks.colorSchemeAndResizeOnlyOnChange =
+              schemes.length === 3 &&
+              schemes[0] === "Dark" &&
+              schemes[1] === "Light" &&
+              schemes[2] === "Unknown" &&
+              resizes.length === 1;
+          } finally {
+            envCtrl.dispose();
+          }
+
+          const ok = Object.values(checks).every(Boolean);
+          return {
+            ok,
+            checks,
+            eventCount: events.length,
+            suppressedDuringComposition: harness.suppressedDuringComposition,
+            maskedTag: pw?.tagName,
+            events,
+          };
+        } finally {
+          harness.dispose();
+          testHost.remove();
+        }
+      };
+
+      window.__mycenaReady = (async () => {
+        const fontStatus = await ensureFonts(fontBase);
+        const resp = await fetch(displayListUrl);
+        if (!resp.ok) throw new Error(`failed to fetch display list ${displayListUrl}: ${resp.status}`);
+        const displayList = await resp.json();
+        const renderResult = await window.__mycenaRender(displayList, { focus: false });
+        // Ensure a paint frame commits before headless screenshot capture.
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        document.documentElement.dataset.mycenaReady = "true";
+        return { fontStatus, renderResult };
+      })();
+
+      window.__mycenaReady.catch((err) => {
+        document.documentElement.dataset.mycenaError = String(err?.stack || err);
+        console.error(err);
+      });
+    </script>
+  </body>
+</html>

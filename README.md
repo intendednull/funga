@@ -23,6 +23,8 @@ from a first plugin to tests, WebAssembly modules and shutdown.
 | [`funga-trametes`](crates/funga-trametes) | storage: values by key, states that come back after a restart, logs |
 | [`funga-armillaria`](crates/funga-armillaria) | WebSocket server and outbound client plugins for Stroma |
 | [`funga-xylaria`](crates/funga-xylaria) | supervised child processes and pseudo-terminals as Stroma plugins (Unix) |
+| [`funga-mycena`](crates/funga-mycena) | user interfaces: every screen is a plugin, and a test can click and type without a window |
+| [`funga-mycena-pictures`](crates/funga-mycena-pictures) | reads and scales PNG, JPEG, WebP and GIF pictures for Mycena, within set limits |
 
 The tests run on Linux and macOS, and on Windows for all crates but `funga-stroma-host` and `funga-xylaria`.
 

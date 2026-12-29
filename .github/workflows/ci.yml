@@ -28,6 +28,7 @@ jobs:
         with: { persist-credentials: false }
       - run: checks/private.sh
       - run: checks/layers.sh
+      - run: node crates/funga-mycena/browser/verify-browsers.mjs --unit
 
   check:
     name: ${{ matrix.check }}
@@ -54,14 +55,29 @@ jobs:
           path: target/package/*.crate
           retention-days: 14
 
+  window:
+    name: window
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xdotool imagemagick fonts-dejavu-core libxkbcommon0 libxcursor1 libxi6 libxrandr2
+      - run: checks/window.sh
+
   # One name to require before a merge.
   done:
     name: all checks
     if: always()
-    needs: [small, check]
+    needs: [small, check, window]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - run: test "$RESULTS" = "success success"
+      - run: test "$RESULTS" = "success success success"
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}

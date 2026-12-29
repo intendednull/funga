@@ -1,0 +1,20 @@
+[package]
+name = "funga-mycena-pictures"
+description = "Bounded, safe PNG, JPEG, WebP, and GIF decoding and resizing for funga-mycena."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["image", "png", "jpeg", "webp", "gif"]
+categories = ["multimedia::images"]
+
+[dependencies]
+funga-stroma.workspace = true
+gif.workspace = true
+image-webp.workspace = true
+png.workspace = true
+zune-jpeg.workspace = true
+
+[lints]
+workspace = true

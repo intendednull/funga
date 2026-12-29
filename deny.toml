@@ -1,0 +1,5 @@
+# For checks/advisories.sh. An exception needs a reason, and goes when the reason does.
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is no longer maintained, which is no security hole. It comes with winit, for title bars on Wayland" },
+]

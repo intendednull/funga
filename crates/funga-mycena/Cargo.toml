@@ -1,0 +1,102 @@
+[package]
+name = "funga-mycena"
+description = "Declarative, host-steppable UI framework for funga-stroma."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["actor", "ui", "layout", "gui", "plugin"]
+categories = ["gui", "rendering"]
+
+[package.metadata.docs.rs]
+features = ["window"]
+
+[[example]]
+name = "counter"
+required-features = ["window"]
+
+[[example]]
+name = "todo"
+required-features = ["window"]
+
+[[example]]
+name = "primitives_showcase"
+required-features = ["painter"]
+
+[[example]]
+name = "interactive_showcase"
+required-features = ["painter", "internals"]
+
+[[example]]
+name = "pasted_picture"
+required-features = ["painter"]
+
+[[test]]
+name = "clipboard_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "core_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "effects_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "emoji_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "host_faults_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "host_order_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "host_raster_verify_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "interactive_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "primitives_tests"
+required-features = ["painter", "internals"]
+
+[[test]]
+name = "scroll_and_polish_tests"
+required-features = ["painter", "internals"]
+
+[features]
+default = ["painter"]
+host = ["funga-stroma/host", "dep:parking_lot"]
+fonts = ["dep:skrifa"]
+painter = ["host", "fonts", "dep:tiny-skia", "dep:png", "dep:funga-mycena-pictures"]
+window = ["painter", "dep:winit", "dep:softbuffer", "dep:arboard"]
+internals = []
+
+[dependencies]
+funga-stroma.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
+parking_lot = { workspace = true, optional = true }
+tiny-skia = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+funga-mycena-pictures = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+softbuffer = { workspace = true, optional = true }
+arboard = { workspace = true, optional = true }
+
+[dev-dependencies]
+png.workspace = true
+
+[lints]
+workspace = true

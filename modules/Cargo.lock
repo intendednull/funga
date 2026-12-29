@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "funga-stroma-core",
  "funga-stroma-macros",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-task",
  "crossbeam-deque",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma-macros"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -214,11 +214,11 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma-wire"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "funga-trametes"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-channel",
  "funga-stroma",
