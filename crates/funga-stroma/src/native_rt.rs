@@ -2708,6 +2708,14 @@ impl PassInner {
         }
     }
 
+    /// The watches of these slots, for the pass that writes them.
+    fn watches_of(&self, slots: &[u64]) -> Vec<WatchKey> {
+        let watches = slots
+            .iter()
+            .flat_map(|&slot| self.order.watchers(slot).map(move |node| (node, slot)));
+        watches.collect()
+    }
+
     fn remove_node(&mut self, node_id: u64) -> Option<PassNodeRunner> {
         let produced = self.order.remove_node(node_id);
         self.look_at_watchers(&produced);
@@ -2869,9 +2877,9 @@ impl NativePassEngine {
         origin_stage: OutStageArcRef<'_>,
         mut txn: funga_stroma_core::WriteTxn,
     ) {
-        let mut committed_slots = vec![origin_slot];
+        let mut committed_slots = Vec::new();
         let one_pass = self.one_pass.lock();
-        {
+        let ran = {
             let mut g = self.inner.lock();
             {
                 let _ag = funga_stroma_core::seam::enter_actor(origin_actor);
@@ -2887,32 +2895,31 @@ impl NativePassEngine {
                     by_slot: HashMap::new(),
                 };
                 staged.by_slot.insert(origin_slot, origin_arc);
+                committed_slots.push(origin_slot);
                 self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut committed_slots);
             }
-        }
+            g.watches_of(&committed_slots)
+        };
         let after = self.sys.commit_writes(txn);
-        self.mark_seen(committed_slots);
+        self.mark_seen(ran);
         drop(one_pass);
         self.sys.after_commit(after);
     }
 
-    /// Who watches these has run with them.
-    fn mark_seen(&self, committed_slots: Vec<u64>) {
+    /// These have run with what is committed now. Who has come since the pass is not among them, and has yet to run.
+    fn mark_seen(&self, ran: Vec<WatchKey>) {
         let mut g = self.inner.lock();
-        let g = &mut *g;
-        for slot in committed_slots {
-            for node_id in g.order.watchers(slot) {
-                let Some(w) = g.ext_watches.get_mut(&(node_id, slot)) else {
-                    continue;
-                };
-                let v_opt = {
-                    let _sg = funga_stroma_core::seam::enter_sys(self.sys.sys_key());
-                    let _ag = funga_stroma_core::seam::enter_actor(w.actor_id);
-                    (w.version_fn)()
-                };
-                if let Some(v) = v_opt {
-                    w.seen_ver = v;
-                }
+        for key in ran {
+            let Some(w) = g.ext_watches.get_mut(&key) else {
+                continue;
+            };
+            let v_opt = {
+                let _sg = funga_stroma_core::seam::enter_sys(self.sys.sys_key());
+                let _ag = funga_stroma_core::seam::enter_actor(w.actor_id);
+                (w.version_fn)()
+            };
+            if let Some(v) = v_opt {
+                w.seen_ver = v;
             }
         }
     }
@@ -2969,7 +2976,7 @@ impl NativePassEngine {
         }
         let mut txn = funga_stroma_core::WriteTxn::new(0);
         let mut committed_slots = Vec::new();
-        {
+        let ran = {
             let mut g = self.inner.lock();
             if g.order.sort().is_err() {
                 return None;
@@ -2979,10 +2986,11 @@ impl NativePassEngine {
             };
             let mut dirty: BTreeSet<Place> = dirty_nodes.iter().filter_map(|&n| g.order.place(n)).collect();
             self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut committed_slots);
-        }
+            g.watches_of(&committed_slots)
+        };
         let after = (!txn.is_empty()).then(|| self.sys.commit_writes(txn));
-        if !committed_slots.is_empty() {
-            self.mark_seen(committed_slots);
+        if !ran.is_empty() {
+            self.mark_seen(ran);
         }
         after
     }
@@ -10056,7 +10064,10 @@ pub fn send_dynamic_slot_native_async(kind: String, key_bytes: Vec<u8>, msg_byte
 #[cfg(test)]
 mod tests {
     use super::{LOOKS_AT_WATCHES, NativePassEngine};
-    use crate::{Key, Out, Plugin, PluginHandle, Read, Runtime, Setup, SetupError, State, Watch};
+    use crate::{
+        FamilySlot, In, Key, Message, Out, Plugin, PluginHandle, Read, Reply, Runtime, Setup, SetupError, State, To,
+        Watch,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -10129,12 +10140,12 @@ mod tests {
         // A pass that has run the watcher and committed, and has yet to mark that.
         let pass = &handle.inner.pass;
         let running = pass.one_pass.lock();
-        let slots: Vec<u64> = {
+        let ran: Vec<_> = {
             let mut g = pass.inner.lock();
             g.ext_watches.values_mut().for_each(|w| w.seen_ver = 0);
-            g.ext_watches.values().map(|w| w.slot_id).collect()
+            g.ext_watches.keys().copied().collect()
         };
-        assert_eq!(slots.len(), 1);
+        assert_eq!(ran.len(), 1);
         std::thread::scope(|s| {
             let (tell, started) = std::sync::mpsc::channel();
             s.spawn(move || {
@@ -10147,7 +10158,7 @@ mod tests {
             while Instant::now() < until && pass.inner.lock().ext_watches.values().all(|w| w.seen_ver == 0) {
                 std::thread::yield_now();
             }
-            pass.mark_seen(slots);
+            pass.mark_seen(ran);
             drop(running);
         });
         assert_eq!(
@@ -10199,6 +10210,113 @@ mod tests {
         pass.inner.lock().ext_watches.values_mut().for_each(|w| w.seen_ver = 0);
         pass.run_initial_pass_sync();
         assert_eq!(*free.lock().unwrap(), [true]);
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, State)]
+    #[state(name = "late/Row@1", key = u64)]
+    struct Row(u32);
+
+    #[derive(Debug, Clone, Message)]
+    #[message(name = "late/AddRow@1", key = ())]
+    struct AddRow;
+
+    #[derive(Debug, Clone, Message)]
+    #[message(name = "late/SetRoot@1", key = (), reply = ())]
+    struct SetRoot(u32);
+
+    /// Mounts a child for each row, which notes what it sees of the root.
+    struct Parent(Arc<Mutex<Vec<u32>>>);
+    impl Plugin for Parent {
+        type Face = (To<SetRoot>, To<AddRow>);
+        fn build(self, key: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let root = s.state::<Own>(&key);
+            let copy = s.state::<Own>("copy");
+            let rows = s.family_slot::<Row>(key);
+            let (set, add) = (s.message::<SetRoot>(()), s.message::<AddRow>(()));
+            s.actor_to(|m: In<SetRoot>| (Out(Own(m.0)), Reply(())), (set,), root);
+            s.actor_to(|o: Watch<Own>| Out(Own(o.value().0)), (root,), copy);
+            s.actor(|_: In<AddRow>, rows: FamilySlot<Row>| rows.put(1, Row(1)), (add, rows));
+            let seen = self.0;
+            s.for_each_in(rows.read_only(), move |id: u64, _: Read<Row>, child: &mut Setup| {
+                let (own, seen) = (child.state::<Own>(Key::from(format!("child{id}"))), Arc::clone(&seen));
+                child.actor_to(
+                    move |o: Watch<Own>| {
+                        seen.lock().unwrap().push(o.value().0);
+                        Out(Own(o.value().0))
+                    },
+                    (root,),
+                    own,
+                );
+                Ok(())
+            });
+            Ok((set, add))
+        }
+    }
+
+    /// Runs what it holds in the middle of the commit that wakes it.
+    struct InCommit(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+    impl std::task::Wake for InCommit {
+        fn wake(self: Arc<Self>) {
+            let run = self.0.lock().unwrap().take();
+            if let Some(run) = run {
+                run();
+            }
+        }
+    }
+
+    #[test]
+    fn a_child_that_comes_while_a_pass_commits_sees_the_value() {
+        // One is held up in the commit, and the driver and the child may wait for that pass.
+        let rt = Runtime::builder().native_workers(4).module_workers(0).build();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (handle, (set, add)) = rt.add(Parent(Arc::clone(&seen)), "parent").unwrap();
+        let pass = Arc::clone(&handle.inner.pass);
+        let mut news = {
+            let g = pass.inner.lock();
+            assert_eq!(g.ext_watches.len(), 1);
+            g.ext_watches.values().next().unwrap().notify.listener_from(0)
+        };
+        news.mark_seen();
+        let watches = move || pass.inner.lock().ext_watches.len();
+        let waker = std::task::Waker::from(Arc::new(InCommit(Mutex::new(Some(Box::new(move || {
+            add.try_send(AddRow).unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            while watches() < 2 {
+                assert!(Instant::now() < until, "the child did not come");
+                std::thread::yield_now();
+            }
+        }))))));
+        assert!(
+            news.poll_changed(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        rt.block_on(set.ask(SetRoot(7))).unwrap().unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until && seen.lock().unwrap().last() != Some(&7) {
+            std::thread::yield_now();
+        }
+        assert_eq!(*seen.lock().unwrap(), [7]);
+    }
+
+    #[test]
+    fn a_write_that_changes_nothing_marks_nobody() {
+        let rt = Runtime::stepped(1);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (handle, (set, add)) = rt.add(Parent(Arc::clone(&seen)), "parent").unwrap();
+        rt.block_on(set.ask(SetRoot(7))).unwrap().unwrap();
+        add.try_send(AddRow).unwrap();
+        let _ = rt.run_until_settled(1_000);
+        assert_eq!(*seen.lock().unwrap(), [7]);
+
+        // As if the child had only just come, and its initial pass were still ahead.
+        let pass = &handle.inner.pass;
+        let child = *pass.inner.lock().ext_watches.keys().max().unwrap();
+        pass.inner.lock().ext_watches.get_mut(&child).unwrap().seen_ver = 0;
+        rt.block_on(set.ask(SetRoot(7))).unwrap().unwrap();
+        assert_eq!(*seen.lock().unwrap(), [7]);
+        pass.run_initial_pass_sync();
+        assert_eq!(*seen.lock().unwrap(), [7, 7]);
     }
 
     #[test]
