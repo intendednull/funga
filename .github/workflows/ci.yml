@@ -20,7 +20,7 @@ env:
 
 jobs:
   small:
-    name: private data, layers
+    name: private data, layers, shared state
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -28,6 +28,9 @@ jobs:
         with: { persist-credentials: false }
       - run: checks/private.sh
       - run: checks/layers.sh
+      - run: checks/shared-state.sh --self-test
+      - name: Shared state and discarded sends (warning only for now; does not fail CI)
+        run: checks/shared-state.sh --warn
       - run: node crates/funga-mycena/browser/verify-browsers.mjs --unit
 
   check:

@@ -23,6 +23,7 @@ enum TransportWire {
     Shutdown,
 }
 
+// outside the runtime: test cluster transport channel forwarding envelopes between independent runtimes
 #[derive(Clone)]
 struct RelayOutTx(mpsc::Sender<TransportWire>);
 
@@ -34,6 +35,7 @@ fn on_relay_route(ev: In<RelayOutbound>, tx: Local<RelayOutTx>) {
 struct RealRelayRouterPlugin {
     outbound: EventRead<RelayOutbound>,
     inbound: To<RelayInbound>,
+    // outside the runtime: test cluster transport channel forwarding envelopes between independent runtimes
     tx: mpsc::Sender<TransportWire>,
 }
 
@@ -60,6 +62,7 @@ pub struct RealCluster {
     relay: RelayAssembly,
     router_handle: PluginHandle,
     clients: BTreeMap<PeerId, RealClient>,
+    // outside the runtime: test cluster transport channel forwarding envelopes between independent runtimes
     wire_tx: mpsc::Sender<TransportWire>,
     pump_thread: Option<JoinHandle<()>>,
 }
@@ -82,7 +85,9 @@ impl RealCluster {
             .build();
         let relay = assemble_relay(&relay_rt, RelayConfig::default())
             .map_err(|e| format!("failed to assemble real relay: {e}"))?;
+        // outside the runtime: test cluster routing table shared with the inter-runtime transport thread
         let targets = Arc::new(Mutex::new(BTreeMap::<PeerId, Emit<NetRecvFrame>>::new()));
+        // outside the runtime: test cluster transport channel forwarding envelopes between independent runtimes
         let (wire_tx, wire_rx) = mpsc::channel::<TransportWire>();
 
         let (router_handle, relay_in) = relay_rt
@@ -97,6 +102,7 @@ impl RealCluster {
             .map_err(|e| format!("failed to add RealRelayRouterPlugin: {e}"))?;
 
         let targets_pump = targets.clone();
+        // outside the runtime: test cluster transport thread forwarding envelopes between independent runtimes
         let pump_thread = std::thread::Builder::new()
             .name("chat-real-transport".into())
             .spawn(move || {

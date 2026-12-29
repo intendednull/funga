@@ -3,19 +3,19 @@
 //!
 //! Start with [`first_plugin`] and read in order, or jump to the topic you need:
 //!
-//! 1. [`first_plugin`] — a first plugin and runtime.
+//! 1. [`first_plugin`] — a first plugin, the stepped and real runtimes, and where things belong.
 //! 2. [`slots`] — states, messages, events, families, and when to pick each.
 //! 3. [`handlers`] — handlers, groups, commits, and what failure does not undo.
-//! 4. [`sending`] — `Full`, waiting in tasks, declining, `forward`, `post`, and handing requests on.
+//! 4. [`sending`] — refused, failed, and late calls; waiting, declining, `forward`, `post`, and handing requests on.
 //! 5. [`watching`] — derived state, windows, and bounded family reads.
-//! 6. [`plugins`] — plugins, faces, keys, and children of a family.
+//! 6. [`plugins`] — plugins, faces, keys, children of a family, and draining per-run mailboxes.
 //! 7. [`time`] — monotonic and wall clocks, timers, and staying quiet at rest.
 //! 8. [`testing`] — the stepped runtime, seeds, and crash sweeps.
 //! 9. [`modules`] — the same plugin as WebAssembly, needs, grants, swap, and limits.
 //! 10. [`ending`] — shutting down cleanly and waiting for drops.
 //! 11. [`pitfalls`] — where things go wrong first.
 
-/// 1. A first plugin.
+/// 1. A first plugin, and where things belong.
 pub mod first_plugin {
     //! ```
     //! use funga_stroma::{Face, In, Key, Message, Plugin, Read, Reply, Runtime, Setup, SetupError, State, To};
@@ -55,15 +55,22 @@ pub mod first_plugin {
     //!     }
     //! }
     //!
-    //! let rt = Runtime::stepped(1);
-    //! let (_handle, tally) = rt.add(Tally, ())?;
+    //! // Keep plugin assembly and driving code in one function shared by both runtimes.
+    //! fn run(rt: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
+    //!     let (_handle, tally) = rt.add(Tally, ())?;
+    //!     assert_eq!(rt.block_on(tally.add.ask(Add(4)))??, 4);
+    //!     assert_eq!(rt.block_on(tally.add.ask(Add(6)))??, 10);
+    //!     assert_eq!(tally.total.get()?, Some(Total(10)));
+    //!     Ok(())
+    //! }
     //!
-    //! let sum = rt.block_on(tally.add.ask(Add(4)))??;
-    //! assert_eq!(sum, 4);
+    //! // Stepped runtime: single-threaded, deterministic, virtual clock.
+    //! let stepped = Runtime::stepped(1);
+    //! run(&stepped)?;
     //!
-    //! tally.add.try_send(Add(6))?;
-    //! rt.run_until_settled(1_000);
-    //! assert_eq!(tally.total.get()?, Some(Total(10)));
+    //! // Real runtime: worker threads and wall clock.
+    //! let real = Runtime::builder().native_workers(2).build();
+    //! run(&real)?;
     //! # Ok::<(), Box<dyn std::error::Error>>(())
     //! ```
     //!
@@ -77,13 +84,116 @@ pub mod first_plugin {
     //!   handles callers need, with read-only handles (`Read<Total>`) for state.
     //! - Handlers are plain functions. Here `on_add` belongs to `s.group(total)`, which gives it
     //!   exclusive `&mut Total` access, one message at a time, in arrival order.
-    //! - `Runtime::stepped(seed)` runs the same plugins single-threaded with a virtual clock for
-    //!   tests. Replace that one line with `Runtime::builder().build()` for the real multi-threaded
-    //!   runtime; keep your plugin assembly in one function shared by both.
+    //! - Notice the double `??` on `rt.block_on(tally.add.ask(..))`: the outer `Result` is whether
+    //!   `block_on` reached a live runtime; the inner `Result` is the [`CallError`](crate::CallError)
+    //!   of `ask`.
     //!
-    //! Notice the double `??` on `rt.block_on(tally.add.ask(..))`: the outer `Result` is whether
-    //! `block_on` reached a live runtime; the inner `Result` is the [`CallError`](crate::CallError)
-    //! of `ask`.
+    //! ### Where does this belong?
+    //!
+    //! Before reaching for a lock, an atomic, or a channel, check the table:
+    //!
+    //! | What you have | Put it in | Why not a lock, atomic, or channel |
+    //! |---|---|---|
+    //! | Data others read or kept on crash | [State] or family | Skips watchers, rollback, and crash recovery. |
+    //! | Rebuildable cache or OS handle | Group [Local] | Locks race and break replay; `Local` resets on crash. |
+    //! | Way to reach another actor | Handle in a [Face] | Channels bypass bounds, grants, and commit order. |
+    //! | Effect outside the runtime | [at_commit] (native) | Fires immediately even if the handler returns `Err`. |
+    //!
+    //! [State]: crate::State
+    //! [Local]: crate::Local
+    //! [Face]: crate::Face
+    //! [at_commit]: crate::at_commit
+    //!
+    //! A group's `Local` is not rolled back on `Err` (change it last, after everything that can
+    //! fail) and starts empty again if any handler in the group crashes. Never make `Local` the
+    //! only copy — or a mirror — of anything that must stay right; keep only what can be rebuilt
+    //! from states or asked for again.
+    //!
+    //! All four together, running unchanged on both the stepped and real runtimes:
+    //!
+    //! ```
+    //! use std::sync::mpsc;
+    //! use funga_stroma::{
+    //!     Config, Face, HandlerErr, In, Key, Local, Message, Plugin, Read, Reply, Runtime, Setup,
+    //!     SetupError, State, To,
+    //! };
+    //!
+    //! // 1. State: visible to readers, rolled back on `Err`, kept across restarts.
+    //! #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+    //! #[state(name = "choice/Count@1", key = ())]
+    //! struct Count(i64);
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "choice/Bump@1", key = (), reply = (i64, u32))]
+    //! struct Bump { delta: i64, reject: bool }
+    //!
+    //! // 2. Face: callers receive handles, never raw channels or locks.
+    //! #[derive(Clone, Face)]
+    //! struct MeterFace {
+    //!     count: Read<Count>,
+    //!     bump: To<Bump>,
+    //! }
+    //!
+    //! // outside the runtime: caller owns the receiving end to read committed lines
+    //! #[derive(Clone)]
+    //! struct LineSink(mpsc::Sender<String>);
+    //!
+    //! fn on_bump(
+    //!     m: In<Bump>,
+    //!     count: &mut Count,
+    //!     mut applied: Local<u32>,
+    //!     outside: Config<LineSink>,
+    //! ) -> Result<Reply<(i64, u32)>, HandlerErr> {
+    //!     let req = m.into_inner();
+    //!     count.0 += req.delta;
+    //!     let next = count.0;
+    //!     // 4. Outside effect: runs only if the handler returns `Ok` and commits.
+    //!     let sink = outside.clone();
+    //!     funga_stroma::at_commit(move || { let _ = sink.0.send(format!("count={next}")); })?;
+    //!     if req.reject {
+    //!         return Err(HandlerErr::Text("rejected".into()));
+    //!     }
+    //!     // 3. Group Local: not rolled back on `Err`, so mutate it last, after every `?` or `Err`.
+    //!     *applied += 1;
+    //!     Ok(Reply((next, *applied)))
+    //! }
+    //!
+    //! struct Meter { outside: LineSink }
+    //!
+    //! impl Plugin for Meter {
+    //!     type Face = MeterFace;
+    //!
+    //!     fn build(self, _key: Key, s: &mut Setup) -> Result<MeterFace, SetupError> {
+    //!         let count = s.state::<Count>(());
+    //!         let bump = s.message::<Bump>(());
+    //!         s.group(count).local_default::<u32>().on_with(bump, on_bump, self.outside);
+    //!         Ok(MeterFace { count: count.read_only(), bump })
+    //!     }
+    //! }
+    //!
+    //! fn exercise(rt: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
+    //!     // outside the runtime: caller owns `rx` to read lines written at commit
+    //!     let (tx, rx) = mpsc::channel();
+    //!     let (_h, meter) = rt.add(Meter { outside: LineSink(tx) }, ())?;
+    //!
+    //!     assert_eq!(rt.block_on(meter.bump.ask(Bump { delta: 5, reject: false }))??, (5, 1));
+    //!     assert_eq!(rx.recv()?, "count=5");
+    //!     // Rejected call rolls back `Count`, drops `at_commit`, and never reached `*applied += 1`.
+    //!     assert!(rt.block_on(meter.bump.ask(Bump { delta: 99, reject: true }))?.is_err());
+    //!     assert_eq!(meter.count.get()?, Some(Count(5)));
+    //!     assert!(rx.try_recv().is_err());
+    //!     assert_eq!(rt.block_on(meter.bump.ask(Bump { delta: 1, reject: false }))??, (6, 2));
+    //!     assert_eq!(rx.recv()?, "count=6");
+    //!     Ok(())
+    //! }
+    //!
+    //! let stepped = Runtime::stepped(1);
+    //! exercise(&stepped)?;
+    //!
+    //! let real = Runtime::builder().native_workers(2).build();
+    //! exercise(&real)?;
+    //! # Ok::<(), Box<dyn std::error::Error>>(())
+    //! ```
 }
 
 /// 2. States, messages, events, families, and when to take which.
@@ -91,7 +201,7 @@ pub mod slots {
     //! ```
     //! use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     //! use funga_stroma::{
-    //!     CallError, Emit, Event, FamilyRead, FamilySlot, In, Key, LogSlot,
+    //!     CallError, Emit, Event, FamilyRead, FamilySlot, HandlerErr, In, Key, LogSlot,
     //!     Message, MovedData, Plugin, Reply, Runtime, Setup, SetupError, State, To,
     //! };
     //!
@@ -111,35 +221,39 @@ pub mod slots {
     //!
     //! /// Native-only payload carrying a handle that cannot cross WASM.
     //! /// A `#[moved]` field implements `MovedData`.
+    //! // outside the runtime: caller owns this counter carried in `#[moved]` and checks it after commit
     //! #[derive(Clone, Default)]
     //! struct DoneFlag(Arc<AtomicUsize>);
     //! impl MovedData for DoneFlag {}
     //!
     //! #[derive(Clone, Message)]
-    //! #[message(name = "jobs/Complete@1", key = (), reply = Result<u64, CallError>)]
+    //! #[message(name = "jobs/Complete@1", key = (), reply = u64)]
     //! struct Complete {
     //!     id: String,
+    //!     fail_after_put: bool,
     //!     #[moved]
     //!     flag: DoneFlag,
     //! }
     //!
+    //! /// Returning `Err` rolls back `jobs.put`, `audit.append`, `finished.emit`, and `at_commit` together.
     //! fn on_complete(
     //!     m: In<Complete>,
     //!     jobs: FamilySlot<JobEntry>,
     //!     audit: LogSlot<AuditLine>,
     //!     finished: Emit<Finished>,
-    //! ) -> Reply<Result<u64, CallError>> {
+    //! ) -> Result<Reply<u64>, HandlerErr> {
     //!     let req = m.into_inner();
-    //!     if let Err(e) = jobs.put(req.id.clone(), JobEntry { done: true }) {
-    //!         return Reply(Err(e));
+    //!     jobs.put(req.id.clone(), JobEntry { done: true })?;
+    //!     let seq = audit.append(AuditLine(format!("done:{}", req.id)))?;
+    //!     finished.emit(Finished(req.id))?;
+    //!     let flag = req.flag;
+    //!     funga_stroma::at_commit(move || {
+    //!         flag.0.fetch_add(1, Ordering::SeqCst);
+    //!     })?;
+    //!     if req.fail_after_put {
+    //!         return Err(HandlerErr::Text("aborted after staging".into()));
     //!     }
-    //!     let seq = match audit.append(AuditLine(format!("done:{}", req.id))) {
-    //!         Ok(seq) => seq,
-    //!         Err(e) => return Reply(Err(e)),
-    //!     };
-    //!     let _ = finished.emit(Finished(req.id));
-    //!     req.flag.0.fetch_add(1, Ordering::SeqCst);
-    //!     Reply(Ok(seq))
+    //!     Ok(Reply(seq))
     //! }
     //!
     //! struct Board;
@@ -159,14 +273,27 @@ pub mod slots {
     //!
     //! let rt = Runtime::stepped(2);
     //! let (_h, (complete, jobs)) = rt.add(Board, ())?;
-    //! let flag = Arc::new(AtomicUsize::new(0));
+    //! let flag = DoneFlag::default();
+    //!
+    //! // A failure after `jobs.put` rolls back every staged write and skips `at_commit`.
+    //! assert!(matches!(
+    //!     rt.block_on(complete.ask(Complete {
+    //!         id: "j0".into(),
+    //!         fail_after_put: true,
+    //!         flag: flag.clone(),
+    //!     }))?,
+    //!     Err(CallError::Failed(_))
+    //! ));
+    //! assert_eq!(rt.family_get(jobs, "j0"), None);
+    //! assert_eq!(flag.0.load(Ordering::SeqCst), 0);
     //!
     //! let seq = rt.block_on(complete.ask(Complete {
     //!     id: "j1".into(),
-    //!     flag: DoneFlag(flag.clone()),
-    //! }))???;
+    //!     fail_after_put: false,
+    //!     flag: flag.clone(),
+    //! }))??;
     //! assert_eq!(seq, 1);
-    //! assert_eq!(flag.load(Ordering::SeqCst), 1);
+    //! assert_eq!(flag.0.load(Ordering::SeqCst), 1);
     //! assert_eq!(rt.family_get(jobs, "j1"), Some(JobEntry { done: true }));
     //! # Ok::<(), Box<dyn std::error::Error>>(())
     //! ```
@@ -231,6 +358,10 @@ pub mod handlers {
     //! #[state(name = "bank/Balance@1", key = ())]
     //! struct Balance(i64);
     //!
+    //! #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+    //! #[state(name = "bank/Notes@1", key = ())]
+    //! struct Notes(Vec<String>);
+    //!
     //! #[derive(Debug, Clone, Message)]
     //! #[message(name = "bank/Apply@1", key = (), reply = i64)]
     //! struct Apply {
@@ -246,21 +377,24 @@ pub mod handlers {
     //! #[message(name = "bank/Note@1", key = ())]
     //! struct Note(String);
     //!
+    //! // outside the runtime: caller owns this log and reads it to verify `at_commit` ran
+    //! #[derive(Clone, Default)]
+    //! struct CommitLog(Arc<Mutex<Vec<i64>>>);
+    //!
     //! /// A group handler taking `&mut Balance`: writes commit together on `Ok`, or roll back on `Err`.
     //! fn on_apply(
     //!     m: In<Apply>,
     //!     bal: &mut Balance,
     //!     mut attempts: Local<u32>,
-    //!     log: Config<Arc<Mutex<Vec<i64>>>>,
+    //!     outside: Config<CommitLog>,
     //! ) -> Result<Reply<i64>, HandlerErr> {
     //!     let req = m.into_inner();
     //!     // `Local` is not rolled back on `Err`, so mutating it before a failure stays visible.
     //!     *attempts += 1;
     //!     bal.0 += req.delta;
     //!     let next = bal.0;
-    //!     // `at_commit` runs only if the handler returns `Ok` and its writes commit.
-    //!     let log_clone = log.clone();
-    //!     funga_stroma::at_commit(move || log_clone.lock().unwrap().push(next))?;
+    //!     let log = outside.clone();
+    //!     funga_stroma::at_commit(move || log.0.lock().unwrap().push(next))?;
     //!     if req.fail {
     //!         return Err(HandlerErr::Text("rejected".into()));
     //!     }
@@ -272,24 +406,24 @@ pub mod handlers {
     //!     Reply((bal.0, *attempts))
     //! }
     //!
-    //! fn on_notes(batch: Batch<Note>, out: Config<Arc<Mutex<Vec<String>>>>) {
-    //!     let mut g = out.lock().unwrap();
+    //! /// Notes live in their own `State` so readers see them and failures roll them back.
+    //! fn on_notes(batch: Batch<Note>, notes: &mut Notes) {
     //!     for item in batch.into_items_with_sender() {
-    //!         g.push(item.into_inner().0);
+    //!         notes.0.push(item.into_inner().0);
     //!     }
     //! }
     //!
     //! #[derive(Clone, Face)]
     //! struct BankFace {
     //!     balance: Read<Balance>,
+    //!     notes: Read<Notes>,
     //!     apply: To<Apply>,
     //!     peek: To<Peek>,
     //!     note: To<Note>,
     //! }
     //!
     //! struct Bank {
-    //!     committed: Arc<Mutex<Vec<i64>>>,
-    //!     notes: Arc<Mutex<Vec<String>>>,
+    //!     committed: CommitLog,
     //! }
     //!
     //! impl Plugin for Bank {
@@ -297,6 +431,7 @@ pub mod handlers {
     //!
     //!     fn build(self, _key: Key, s: &mut Setup) -> Result<BankFace, SetupError> {
     //!         let bal = s.state::<Balance>(());
+    //!         let notes = s.state::<Notes>(());
     //!         let apply = s.message::<Apply>(());
     //!         let peek = s.message::<Peek>(());
     //!         let note = s.message::<Note>(());
@@ -306,10 +441,11 @@ pub mod handlers {
     //!             .local_default::<u32>()
     //!             .on_with(apply, on_apply, self.committed)
     //!             .on(peek, on_peek);
-    //!         s.actor(on_notes, (note, self.notes));
+    //!         s.group(notes).on(note, on_notes);
     //!
     //!         Ok(BankFace {
     //!             balance: bal.read_only(),
+    //!             notes: notes.read_only(),
     //!             apply,
     //!             peek,
     //!             note,
@@ -318,26 +454,19 @@ pub mod handlers {
     //! }
     //!
     //! let rt = Runtime::stepped(3);
-    //! let committed = Arc::new(Mutex::new(Vec::new()));
-    //! let notes = Arc::new(Mutex::new(Vec::new()));
-    //! let (_h, bank) = rt.add(
-    //!     Bank {
-    //!         committed: committed.clone(),
-    //!         notes: notes.clone(),
-    //!     },
-    //!     (),
-    //! )?;
+    //! let committed = CommitLog::default();
+    //! let (_h, bank) = rt.add(Bank { committed: committed.clone() }, ())?;
     //!
     //! assert_eq!(rt.block_on(bank.apply.ask(Apply { delta: 5, fail: false }))??, 5);
-    //! // Failed call rolls back `Balance` and drops the `at_commit` callback, while `Local` kept `attempts`.
+    //! // Failed call rolls back `Balance` and drops `at_commit`, while `Local` kept `attempts`.
     //! assert!(rt.block_on(bank.apply.ask(Apply { delta: 99, fail: true }))?.is_err());
     //! assert_eq!(rt.block_on(bank.peek.ask(Peek))??, (5, 2));
-    //! assert_eq!(*committed.lock().unwrap(), vec![5]);
+    //! assert_eq!(*committed.0.lock().unwrap(), vec![5]);
     //!
     //! bank.note.try_send(Note("a".into()))?;
     //! bank.note.try_send(Note("b".into()))?;
     //! rt.run_until_settled(1_000);
-    //! assert_eq!(*notes.lock().unwrap(), vec!["a", "b"]);
+    //! assert_eq!(bank.notes.get()?, Some(Notes(vec!["a".into(), "b".into()])));
     //! # Ok::<(), Box<dyn std::error::Error>>(())
     //! ```
     //!
@@ -543,6 +672,122 @@ pub mod sending {
     //! Both waiting forms fail in a handler. Use `to.ask(m).await?` to ask immediately.
     //! For a family pass the key first. A dynamic guest target may need a round trip
     //! for `try_send_dynamic(m).await`, which still returns `Full` without waiting for room.
+    //!
+    //! ### Refused, failed, and late
+    //!
+    //! Sending can go wrong in three distinct ways; never discard the user's draft or assume a
+    //! reply belongs to the current edit:
+    //!
+    //! - **Refused before admission**: `try_send` returns `Err(CallError::Full(..))` (or `TooLarge`,
+    //!   `Gone`) before the message enters the queue. Keep the draft and show a retryable error.
+    //! - **Failed after admission**: `ask` returns `Err(CallError::Failed(..))` (or `Crashed`)
+    //!   after the receiver ran and rolled back. Keep the draft and report the failure.
+    //! - **Late answer meeting a newer edit**: carry the revision that was submitted and compare it
+    //!   with the current revision when the answer arrives; ignore stale completions instead of
+    //!   clearing a newer draft.
+    //!
+    //! ```
+    //! use std::time::Duration;
+    //! use funga_stroma::{
+    //!     CallError, Face, HandlerErr, In, Key, Message, Plugin, Queue, Read, Reply, Runtime, Setup,
+    //!     SetupError, State, To,
+    //! };
+    //!
+    //! #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+    //! #[state(name = "rfl/Draft@1", key = ())]
+    //! struct Draft { text: String, rev: u64, error: Option<String> }
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "rfl/Edit@1", key = (), reply = u64)]
+    //! struct Edit(String);
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "rfl/Submit@1", key = (), reply = bool)]
+    //! struct Submit;
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "rfl/SaveDone@1", key = (), reply = ())]
+    //! struct SaveDone { rev: u64, ok: bool }
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "rfl/Save@1", key = (), reply = ())]
+    //! struct Save { text: String, hold: bool, fail: bool }
+    //!
+    //! fn on_edit(m: In<Edit>, d: &mut Draft) -> Reply<u64> {
+    //!     d.text = m.into_inner().0;
+    //!     d.rev += 1;
+    //!     d.error = None;
+    //!     Reply(d.rev)
+    //! }
+    //!
+    //! fn on_submit(_: In<Submit>, d: &mut Draft, save: To<Save>) -> Reply<bool> {
+    //!     // Refused before admission: keep the draft so the user can retry.
+    //!     match save.try_send(Save { text: d.text.clone(), hold: false, fail: false }) {
+    //!         Ok(()) => { d.error = None; Reply(true) }
+    //!         Err(why) => { d.error = Some(format!("busy: {why}")); Reply(false) }
+    //!     }
+    //! }
+    //!
+    //! fn on_save_done(m: In<SaveDone>, d: &mut Draft) {
+    //!     let done = m.into_inner();
+    //!     if done.rev != d.rev {
+    //!         return; // Late answer for an older edit: leave the newer draft alone.
+    //!     }
+    //!     if done.ok { d.text.clear(); d.error = None; }
+    //!     else { d.error = Some("save failed".into()); }
+    //! }
+    //!
+    //! async fn on_save(m: In<Save>) -> Result<Reply<()>, HandlerErr> {
+    //!     let req = m.into_inner();
+    //!     if req.hold { let _ = funga_stroma::sleep(Duration::from_secs(10)).await; }
+    //!     if req.fail { return Err(HandlerErr::Text("disk full".into())); }
+    //!     Ok(Reply(()))
+    //! }
+    //!
+    //! #[derive(Clone, Face)]
+    //! struct AppFace { draft: Read<Draft>, edit: To<Edit>, submit: To<Submit>, done: To<SaveDone>, save: To<Save> }
+    //!
+    //! struct App;
+    //! impl Plugin for App {
+    //!     type Face = AppFace;
+    //!     fn build(self, _: Key, s: &mut Setup) -> Result<AppFace, SetupError> {
+    //!         let draft = s.state::<Draft>(());
+    //!         let edit = s.message::<Edit>(());
+    //!         let submit = s.message::<Submit>(());
+    //!         let done = s.message::<SaveDone>(());
+    //!         let save = s.message_with::<Save>((), Queue { places: 1, bytes: 4_096 });
+    //!         s.group(draft).on(edit, on_edit).on_with(submit, on_submit, save).on(done, on_save_done);
+    //!         s.actor(on_save, save);
+    //!         Ok(AppFace { draft: draft.read_only(), edit, submit, done, save })
+    //!     }
+    //! }
+    //!
+    //! let rt = Runtime::stepped(5);
+    //! let (_h, app) = rt.add(App, ())?;
+    //! let rev1 = rt.block_on(app.edit.ask(Edit("first draft".into())))??;
+    //!
+    //! // 1. Refused before admission: occupy `on_save` and fill its 1-place queue so `on_submit` sees `Full`.
+    //! app.save.try_send(Save { text: "in-flight".into(), hold: true, fail: false })?;
+    //! rt.run_until_settled(1_000);
+    //! app.save.try_send(Save { text: "queued".into(), hold: false, fail: false })?;
+    //! assert_eq!(rt.block_on(app.submit.ask(Submit))??, false);
+    //! let st = app.draft.get()?.unwrap();
+    //! assert_eq!(st.text, "first draft");
+    //! assert!(st.error.is_some());
+    //!
+    //! // 2. Failed after admission: once the queue drains, `ask` surfaces `CallError::Failed`.
+    //! rt.advance_by(Duration::from_secs(10), 1_000);
+    //! assert!(matches!(
+    //!     rt.block_on(app.save.ask(Save { text: "first draft".into(), hold: false, fail: true }))?,
+    //!     Err(CallError::Failed(_))
+    //! ));
+    //!
+    //! // 3. Late answer meeting a newer edit: `rev1` finishes after `rev2` was typed.
+    //! let _rev2 = rt.block_on(app.edit.ask(Edit("newer edit".into())))??;
+    //! rt.block_on(app.done.ask(SaveDone { rev: rev1, ok: true }))??;
+    //! assert_eq!(app.draft.get()?.unwrap().text, "newer edit");
+    //! # Ok::<(), Box<dyn std::error::Error>>(())
+    //! ```
     //!
     //! ### Declining (native plugins)
     //!
@@ -961,6 +1206,147 @@ pub mod plugins {
     //! - Call `s.bind_grants_module("mod-name")` in a native plugin's `build` when that plugin
     //!   (including its native tasks and drops) should send under a module's grants instead of the
     //!   host's unrestricted identity.
+    //!
+    //! ### A run is not its name
+    //!
+    //! `for_each_in` watches key presence, not row contents. If a handler removes key `"job"` and
+    //! another handler inserts a fresh `"job"` before the watcher samples, the watcher sees `"job"`
+    //! still present: the old child scope stays mounted and only sees a state update on `item_read`.
+    //!
+    //! When a user-facing name can be reused for distinct runs (processes, terminals, sessions),
+    //! give each run its own monotonic `u64` id as the watched family's key and map names to the
+    //! current id in the registry — or remove the key and wait for teardown before inserting the
+    //! name again.
+    //!
+    //! ### Draining a per-run mailbox (native only)
+    //!
+    //! When a registry hands callers on to a per-run child via `hand_on`, avoid keeping a manual
+    //! counter of in-flight waiters: if a caller hits `ask_timeout` or a handler fails before
+    //! decrementing, the count leaks and teardown hangs. Instead, give each run one FIFO mailbox,
+    //! reject new `hand_on` calls once the run is closing, and send one `Drain` sentinel behind the
+    //! queued work on that same mailbox:
+    //!
+    //! ```
+    //! use funga_stroma::{
+    //!     CallError, Face, FamilySlot, HandedOn, HandlerErr, In, Key, Message, Plugin, Read, Reply,
+    //!     Runtime, Setup, SetupError, State, To, ToFamily,
+    //! };
+    //!
+    //! #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+    //! #[state(name = "drain/RunRow@1", key = u64)]
+    //! struct RunRow { active: bool }
+    //!
+    //! #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+    //! #[state(name = "drain/Registry@1", key = ())]
+    //! struct Registry { current: Option<u64>, next_id: u64, drained: Vec<u64> }
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "drain/Start@1", key = (), reply = u64)]
+    //! struct Start;
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "drain/Work@1", key = (), reply = String)]
+    //! struct Work(String);
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "drain/Stop@1", key = (), reply = ())]
+    //! struct Stop;
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "drain/RunCmd@1", key = u64, reply = String)]
+    //! enum RunCmd { Work(String), Drain }
+    //!
+    //! #[derive(Debug, Clone, Message)]
+    //! #[message(name = "drain/Drained@1", key = (), reply = ())]
+    //! struct Drained(u64);
+    //!
+    //! fn on_start(_: In<Start>, reg: &mut Registry, runs: FamilySlot<RunRow>) -> Result<Reply<u64>, HandlerErr> {
+    //!     reg.next_id += 1;
+    //!     let id = reg.next_id;
+    //!     runs.put(id, RunRow { active: true })?;
+    //!     reg.current = Some(id);
+    //!     Ok(Reply(id))
+    //! }
+    //!
+    //! fn on_work(m: In<Work>, reg: &Registry, cmds: ToFamily<RunCmd>) -> Result<HandedOn<String>, HandlerErr> {
+    //!     let (req, asker) = m.into_parts();
+    //!     let Some(id) = reg.current else {
+    //!         return Err(HandlerErr::Text("no active run".into()));
+    //!     };
+    //!     cmds.hand_on(id, RunCmd::Work(req.0), asker)
+    //! }
+    //!
+    //! fn on_stop(_: In<Stop>, reg: &mut Registry, cmds: ToFamily<RunCmd>) -> Result<Reply<()>, HandlerErr> {
+    //!     // Stop admitting new `hand_on` calls first, then place one `Drain` behind queued work.
+    //!     if let Some(id) = reg.current.take() {
+    //!         cmds.try_send(id, RunCmd::Drain)?;
+    //!     }
+    //!     Ok(Reply(()))
+    //! }
+    //!
+    //! fn on_drained(m: In<Drained>, reg: &mut Registry, runs: FamilySlot<RunRow>) -> Result<(), HandlerErr> {
+    //!     let id = m.into_inner().0;
+    //!     runs.remove(id)?;
+    //!     reg.drained.push(id);
+    //!     Ok(())
+    //! }
+    //!
+    //! fn on_run_cmd(m: In<RunCmd>, run_id: funga_stroma::Config<u64>, drained: To<Drained>) -> Result<Reply<String>, HandlerErr> {
+    //!     match m.into_inner() {
+    //!         RunCmd::Work(s) => Ok(Reply(format!("run#{}:{s}", *run_id))),
+    //!         RunCmd::Drain => {
+    //!             // FIFO order guarantees every earlier handed-on `Work` has already completed.
+    //!             drained.try_send(Drained(*run_id))?;
+    //!             Ok(Reply(String::new()))
+    //!         }
+    //!     }
+    //! }
+    //!
+    //! #[derive(Clone, Face)]
+    //! struct RunnerFace { reg: Read<Registry>, start: To<Start>, work: To<Work>, stop: To<Stop> }
+    //!
+    //! struct Runner;
+    //! impl Plugin for Runner {
+    //!     type Face = RunnerFace;
+    //!     fn build(self, key: Key, s: &mut Setup) -> Result<RunnerFace, SetupError> {
+    //!         let reg = s.state::<Registry>(());
+    //!         let runs = s.family_slot::<RunRow>(key.clone());
+    //!         let start = s.message::<Start>(());
+    //!         let work = s.message::<Work>(());
+    //!         let stop = s.message::<Stop>(());
+    //!         let drained = s.private_message::<Drained>(());
+    //!         let cmds = s.to_family_in::<RunCmd>(key.clone());
+    //!
+    //!         s.group(reg)
+    //!             .on_with(start, on_start, runs.clone())
+    //!             .on_with(work, on_work, cmds.clone())
+    //!             .on_with(stop, on_stop, cmds)
+    //!             .on_with(drained, on_drained, runs.clone());
+    //!
+    //!         let scope = key;
+    //!         s.for_each_in(runs.read_only(), move |id: u64, _row: Read<RunRow>, sub: &mut Setup| {
+    //!             let mb = sub.message_in::<RunCmd>(&scope, id);
+    //!             sub.actor(on_run_cmd, (mb, id, drained));
+    //!             Ok(())
+    //!         });
+    //!
+    //!         Ok(RunnerFace { reg: reg.read_only(), start, work, stop })
+    //!     }
+    //! }
+    //!
+    //! let rt = Runtime::stepped(11);
+    //! let (_h, app) = rt.add(Runner, "r")?;
+    //! let id = rt.block_on(app.start.ask(Start))??;
+    //! rt.run_until_settled(1_000);
+    //!
+    //! assert_eq!(rt.block_on(app.work.ask(Work("hi".into())))??, format!("run#{id}:hi"));
+    //! rt.block_on(app.stop.ask(Stop))??;
+    //! // Calls after `Stop` are rejected immediately while queued work finishes before `Drain`.
+    //! assert!(matches!(rt.block_on(app.work.ask(Work("late".into())))?, Err(CallError::Failed(_))));
+    //! rt.run_until_settled(1_000);
+    //! assert_eq!(app.reg.get()?.unwrap().drained, vec![id]);
+    //! # Ok::<(), Box<dyn std::error::Error>>(())
+    //! ```
 }
 
 /// 7. Time.
@@ -1438,10 +1824,14 @@ pub mod ending {
     //! #[message(name = "end_demo/PrepareStop@1", key = (), reply = ())]
     //! struct PrepareStop;
     //!
-    //! struct Guard(Arc<AtomicBool>);
+    //! // outside the runtime: host reads this flag after drop(rt) to verify teardown dropped `Guard`
+    //! #[derive(Clone, Default)]
+    //! struct DropFlag(Arc<AtomicBool>);
+    //!
+    //! struct Guard(DropFlag);
     //! impl Drop for Guard {
     //!     fn drop(&mut self) {
-    //!         self.0.store(true, Ordering::SeqCst);
+    //!         self.0.0.store(true, Ordering::SeqCst);
     //!     }
     //! }
     //!
@@ -1452,7 +1842,7 @@ pub mod ending {
     //!
     //! struct Worker {
     //!     rt: Runtime,
-    //!     dropped: Arc<AtomicBool>,
+    //!     dropped: DropFlag,
     //! }
     //!
     //! impl Plugin for Worker {
@@ -1477,7 +1867,7 @@ pub mod ending {
     //! }
     //!
     //! let rt = Runtime::builder().native_workers(2).build();
-    //! let dropped = Arc::new(AtomicBool::new(false));
+    //! let dropped = DropFlag::default();
     //! let (_h, stop) = rt.add(
     //!     Worker {
     //!         rt: rt.for_inside(),
@@ -1492,7 +1882,7 @@ pub mod ending {
     //! drop(rt);
     //! assert!(end.wait(Duration::from_secs(5)));
     //! assert!(end.has_ended());
-    //! assert!(dropped.load(Ordering::SeqCst));
+    //! assert!(dropped.0.load(Ordering::SeqCst));
     //! # Ok::<(), Box<dyn std::error::Error>>(())
     //! ```
     //!

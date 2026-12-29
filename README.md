@@ -41,9 +41,15 @@ on without looking into them. The cryptography has not been audited, and there i
 ## Checks
 
 `checks/` has one script for each job of the CI. They need Linux with Bash, Git and the Rust
-version of `rust-toolchain.toml`:
+version of `rust-toolchain.toml` (plus Python 3 for `checks/shared-state.sh`):
 
     checks/lint.sh && checks/test.sh && checks/modules.sh
+
+Before pushing changes to apps, modules, examples, or docs, also run `checks/shared-state.sh`
+(or `checks/shared-state.sh --warn` for a summary without failing; `--self-test` checks its own
+fixtures). It flags unlabelled locks, atomics, OS threads, non-Stroma channels, and discarded
+`try_send` results; intentional cases carry `// outside the runtime: <owner>` or
+`// may be lost: <who recovers>`.
 
 ## Licence
 

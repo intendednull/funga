@@ -79,6 +79,161 @@ fn todo_example_adds_toggles_and_clears_across_child_components() -> TestRes {
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "todo_refusal/Hold@1")]
+struct HoldAdds(bool);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "todo_refusal/SetHold@1", reply = ())]
+struct SetHold(bool);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "todo_refusal/Recorded@1")]
+struct RecordedTasks(Vec<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "todo_refusal/Record@1", reply = ())]
+struct RecordTask(String);
+
+fn on_set_hold(m: In<SetHold>, hold: &mut HoldAdds) {
+    hold.0 = m.0;
+}
+
+fn on_record_task(m: In<RecordTask>, recorded: &mut RecordedTasks) {
+    recorded.0.push(m.into_inner().0);
+}
+
+async fn slow_add_task(m: In<todo_example::AddTask>, hold: funga_stroma::Read<HoldAdds>, record: To<RecordTask>) {
+    if hold.get().ok().flatten().is_some_and(|h| h.0) {
+        let _ = funga_stroma::sleep(Duration::from_secs(10)).await;
+    }
+    let _ = record.try_send(RecordTask(m.into_inner().0));
+}
+
+#[derive(Clone, funga_stroma::Face)]
+struct RefusalHarnessFace {
+    add: To<todo_example::AddTask>,
+    set_hold: To<SetHold>,
+    recorded: funga_stroma::Read<RecordedTasks>,
+}
+
+struct RefusalHarness;
+
+impl Component for RefusalHarness {
+    type Face = RefusalHarnessFace;
+
+    fn build(self, ui: &mut Ui, s: &mut Setup) -> Result<RefusalHarnessFace, SetupError> {
+        let hold = ui.state_with(HoldAdds(true), s);
+        let set_hold = ui.message::<SetHold>(s);
+        s.group(hold).on(set_hold, on_set_hold);
+
+        let recorded = ui.state::<RecordedTasks>(s);
+        let record = ui.message::<RecordTask>(s);
+        s.group(recorded).on(record, on_record_task);
+
+        let add = s.message_with::<todo_example::AddTask>(
+            (),
+            funga_stroma::Queue {
+                places: 1,
+                bytes: 4_096,
+            },
+        );
+        s.actor(slow_add_task, (add, hold.read_only(), record));
+
+        let entry = ui.mount(todo_example::TaskEntry { on_add: add }, "entry", s)?;
+        ui.static_view(column([entry.slot.view()]).padding(12.0));
+        Ok(RefusalHarnessFace {
+            add,
+            set_hold,
+            recorded: recorded.read_only(),
+        })
+    }
+}
+
+#[test]
+fn todo_entry_keeps_draft_on_refusal_and_retries() -> TestRes {
+    let mut app = App::builder()
+        .size(480, 200)
+        .mount(RefusalHarness)
+        .map_err(|e| e.to_string())?;
+
+    // First message occupies the sleeping actor; second fills the 1-place queue.
+    app.face()
+        .add
+        .try_send(todo_example::AddTask("in-flight".into()))
+        .map_err(|e| e.to_string())?;
+    app.settle();
+    app.face()
+        .add
+        .try_send(todo_example::AddTask("queued".into()))
+        .map_err(|e| e.to_string())?;
+
+    app.focus("entry/todo-input").map_err(|e| e.to_string())?;
+    app.type_text("Buy milk").map_err(|e| e.to_string())?;
+
+    // Add button while queue is full: draft stays and a retryable error appears.
+    app.press("Add").map_err(|e| e.to_string())?;
+    assert!(app.has_text("Buy milk"), "draft lost on Add refusal: {:?}", app.texts());
+    assert!(
+        app.contains_text("try again"),
+        "expected refusal error after Add: {:?}",
+        app.texts()
+    );
+
+    // Enter while queue is full: draft still stays and error remains visible.
+    app.focus("entry/todo-input").map_err(|e| e.to_string())?;
+    app.key("Enter").map_err(|e| e.to_string())?;
+    assert!(
+        app.has_text("Buy milk"),
+        "draft lost on Enter refusal: {:?}",
+        app.texts()
+    );
+    assert!(
+        app.contains_text("try again"),
+        "expected refusal error after Enter: {:?}",
+        app.texts()
+    );
+
+    // Editing clears the error and preserves the updated draft.
+    app.key("End").map_err(|e| e.to_string())?;
+    app.type_text(" now").map_err(|e| e.to_string())?;
+    assert!(app.has_text("Buy milk now"), "expected edited draft: {:?}", app.texts());
+    assert!(
+        !app.contains_text("try again"),
+        "expected error cleared on edit: {:?}",
+        app.texts()
+    );
+
+    // Release the hold and advance past the sleep so the queue drains, then retry.
+    app.face()
+        .set_hold
+        .try_send(SetHold(false))
+        .map_err(|e| e.to_string())?;
+    app.advance(Duration::from_secs(10));
+    app.press("Add").map_err(|e| e.to_string())?;
+    assert!(
+        !app.has_text("Buy milk now"),
+        "expected draft cleared after retry: {:?}",
+        app.texts()
+    );
+    assert!(
+        !app.contains_text("try again"),
+        "unexpected error after retry: {:?}",
+        app.texts()
+    );
+    let recorded = app
+        .face()
+        .recorded
+        .get()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    assert_eq!(
+        recorded.0,
+        vec!["in-flight".to_owned(), "queued".to_owned(), "Buy milk now".to_owned()]
+    );
+    Ok(())
+}
+
 // ---- Component mounted twice inside a parent, passing config down and typed messages up
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, State)]

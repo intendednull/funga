@@ -79,6 +79,7 @@ struct MemStoreInner {
 /// Shared in-memory KV backing for one `(peer, room)` instance; survives `crash_restart`.
 #[derive(Clone, Default)]
 pub struct RoomMemStore {
+    // outside the runtime: fake in-memory KV disk owned by the test harness to survive crash restarts
     inner: Arc<Mutex<MemStoreInner>>,
 }
 
@@ -89,6 +90,7 @@ impl RoomMemStore {
 
     pub fn with_cap(cap_bytes: u64) -> Self {
         Self {
+            // outside the runtime: fake in-memory KV disk owned by the test harness to survive crash restarts
             inner: Arc::new(Mutex::new(MemStoreInner {
                 kv: BTreeMap::new(),
                 acct: StorageAccounting::default(),
@@ -186,6 +188,7 @@ impl RoomMemStore {
 /// instance's keys to its `RoomMemStore` so write accounting and storage caps stay per-room.
 #[derive(Clone, Default)]
 struct PeerStoresBacking {
+    // outside the runtime: test harness routes sync StorePlugin backing calls to per-room fake disks
     rooms: Arc<Mutex<BTreeMap<String, RoomMemStore>>>,
 }
 
@@ -681,6 +684,7 @@ struct MemFileIoInner {
 /// Deterministic, crash-survivable in-memory `FileIo@2` backing for stepped crash sweeps.
 #[derive(Clone, Default)]
 pub struct MemFileIo {
+    // outside the runtime: fake in-memory file I/O backing owned by the test harness across crash restarts
     inner: Arc<Mutex<MemFileIoInner>>,
 }
 
@@ -1395,11 +1399,13 @@ pub fn stage_cached(engine: &Arc<WtEngine>, bytes: &[u8]) -> Result<StagedModule
     type CacheKey = (usize, usize, u64);
     type CacheEntry = (Arc<Vec<u8>>, StagedModule);
     type StageCacheMap = BTreeMap<CacheKey, Vec<CacheEntry>>;
+    // outside the runtime: process-wide compiled Wasm module cache shared across test runtimes
     static CACHE: OnceLock<Mutex<StageCacheMap>> = OnceLock::new();
 
     let mut hasher = DefaultHasher::new();
     hasher.write(bytes);
     let key = (Arc::as_ptr(engine) as usize, bytes.len(), hasher.finish());
+    // outside the runtime: process-wide compiled Wasm module cache shared across test runtimes
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Some(entries) = cache.lock().get(&key)
         && let Some((_, staged)) = entries.iter().find(|(b, _)| b.as_slice() == bytes)

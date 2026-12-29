@@ -66,7 +66,7 @@ fn on_arm_reminder(cmd: In<ArmReminderCmd>, fire_to: To<ReminderFired>) -> Reply
     ))
 }
 
-pub fn wire_use_timer(s: &mut Setup, period: Duration) -> UseTimerFace {
+pub fn wire_use_timer(s: &mut Setup, period: Duration) -> Result<UseTimerFace, SetupError> {
     let state = s.state::<HeartbeatTicks>(());
     let boot = s.private_message::<BootMark>(());
     let tick = s.private_message::<PeriodicTick>(());
@@ -80,14 +80,21 @@ pub fn wire_use_timer(s: &mut Setup, period: Duration) -> UseTimerFace {
 
     s.actor(on_arm_reminder, (arm_reminder, reminder_fired));
     s.every(period, tick, PeriodicTick);
-    let _ = boot.try_send(BootMark {
+    boot.try_send(BootMark {
         restarted: funga_stroma::was_restarted(),
-    });
+    })
+    .map_err(|e| {
+        SetupError::new(
+            "use-timer",
+            format!("failed to enqueue boot mark: {e}"),
+            "check BootMark queue limits",
+        )
+    })?;
 
-    UseTimerFace {
+    Ok(UseTimerFace {
         heartbeats: state.read_only(),
         arm_reminder,
-    }
+    })
 }
 
 pub struct UseTimerExamplePlugin {
@@ -106,7 +113,7 @@ impl Plugin for UseTimerExamplePlugin {
     type Face = UseTimerFace;
 
     fn build(self, _key: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
-        Ok(wire_use_timer(s, self.period))
+        wire_use_timer(s, self.period)
     }
 }
 
@@ -116,6 +123,7 @@ impl Plugin for UseTimerExamplePlugin {
     exports = [HeartbeatTicks, ArmReminderCmd],
     needs = [clock],
 )]
-fn entry(s: &mut Setup) {
-    let _ = wire_use_timer(s, Duration::from_millis(50));
+fn entry(s: &mut Setup) -> Result<(), SetupError> {
+    let _ = wire_use_timer(s, Duration::from_millis(50))?;
+    Ok(())
 }

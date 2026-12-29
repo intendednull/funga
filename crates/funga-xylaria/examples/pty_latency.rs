@@ -19,10 +19,12 @@ mod unix_main {
         buf: Vec<u8>,
         ready: bool,
         pending_len: usize,
+        // outside the runtime: benchmark thread timestamps echo arrival without another runtime hop
         done_tx: Option<async_channel::Sender<Instant>>,
     }
 
     struct BenchOwner {
+        // outside the runtime: benchmark thread timestamps echo arrival without another runtime hop
         state: Arc<Mutex<PingState>>,
     }
 
@@ -36,7 +38,11 @@ mod unix_main {
         }
     }
 
-    fn on_event(m: In<PtyEvent>, state: Config<Arc<Mutex<PingState>>>) {
+    fn on_event(
+        m: In<PtyEvent>,
+        // outside the runtime: benchmark thread timestamps echo arrival without another runtime hop
+        state: Config<Arc<Mutex<PingState>>>,
+    ) {
         let ev = m.into_inner();
         if let PtyOutput::Output(bytes) = ev.what {
             let now = Instant::now();
@@ -47,6 +53,7 @@ mod unix_main {
                     st.ready = true;
                     st.buf.clear();
                     if let Some(tx) = st.done_tx.take() {
+                        // may be lost: one-shot capacity-1 benchmark channel taken once; fails only if the runner exited
                         let _ = tx.try_send(now);
                     }
                 }
@@ -54,6 +61,7 @@ mod unix_main {
                 st.buf.clear();
                 st.pending_len = 0;
                 if let Some(tx) = st.done_tx.take() {
+                    // may be lost: one-shot capacity-1 benchmark channel taken once; fails only if the runner exited
                     let _ = tx.try_send(now);
                 }
             }
@@ -70,6 +78,7 @@ mod unix_main {
     fn run_series(
         rt: &Runtime,
         face: &PtysFace,
+        // outside the runtime: benchmark thread timestamps echo arrival without another runtime hop
         state: &Arc<Mutex<PingState>>,
         warmup: usize,
         samples: usize,
@@ -84,6 +93,7 @@ mod unix_main {
             if !idle_gap.is_zero() {
                 std::thread::sleep(idle_gap);
             }
+            // outside the runtime: one-shot benchmark wakeup channel to the outer timing loop
             let (tx, rx) = async_channel::bounded(1);
             {
                 let mut st = state.lock().unwrap();
@@ -130,7 +140,9 @@ mod unix_main {
 
     pub(super) fn run() {
         let rt = Runtime::builder().native_workers(2).build();
+        // outside the runtime: one-shot benchmark startup channel to the outer timing loop
         let (ready_tx, ready_rx) = async_channel::bounded(1);
+        // outside the runtime: benchmark thread timestamps echo arrival without another runtime hop
         let state = Arc::new(Mutex::new(PingState {
             buf: Vec::new(),
             ready: false,

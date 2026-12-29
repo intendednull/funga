@@ -20,7 +20,7 @@ struct TodoList {
 
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "todo/AddTask@1", reply = ())]
-struct AddTask(String);
+pub(crate) struct AddTask(pub(crate) String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "todo/ToggleTask@1", reply = ())]
@@ -34,34 +34,54 @@ struct ClearDone;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
 #[state(name = "todo/Draft@1", key = Key)]
-struct Draft(String);
+struct Draft {
+    text: String,
+    error: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "todo/ClickAdd@1", key = Key, reply = ())]
 struct ClickAdd;
 
-struct TaskEntry {
-    on_add: To<AddTask>,
+pub(crate) struct TaskEntry {
+    pub(crate) on_add: To<AddTask>,
 }
 
 fn on_draft_edit(m: In<TextEditCmd>, draft: &mut Draft) {
-    draft.0 = m.value.clone();
+    draft.text = m.value.clone();
+    draft.error = None;
+}
+
+fn submit_draft(raw: &str, draft: &mut Draft, on_add: To<AddTask>) {
+    let title = raw.trim();
+    if title.is_empty() {
+        return;
+    }
+    match on_add.try_send(AddTask(title.to_owned())) {
+        Ok(()) => {
+            // Only clear if the user has not already typed a newer edit.
+            if draft.text == raw {
+                draft.text.clear();
+            }
+            draft.error = None;
+        }
+        Err(_) => {
+            // Keep the draft retryable without overwriting a newer edit.
+            if draft.text.is_empty() {
+                draft.text = raw.to_owned();
+            }
+            draft.error = Some("Could not add task; try again.".to_owned());
+        }
+    }
 }
 
 fn on_draft_submit(m: In<TextSubmit>, draft: &mut Draft, on_add: To<AddTask>) {
-    let title = m.value.trim();
-    if !title.is_empty() {
-        let _ = on_add.try_send(AddTask(title.to_owned()));
-        draft.0.clear();
-    }
+    submit_draft(&m.value, draft, on_add);
 }
 
 fn on_click_add(_: In<ClickAdd>, draft: &mut Draft, on_add: To<AddTask>) {
-    let title = draft.0.trim().to_owned();
-    if !title.is_empty() {
-        let _ = on_add.try_send(AddTask(title));
-        draft.0.clear();
-    }
+    let raw = draft.text.clone();
+    submit_draft(&raw, draft, on_add);
 }
 
 fn task_entry_view(
@@ -73,7 +93,7 @@ fn task_entry_view(
 ) -> Out<View> {
     let t = *theme.value();
     let input = panel(
-        text_input("todo-input", &draft.0)
+        text_input("todo-input", &draft.text)
             .placeholder("Add a task...")
             .on_edit(edit)
             .on_submit(submit)
@@ -83,9 +103,13 @@ fn task_entry_view(
     )
     .padding(0.0)
     .grow(1.0);
-    Out(row([input, button("Add").sends(click_add, ClickAdd)])
+    let entry_row = row([input, button("Add").sends(click_add, ClickAdd)])
         .gap(8)
-        .align(Align::Center))
+        .align(Align::Center);
+    match &draft.error {
+        Some(msg) => Out(column([entry_row, text(msg).size(12).color(t.warning)]).gap(4)),
+        None => Out(entry_row),
+    }
 }
 
 impl Component for TaskEntry {

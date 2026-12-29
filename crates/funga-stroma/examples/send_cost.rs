@@ -2,7 +2,7 @@
 use funga_stroma::{CallError, Config, In, Key, Message, Plugin, Queue, Reply, Runtime, Setup, SetupError, To};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
@@ -19,11 +19,11 @@ struct Item(u64);
 struct Scatter(u64);
 
 type Targets = Vec<To<Item>>;
+// outside the runtime: incremented by the `take` handler and polled by the benchmark driver to wait for all deliveries
 type Counter = Arc<AtomicUsize>;
 struct Members {
     slow: usize,
     taken: Counter,
-    targets: Arc<Mutex<Targets>>,
 }
 fn take(_: In<Item>, counter: Config<Counter>) {
     counter.fetch_add(1, Ordering::Relaxed);
@@ -45,9 +45,9 @@ fn scatter(m: In<Scatter>, targets: Config<Targets>) -> Reply<u64> {
 }
 
 impl Plugin for Members {
-    type Face = To<Scatter>;
+    type Face = (To<Scatter>, Targets);
     fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
-        let mut targets = self.targets.lock().unwrap();
+        let mut targets = Targets::with_capacity(MEMBERS);
         for key in 0..MEMBERS as u64 {
             let to = s.message_with::<Item>(key, Queue { places: 64, bytes: 512 });
             targets.push(to);
@@ -57,25 +57,22 @@ impl Plugin for Members {
         }
         let input = s.message::<Scatter>(());
         s.actor(scatter, (input, targets.clone()));
-        Ok(input)
+        Ok((input, targets))
     }
 }
 
 fn sample(slow: usize, readers: bool) -> u128 {
     let rt = Runtime::builder().native_workers(3).module_workers(1).build();
     let taken = Counter::default();
-    let targets = Arc::default();
-    let (_, input) = rt
+    let (_, (input, targets)) = rt
         .add(
             Members {
                 slow: if readers { slow } else { MEMBERS },
                 taken: taken.clone(),
-                targets: Arc::clone(&targets),
             },
             "members",
         )
         .unwrap();
-    let targets = targets.lock().unwrap().clone();
     if slow == MEMBERS {
         // Measure admission alone, with no consumer racing us.
         let start = Instant::now();

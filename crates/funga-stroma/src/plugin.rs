@@ -1138,8 +1138,17 @@ impl Setup {
     }
 
     /// Dynamic per-key setup scoped to a specific family handle (`fam: FamilyRead<S>`).
-    /// Runs `build_one(item_key, item_read, s)` whenever a key appears in `fam`, and tears down that
-    /// child's scope when the key disappears — keeping sibling plugins/boards strictly isolated.
+    ///
+    /// Watches key presence in `fam`: runs `build_one(item_key, item_read, s)` when a key appears,
+    /// and tears down that child's scope when the key disappears — keeping sibling plugins strictly
+    /// isolated.
+    ///
+    /// Because the watcher observes snapshots of key membership, removing a key and inserting a new
+    /// row under the same key before the watcher samples is not observed as a replacement: the
+    /// existing child stays mounted and sees a state update on `item_read`. When a reusable name
+    /// can refer to distinct runs (such as restarted processes, sessions, or jobs), key the watched
+    /// family by a monotonic run id (for example `u64`) and map names to the current id, or remove
+    /// the key and wait for teardown before inserting it again.
     pub fn for_each_in<S: StateKind + Codec>(
         &mut self,
         fam: impl Into<FamilyRead<S>>,

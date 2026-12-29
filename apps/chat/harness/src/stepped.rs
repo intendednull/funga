@@ -547,7 +547,9 @@ pub struct SteppedCluster {
     room_order: Vec<RoomId>,
     rooms: BTreeMap<RoomId, RoomMeta>,
     peers: BTreeMap<PeerId, SteppedPeer>,
+    // outside the runtime: deterministic in-memory network simulator owned by the test cluster across peer runtimes
     net: Arc<Mutex<NetState>>,
+    // outside the runtime: deterministic test-cluster counter shared across peer runtimes
     relay_enc_ctr: Arc<Mutex<u64>>,
     base_seed: u64,
 }
@@ -669,6 +671,7 @@ impl SteppedCluster {
         } else {
             None
         };
+        // outside the runtime: deterministic in-memory network simulator owned by the test cluster across peer runtimes
         let net = Arc::new(Mutex::new(NetState::new(cfg.extended_features, cfg.qr, cfg.qd, cfg.qb)));
 
         let mut raw_peer_labels = Vec::new();
@@ -695,7 +698,7 @@ impl SteppedCluster {
                 let net_sink = net.clone();
                 let sink = Arc::new(move |env: Envelope| net_sink.lock().hand_over(env).0);
 
-                // In real mode peer_id is derived from Ed25519 key; capture peer_id via Arc after boot.
+                // outside the runtime: test cluster captures each peer's derived identity for network cap callbacks
                 let pid_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(label.clone()));
                 let net_cap = net.clone();
                 let pid_cap = pid_slot.clone();
@@ -815,6 +818,7 @@ impl SteppedCluster {
             rooms: BTreeMap::new(),
             peers: peer_map,
             net,
+            // outside the runtime: deterministic test-cluster counter shared across peer runtimes
             relay_enc_ctr: Arc::new(Mutex::new(1)),
             base_seed: seed,
         };
