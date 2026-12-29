@@ -14,8 +14,8 @@ use chat_proto::{
     CmdOutcome, Envelope, Event, EventBody, EventHdr, EventId, EventKind, FrameBody, FrameClass, MAX_EVENTS_PER_FRAME,
     NetLinkState, NetRecvFrame, NetSendOutcome, PeerStatus, PersistedLogEntry, RoomCmd, RoomConfig, log_entry_key,
 };
-use chat_relay::{RelayConfig, RelayConnect, RelayForwardOutcome, RelayInbound, assemble_relay};
-use funga_stroma::{Key, Plugin, Read, Runtime, Setup, SetupError, State};
+use chat_relay::{RelayAttach, RelayConfig, RelayDeliver, RelayFace, RelayForwardOutcome, RelayInbound, RelayPlugin};
+use funga_stroma::{In, Key, Plugin, Read, Runtime, Setup, SetupError, State};
 use funga_stroma_host::manager::Arrangement;
 use funga_stroma_host::module::{LoadOpts, ModStatus};
 use funga_stroma_host::perm::Dir;
@@ -349,40 +349,63 @@ fn test_membership_floating_leave_stale_invite_rejoin_and_rogue_inject() {
 
 #[test]
 fn test_relay_stateless_spoof_check_and_disp_pressure() {
-    let rt = Runtime::stepped(404);
-    let relay = assemble_relay(
-        &rt,
-        RelayConfig {
-            drop_disp_under_pressure: true,
-        },
-    )
-    .expect("assemble_relay");
+    struct TestRelay(RelayConfig);
+    impl Plugin for TestRelay {
+        type Face = RelayFace;
+        fn build(self, key: Key, s: &mut Setup) -> Result<RelayFace, SetupError> {
+            let scope = key.child("deliver");
+            for conn in [1u64, 2u64] {
+                let dst = s.message_in::<RelayDeliver>(&scope, conn);
+                s.actor(|_: In<RelayDeliver>| {}, dst);
+            }
+            let deliver = s.to_family_in::<RelayDeliver>(&scope);
+            s.add(
+                RelayPlugin {
+                    config: self.0,
+                    deliver,
+                },
+                key.child("relay"),
+            )
+        }
+    }
 
-    rt.block_on(relay.face.connect.ask(RelayConnect {
+    let rt = Runtime::stepped(404);
+    let (relay_handle, face) = rt
+        .add(
+            TestRelay(RelayConfig {
+                drop_disp_under_pressure: true,
+            }),
+            "test-relay",
+        )
+        .expect("mount test relay");
+
+    rt.block_on(face.attach.ask(RelayAttach {
+        conn: 1,
         room: "r1".into(),
         peer: "A".into(),
     }))
     .unwrap()
     .unwrap();
-    rt.block_on(relay.face.connect.ask(RelayConnect {
+    rt.block_on(face.attach.ask(RelayAttach {
+        conn: 2,
         room: "r1".into(),
         peer: "B".into(),
     }))
     .unwrap()
     .unwrap();
 
-    // 1. Spoofed src != conn_peer -> DroppedSpoofedSrc
+    // 1. Spoofed src != bound peer -> DroppedSpoofedSrc
     let spoofed = Envelope {
         v: 1,
         room: "r1".into(),
         dst: "B".into(),
-        src: "A".into(),
+        src: "C".into(),
         class: FrameClass::Rel,
         sealed_body: vec![1, 2, 3], // opaque ciphertext-like bytes — relay never decodes!
     };
     let out1 = rt
-        .block_on(relay.face.inbound.ask(RelayInbound {
-            conn_peer: "C".into(),
+        .block_on(face.inbound.ask(RelayInbound {
+            conn: 1,
             envelope: spoofed,
         }))
         .unwrap()
@@ -399,8 +422,8 @@ fn test_relay_stateless_spoof_check_and_disp_pressure() {
         sealed_body: vec![],
     };
     let out2 = rt
-        .block_on(relay.face.inbound.ask(RelayInbound {
-            conn_peer: "A".into(),
+        .block_on(face.inbound.ask(RelayInbound {
+            conn: 1,
             envelope: bad_v,
         }))
         .unwrap()
@@ -417,8 +440,8 @@ fn test_relay_stateless_spoof_check_and_disp_pressure() {
         sealed_body: vec![9, 9],
     };
     let out3 = rt
-        .block_on(relay.face.inbound.ask(RelayInbound {
-            conn_peer: "A".into(),
+        .block_on(face.inbound.ask(RelayInbound {
+            conn: 1,
             envelope: disp,
         }))
         .unwrap()
@@ -435,8 +458,8 @@ fn test_relay_stateless_spoof_check_and_disp_pressure() {
         sealed_body: vec![4, 5],
     };
     let out4 = rt
-        .block_on(relay.face.inbound.ask(RelayInbound {
-            conn_peer: "A".into(),
+        .block_on(face.inbound.ask(RelayInbound {
+            conn: 1,
             envelope: to_c,
         }))
         .unwrap()
@@ -453,22 +476,22 @@ fn test_relay_stateless_spoof_check_and_disp_pressure() {
         sealed_body: vec![0xDE, 0xAD, 0xBE, 0xEF],
     };
     let out5 = rt
-        .block_on(relay.face.inbound.ask(RelayInbound {
-            conn_peer: "A".into(),
+        .block_on(face.inbound.ask(RelayInbound {
+            conn: 1,
             envelope: valid,
         }))
         .unwrap()
         .unwrap();
     assert_eq!(out5, RelayForwardOutcome::Forwarded);
 
-    let st = relay.face.state.get().unwrap().unwrap();
-    assert_eq!(st.stats.forwarded, 1);
-    assert_eq!(st.stats.dropped_spoofed, 1);
-    assert_eq!(st.stats.dropped_bad_version, 1);
-    assert_eq!(st.stats.dropped_disp_pressure, 1);
-    assert_eq!(st.stats.dropped_disconnected, 1);
+    let st = face.counters.get().unwrap().unwrap();
+    assert_eq!(st.forwarded, 1);
+    assert_eq!(st.dropped_spoofed, 1);
+    assert_eq!(st.dropped_bad_version, 1);
+    assert_eq!(st.dropped_disp_pressure, 1);
+    assert_eq!(st.dropped_disconnected, 1);
 
-    rt.remove(relay.relay_handle);
+    rt.remove(relay_handle);
     assert!(rt.check_invariants().is_empty());
     rt.shutdown();
 }

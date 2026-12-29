@@ -352,6 +352,21 @@ struct WriteTxnRare {
     answered_full: Vec<Arc<SlotCore>>,
     /// What is to be done once all of this has been committed (`funga_stroma::at_commit`).
     at_commit: Vec<Box<dyn FnOnce() + Send>>,
+    /// Transient family placeholders touched in this txn; settled after commit or on drop (rollback).
+    transient_slots: TransientSlots,
+}
+
+#[derive(Default)]
+struct TransientSlots(Vec<Arc<SlotCore>>);
+
+impl Drop for TransientSlots {
+    fn drop(&mut self) {
+        for core in self.0.drain(..) {
+            if let Some(sys) = core.sys.upgrade() {
+                System(sys).settle_unserved(&core);
+            }
+        }
+    }
 }
 
 /// What a commit still has to do once its values are written ([`System::commit_writes`]).
@@ -360,6 +375,7 @@ pub struct AfterCommit {
     txn: WriteTxn,
     staged_spawns: Vec<Box<dyn FnOnce() + Send>>,
     at_commit: Vec<Box<dyn FnOnce() + Send>>,
+    transient_slots: Vec<Arc<SlotCore>>,
 }
 
 impl WriteTxnRare {
@@ -379,6 +395,7 @@ impl WriteTxnRare {
             waited_call: false,
             answered_full: Vec::new(),
             at_commit: Vec::new(),
+            transient_slots: TransientSlots::default(),
         }
     }
 
@@ -389,6 +406,7 @@ impl WriteTxnRare {
             && self.staged_spawns.is_empty()
             && self.answered_full.is_empty()
             && self.at_commit.is_empty()
+            && self.transient_slots.0.is_empty()
     }
 
     fn is_pristine(&self) -> bool {
@@ -483,6 +501,13 @@ impl WriteTxn {
     /// Record that this run made a waited call (so it may no longer decline).
     pub fn note_waited_call(&mut self) {
         self.rare_mut().waited_call = true;
+    }
+    /// Record a transient family placeholder so commit or rollback settles it if unadopted.
+    pub fn note_transient_slot(&mut self, core: &Arc<SlotCore>) {
+        let slots = &mut self.rare_mut().transient_slots.0;
+        if !slots.iter().any(|c| c.id == core.id) {
+            slots.push(core.clone());
+        }
     }
     /// Whether this run made a waited call.
     pub fn made_waited_call(&self) -> bool {
@@ -662,6 +687,9 @@ impl WriteTxn {
             }
             if !or.at_commit.is_empty() {
                 self.rare_mut().at_commit.extend(or.at_commit);
+            }
+            for core in std::mem::take(&mut or.transient_slots.0) {
+                self.note_transient_slot(&core);
             }
         }
         self.deferred_sends.extend(other.deferred_sends);
@@ -2403,9 +2431,11 @@ impl System {
     pub fn commit_writes(&self, mut txn: WriteTxn) -> AfterCommit {
         let mut staged_spawns: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         let mut at_commit: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        let mut transient_slots: Vec<Arc<SlotCore>> = Vec::new();
         if let Some(mut rare) = txn.rare.take() {
             at_commit = std::mem::take(&mut rare.at_commit);
             staged_spawns = std::mem::take(&mut rare.staged_spawns);
+            transient_slots = std::mem::take(&mut rare.transient_slots.0);
             if !rare.answered_full.is_empty() {
                 self.record_full_passed_over(txn.actor_id, &rare.answered_full);
             }
@@ -2572,6 +2602,7 @@ impl System {
             txn,
             staged_spawns,
             at_commit,
+            transient_slots,
         }
     }
 
@@ -2581,6 +2612,7 @@ impl System {
             mut txn,
             staged_spawns,
             at_commit,
+            transient_slots,
         } = after;
         // Dispatch staged spawns and reserved one-way sends/emits outside any active `WriteTxn`.
         if !staged_spawns.is_empty() || !txn.deferred_sends.is_empty() {
@@ -2595,6 +2627,9 @@ impl System {
             for f in at_commit {
                 f();
             }
+        }
+        for core in transient_slots {
+            self.settle_unserved(&core);
         }
     }
 
@@ -4794,6 +4829,9 @@ impl System {
             .map_or_else(|| FamilyIdx::new(0, kind.clone(), ns.clone()), |p| p.fam.clone());
         let mut slots = self.slots.lock();
         if let Some(s) = slots.get(&(kind.clone(), ns.clone(), key.clone())) {
+            if !placeholder {
+                s.transient.store(false, Ordering::Release);
+            }
             return (s.clone(), false);
         }
         let id = self.next_id();
@@ -4820,6 +4858,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(placeholder),
+            transient: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(family_managed),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5076,6 +5115,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5162,6 +5202,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5303,6 +5344,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5379,6 +5421,19 @@ impl System {
         self.import_request_core_as::<T>(T::NAME, ns, key)
     }
 
+    /// Import an existing request slot or create a transient placeholder that `Coming` removes if
+    /// no server mounts to adopt it.
+    pub fn import_transient_request_core<T: RequestKind + Codec>(
+        &self,
+        ns: &[u8],
+        key: T::Key,
+    ) -> Result<(Arc<SlotCore>, bool), String>
+    where
+        T::Reply: Codec,
+    {
+        self.import_request_core_inner::<T>(T::NAME, ns, key, true)
+    }
+
     /// Instance-qualified variant of [`Self::import_request_core`] using explicit `kind` name.
     pub fn import_request_core_as<T: RequestKind + Codec>(
         &self,
@@ -5386,6 +5441,20 @@ impl System {
         ns: &[u8],
         key: T::Key,
     ) -> Result<Arc<SlotCore>, String>
+    where
+        T::Reply: Codec,
+    {
+        self.import_request_core_inner::<T>(kind, ns, key, false)
+            .map(|(c, _)| c)
+    }
+
+    fn import_request_core_inner<T: RequestKind + Codec>(
+        &self,
+        kind: &str,
+        ns: &[u8],
+        key: T::Key,
+        transient: bool,
+    ) -> Result<(Arc<SlotCore>, bool), String>
     where
         T::Reply: Codec,
     {
@@ -5399,12 +5468,12 @@ impl System {
             if let Err((existing, incoming)) = c.check_or_set_shape_fp(T::KIND_FP) {
                 return Err(Self::format_shape_fp_mismatch(kind, existing, incoming));
             }
-            return Ok(c);
+            return Ok((c, false));
         }
         let share = self.staged_tell_sender_share_pct();
         let total_share = self.staged_tell_total_share_pct();
         let l = self.ledger.clone();
-        let (core, _) = self.get_or_create_ns(
+        let (core, created) = self.get_or_create_ns(
             kind,
             ns.to_vec(),
             "request",
@@ -5421,7 +5490,12 @@ impl System {
                 mb.set_reserve_total_share_pct(total_share);
                 Box::new(mb)
             },
-            |c| self.complete_request::<T>(c),
+            |c| {
+                if transient {
+                    c.transient.store(true, Ordering::Release);
+                }
+                self.complete_request::<T>(c);
+            },
         );
         if let Err((existing, incoming)) = core.check_or_set_shape_fp(T::KIND_FP) {
             return Err(Self::format_shape_fp_mismatch(kind, existing, incoming));
@@ -5430,7 +5504,7 @@ impl System {
             // Also for a slot that was made in another way.
             self.attach_request(&core, &mb);
         }
-        Ok(core)
+        Ok((core, created))
     }
 
     pub fn import_event_core<T: EventKind + Codec>(&self, ns: &[u8], key: T::Key) -> Result<Arc<SlotCore>, String> {
@@ -5736,6 +5810,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(true),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5869,6 +5944,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(true),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -6584,6 +6660,23 @@ impl System {
         self.module_lifecycle_notify.notify();
     }
 
+    /// Atomically unlink an unadopted transient placeholder from `self.slots` while `coming` is
+    /// held, preventing any later lookup from finding it; finish with [`Self::finish_removed_slot`].
+    pub(crate) fn unlink_transient_placeholder(&self, core: &Arc<SlotCore>) -> bool {
+        let mut slots = self.slots.lock();
+        if !core.transient.load(Ordering::Acquire) || !core.placeholder.load(Ordering::Acquire) || !core.is_unserved() {
+            return false;
+        }
+        let name = (core.kind.clone(), core.family_ns.clone(), core.key.clone());
+        if slots.get(&name).is_some_and(|s| Arc::ptr_eq(s, core)) && core.placeholder.swap(false, Ordering::AcqRel) {
+            core.transient.store(false, Ordering::Release);
+            slots.remove(&name);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Remove a slot: handles report gone, waiting messages are failed.
     pub fn remove_slot(&self, core: &Arc<SlotCore>, reason: &str) {
         {
@@ -6594,6 +6687,10 @@ impl System {
                 slots.remove(&(core.kind.clone(), core.family_ns.clone(), core.key.clone()));
             }
         }
+        self.finish_removed_slot(core, reason);
+    }
+
+    pub(crate) fn finish_removed_slot(&self, core: &Arc<SlotCore>, reason: &str) {
         if core.visibility() == Visibility::Exported
             && let Some(fam) = self.lookup_family_scoped(&core.kind, &core.family_ns)
         {
@@ -6812,7 +6909,18 @@ impl System {
         if vis == Visibility::Exported {
             self.check_kind_shape_fp(kind, &effective_ns, shape_fp)?;
         }
-        if let Some(c) = self.lookup_ns(kind, &effective_ns, key) {
+        let existing = {
+            let slots = self.slots.lock();
+            slots
+                .get(&(Arc::<str>::from(kind), effective_ns.clone(), key.to_vec()))
+                .map(|c| {
+                    if !placeholder {
+                        c.transient.store(false, Ordering::Release);
+                    }
+                    c.clone()
+                })
+        };
+        if let Some(c) = existing {
             if c.shape != sh {
                 return Err(format!("{kind} is a {} slot, not {shape}", c.shape));
             }
@@ -6941,6 +7049,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(true),
+            transient: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),

@@ -243,6 +243,9 @@ pub struct SlotCore {
     /// True when this slot was created as a waiting placeholder by an importing module's granted
     /// lookup and may still be adopted by a real exporting module when it loads.
     pub placeholder: std::sync::atomic::AtomicBool,
+    /// True when this placeholder was created on demand by a `ToFamily` lookup for a member
+    /// expected to mount, and should be removed once `Coming` sees nobody is coming to adopt it.
+    pub transient: std::sync::atomic::AtomicBool,
     /// True when this slot is managed via a `FamilySlot` owned by a declaring plugin scope.
     pub(crate) family_managed: std::sync::atomic::AtomicBool,
     /// Number of equal-value publishes skipped as no-ops.

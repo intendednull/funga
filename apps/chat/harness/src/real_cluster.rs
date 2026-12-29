@@ -1,15 +1,13 @@
 //! Real multi-threaded `Runtime` cluster running `chat_room.wasm` through the shared
-//! [`assemble_client`] and [`assemble_relay`] functions.
+//! [`assemble_client`] and [`chat_relay::RelayPlugin`].
 
 use crate::client::{ClientAssembly, ClientOptions, RoomMemStore, assemble_client};
 use crate::stepped::PeerSnap;
 use chat_proto::{
     CmdOutcome, Envelope, EventId, NetLinkState, NetRecvFrame, NetSendOutcome, PeerId, RoomCmd, RoomConfig, ShownEntry,
 };
-use chat_relay::{RelayAssembly, RelayConfig, RelayConnect, RelayInbound, RelayOutbound, assemble_relay};
-use funga_stroma::{
-    Emit, EventRead, In, Key, Local, Plugin, PluginHandle, Post, Runtime, Setup, SetupError, To, local_with,
-};
+use chat_relay::{ConnId, RelayAttach, RelayConfig, RelayDeliver, RelayFace, RelayInbound, RelayPlugin};
+use funga_stroma::{Emit, In, Key, Local, Plugin, PluginHandle, Post, Runtime, Setup, SetupError, local_with};
 use funga_stroma_host::module::ModStatus;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -18,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 enum TransportWire {
-    ToRelay { conn_peer: PeerId, envelope: Envelope },
+    ToRelay { conn: ConnId, envelope: Envelope },
     ToClient { envelope: Envelope },
     Shutdown,
 }
@@ -27,25 +25,38 @@ enum TransportWire {
 #[derive(Clone)]
 struct RelayOutTx(mpsc::Sender<TransportWire>);
 
-fn on_relay_route(ev: In<RelayOutbound>, tx: Local<RelayOutTx>) {
+fn on_relay_deliver(ev: In<RelayDeliver>, tx: Local<RelayOutTx>) {
     let envelope = ev.into_inner().envelope;
     let _ = tx.0.send(TransportWire::ToClient { envelope });
 }
 
-struct RealRelayRouterPlugin {
-    outbound: EventRead<RelayOutbound>,
-    inbound: To<RelayInbound>,
+struct RealRelayPlugin {
+    conns: Vec<ConnId>,
     // outside the runtime: test cluster transport channel forwarding envelopes between independent runtimes
     tx: mpsc::Sender<TransportWire>,
 }
 
-impl Plugin for RealRelayRouterPlugin {
-    type Face = Post<RelayInbound>;
+impl Plugin for RealRelayPlugin {
+    type Face = (RelayFace, Post<RelayInbound>);
 
-    fn build(self, _key: Key, s: &mut Setup) -> Result<Post<RelayInbound>, SetupError> {
+    fn build(self, key: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+        let deliver_scope = key.child("deliver");
         let tx = RelayOutTx(self.tx);
-        s.actor(on_relay_route, (self.outbound, local_with(move || tx.clone())));
-        s.post(&self.inbound, 256)
+        for conn in self.conns {
+            let mailbox = s.message_in::<RelayDeliver>(&deliver_scope, conn);
+            let tx_clone = tx.clone();
+            s.actor(on_relay_deliver, (mailbox, local_with(move || tx_clone.clone())));
+        }
+        let deliver = s.to_family_in::<RelayDeliver>(&deliver_scope);
+        let relay = s.add(
+            RelayPlugin {
+                config: RelayConfig::default(),
+                deliver,
+            },
+            key.child("relay"),
+        )?;
+        let post_in = s.post(&relay.inbound, 256)?;
+        Ok((relay, post_in))
     }
 }
 
@@ -55,12 +66,11 @@ struct RealClient {
 }
 
 /// Real multi-threaded cluster hosting `N` threaded client `Runtime`s + 1 threaded headless relay
-/// `Runtime`, all assembled through the exact same `assemble_client` / `assemble_relay` functions.
+/// `Runtime`, all assembled through the exact same `assemble_client` and `RelayPlugin`.
 pub struct RealCluster {
     peers: Vec<PeerId>,
     relay_rt: Runtime,
-    relay: RelayAssembly,
-    router_handle: PluginHandle,
+    relay_handle: PluginHandle,
     clients: BTreeMap<PeerId, RealClient>,
     // outside the runtime: test cluster transport channel forwarding envelopes between independent runtimes
     wire_tx: mpsc::Sender<TransportWire>,
@@ -83,23 +93,21 @@ impl RealCluster {
             .module_workers(1)
             .main_external(false)
             .build();
-        let relay = assemble_relay(&relay_rt, RelayConfig::default())
-            .map_err(|e| format!("failed to assemble real relay: {e}"))?;
         // outside the runtime: test cluster routing table shared with the inter-runtime transport thread
         let targets = Arc::new(Mutex::new(BTreeMap::<PeerId, Emit<NetRecvFrame>>::new()));
         // outside the runtime: test cluster transport channel forwarding envelopes between independent runtimes
         let (wire_tx, wire_rx) = mpsc::channel::<TransportWire>();
+        let conns: Vec<ConnId> = (1..=peers.len() as u64).collect();
 
-        let (router_handle, relay_in) = relay_rt
+        let (relay_handle, (relay_face, relay_in)) = relay_rt
             .add(
-                RealRelayRouterPlugin {
-                    outbound: relay.face.outbound,
-                    inbound: relay.face.inbound,
+                RealRelayPlugin {
+                    conns,
                     tx: wire_tx.clone(),
                 },
-                (),
+                "real-relay",
             )
-            .map_err(|e| format!("failed to add RealRelayRouterPlugin: {e}"))?;
+            .map_err(|e| format!("failed to add RealRelayPlugin: {e}"))?;
 
         let targets_pump = targets.clone();
         // outside the runtime: test cluster transport thread forwarding envelopes between independent runtimes
@@ -108,8 +116,8 @@ impl RealCluster {
             .spawn(move || {
                 while let Ok(msg) = wire_rx.recv() {
                     match msg {
-                        TransportWire::ToRelay { conn_peer, envelope } => {
-                            let _ = relay_in.send(RelayInbound { conn_peer, envelope });
+                        TransportWire::ToRelay { conn, envelope } => {
+                            let _ = relay_in.send(RelayInbound { conn, envelope });
                         }
                         TransportWire::ToClient { envelope } => {
                             let dst_emit = targets_pump.lock().get(&envelope.dst).copied();
@@ -124,19 +132,16 @@ impl RealCluster {
             .map_err(|e| format!("failed to spawn real transport thread: {e}"))?;
 
         let mut clients = BTreeMap::new();
-        for peer_id in &peers {
+        for (idx, peer_id) in peers.iter().enumerate() {
+            let conn = (idx as u64).saturating_add(1);
             let rt = Runtime::builder()
                 .native_workers(2)
                 .module_workers(2)
                 .main_external(false)
                 .build();
             let tx_peer = wire_tx.clone();
-            let conn_peer = peer_id.clone();
             let sink = Arc::new(move |envelope: Envelope| {
-                let _ = tx_peer.send(TransportWire::ToRelay {
-                    conn_peer: conn_peer.clone(),
-                    envelope,
-                });
+                let _ = tx_peer.send(TransportWire::ToRelay { conn, envelope });
                 NetSendOutcome::Accepted
             });
             let cfg = RoomConfig {
@@ -181,12 +186,13 @@ impl RealCluster {
             targets.lock().insert(peer_id.clone(), assembly.net.recv_emit);
 
             relay_rt
-                .block_on(relay.face.connect.ask(RelayConnect {
+                .block_on(relay_face.attach.ask(RelayAttach {
+                    conn,
                     room: room_id.clone(),
                     peer: peer_id.clone(),
                 }))
-                .map_err(|e| format!("real relay connect block_on failed: {e}"))?
-                .map_err(|e| format!("real relay connect RPC failed: {e}"))?;
+                .map_err(|e| format!("real relay attach block_on failed: {e}"))?
+                .map_err(|e| format!("real relay attach RPC failed: {e}"))?;
 
             let _ = rt
                 .block_on(assembly.reader.cmd.ask(RoomCmd::SyncReady))
@@ -199,8 +205,7 @@ impl RealCluster {
         Ok(Self {
             peers,
             relay_rt,
-            relay,
-            router_handle,
+            relay_handle,
             clients,
             wire_tx,
             pump_thread: Some(pump_thread),
@@ -340,8 +345,7 @@ impl RealCluster {
             c.rt.remove(c.assembly.core_handle);
             c.rt.shutdown();
         }
-        self.relay_rt.remove(self.router_handle);
-        self.relay_rt.remove(self.relay.relay_handle);
+        self.relay_rt.remove(self.relay_handle);
         self.relay_rt.shutdown();
     }
 }

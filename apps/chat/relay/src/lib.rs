@@ -1,197 +1,404 @@
-//! `chat-relay` — headless stateless relay plugin built on `funga-stroma`.
+//! `chat-relay` — stateless chat frame router as a Stroma plugin.
 //!
-//! - No UI crates, no storage, no Tokio, and no client or room code.
-//! - Tracks only active peer connections `(room, peer)` in memory.
-//! - Verifies `envelope.v == PROTOCOL_VERSION` and `envelope.src == conn_peer`.
-//! - Reads only envelope metadata (`v`, `room`, `dst`, `src`, `class`), never `sealed_body`.
-//! - Forwards frames to `dst` if connected, else drops them; holds nothing across frames or restarts.
+//! Overview:
+//! - Knows each connection only as an opaque [`ConnId`] (`u64`), never touching sockets or threads.
+//! - Owns one canonical routing table (`routes`: `(room, peer) -> ConnId`) and its reverse index
+//!   (`bindings`: `ConnId -> (room, peer)`) as Stroma families updated atomically inside one group.
+//! - Validates room binding, protocol version, and source peer without inspecting `sealed_body`,
+//!   then hands accepted frames directly to the caller-supplied [`ToFamily<RelayDeliver>`] mailbox
+//!   keyed by destination [`ConnId`] (no lossy `Event` ring and no per-frame collection clones).
+//! - Publishes all counters as an ordinary watchable [`RelayCounters`] state.
 
-use chat_proto::{
-    DEFAULT_QB, DEFAULT_QD, DEFAULT_QR, Envelope, FrameClass, MAX_FRAME_BYTES, PROTOCOL_VERSION, PeerId, RoomId,
-};
+use chat_proto::{Envelope, FrameClass, MAX_FRAME_BYTES, PROTOCOL_VERSION, PeerId, RoomId};
 use funga_stroma::{
-    Codec, Config, Emit, Event, EventRead, Face, In, Key, Message, Plugin, PluginHandle, Queue, Read, Reply, Runtime,
-    Setup, SetupError, State, To,
+    Batch, CallError, Codec, Config, Face, FamilySlot, In, Key, Message, Plugin, Queue, Read, Reply, Setup, SetupError,
+    State, To, ToFamily,
 };
 
-/// Queue limits for `relay/Inbound@1` derived from the relay's per-class capacities and max frame size.
-const RELAY_INBOUND_QUEUE: Queue = Queue {
-    places: DEFAULT_QR + DEFAULT_QD + DEFAULT_QB,
-    bytes: (DEFAULT_QR + DEFAULT_QD + DEFAULT_QB) * MAX_FRAME_BYTES,
+/// Opaque connection identifier assigned by the caller (e.g. Armillaria's `ConnId`).
+pub type ConnId = u64;
+
+/// Envelope framing overhead above `MAX_FRAME_BYTES` for queue byte budgets.
+const ENVELOPE_OVERHEAD: usize = 512;
+
+/// Queue limits for `relay/Inbound@2` and `relay/Deliver@1`: generous place count and explicit
+/// per-message byte budget covering `MAX_FRAME_BYTES` plus envelope metadata.
+pub const RELAY_FRAME_QUEUE: Queue = Queue {
+    places: 1024,
+    bytes: 1024 * (MAX_FRAME_BYTES + ENVELOPE_OVERHEAD),
 };
-use std::collections::BTreeSet;
 
-// Relay configuration and state
+const COUNTER_DELTA_QUEUE: Queue = Queue {
+    places: 4096,
+    bytes: 4096 * 256,
+};
 
-/// Configuration for the stateless relay plugin.
+const CONTROL_QUEUE: Queue = Queue {
+    places: 2048,
+    bytes: 2048 * 1024,
+};
+
+const MAX_DROP_SCAN: usize = 65_536;
+
+// Configuration and published state
+
+/// Configuration for [`RelayPlugin`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayConfig {
-    /// When true, drop `FrameClass::Disp` frames first under pressure without affecting
-    /// `FrameClass::Rel` or `FrameClass::Bulk`.
+    /// When true, drop `FrameClass::Disp` frames before forwarding without affecting `Rel`/`Bulk`.
     pub drop_disp_under_pressure: bool,
 }
 
-/// Relay forwarding counters (volatile; reset to zero on relay restart).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Codec)]
-pub struct RelayStats {
+/// Watchable counters for the relay router and its per-connection queues (`relay/Counters@1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, State)]
+#[state(name = "relay/Counters@1", key = ())]
+pub struct RelayCounters {
+    pub connections: u64,
+    pub accepted: u64,
     pub forwarded: u64,
     pub dropped_disconnected: u64,
     pub dropped_spoofed: u64,
     pub dropped_bad_version: u64,
+    pub dropped_wrong_room: u64,
     pub dropped_disp_pressure: u64,
+    pub queue_dropped_disp: u64,
+    pub queue_dropped_bulk: u64,
+    pub queue_dropped_rel: u64,
+    pub queue_refused_rel: u64,
+    pub queue_refused_bulk: u64,
+    pub enqueued_rel: u64,
+    pub enqueued_disp: u64,
+    pub enqueued_bulk: u64,
+    pub queue_high_water: u64,
+    pub written: u64,
 }
 
-/// Host-owned relay state (`relay/State@1`): active `(room, peer)` connections and stats only.
-/// Holds no messages and no frames across restarts.
+impl RelayCounters {
+    /// Record an inbound frame rejected at the destination mailbox before entering its class queues.
+    pub fn record_queue_full(&mut self, class: FrameClass) {
+        match class {
+            FrameClass::Rel => self.queue_refused_rel = self.queue_refused_rel.saturating_add(1),
+            FrameClass::Disp => self.queue_dropped_disp = self.queue_dropped_disp.saturating_add(1),
+            FrameClass::Bulk => self.queue_refused_bulk = self.queue_refused_bulk.saturating_add(1),
+        }
+    }
+}
+
+// Internal family rows (private to the router group; updated atomically with `RelayCounters`)
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Key)]
+struct RouteKey {
+    room: RoomId,
+    peer: PeerId,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, State)]
+#[state(name = "relay/PeerConn@1", key = RouteKey)]
+struct PeerConn(ConnId);
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
-#[state(name = "relay/State@1", key = ())]
-pub struct RelayState {
-    pub connections: BTreeSet<(RoomId, PeerId)>,
-    pub stats: RelayStats,
+#[state(name = "relay/ConnBinding@1", key = u64)]
+struct ConnBinding {
+    room: RoomId,
+    peer: PeerId,
 }
 
-// Relay messages and events
+// Messages
 
-/// Register an active peer connection `(room, peer)` at the relay (`relay/Connect@1`).
+/// Bind connection `conn` to `(room, peer)`. Returns `Some(old_conn)` if another connection was
+/// previously bound to `(room, peer)` and has been displaced so the caller can close it.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "relay/Connect@1", key = (), reply = ())]
-pub struct RelayConnect {
+#[message(name = "relay/Attach@1", key = (), reply = Option<ConnId>, queue = CONTROL_QUEUE)]
+pub struct RelayAttach {
+    pub conn: ConnId,
     pub room: RoomId,
     pub peer: PeerId,
 }
 
-/// Unregister an active peer connection `(room, peer)` at the relay (`relay/Disconnect@1`).
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "relay/Disconnect@1", key = (), reply = ())]
-pub struct RelayDisconnect {
-    pub room: RoomId,
-    pub peer: PeerId,
+/// Remove connection `conn`. A stale detach for a displaced connection leaves any replacement for
+/// the same `(room, peer)` untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "relay/Detach@1", key = (), reply = (), queue = CONTROL_QUEUE)]
+pub struct RelayDetach {
+    pub conn: ConnId,
 }
 
-/// Outcome of routing one inbound frame through the stateless relay.
+/// Outcome of routing one inbound frame through [`RelayPlugin`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Codec)]
 pub enum RelayForwardOutcome {
     Forwarded,
-    DroppedDstDisconnected,
-    DroppedSpoofedSrc,
+    DroppedNotBound,
+    DroppedWrongRoom,
     DroppedBadVersion,
+    DroppedSpoofedSrc,
     DroppedDispPressure,
+    DroppedDstDisconnected,
+    RefusedQueueFull,
 }
 
-/// Inbound frame arriving over `conn_peer`'s relay connection (`relay/Inbound@1`).
+/// Inbound frame arriving from connection `conn` (`relay/Inbound@2`).
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "relay/Inbound@1", key = (), reply = RelayForwardOutcome, queue = RELAY_INBOUND_QUEUE)]
+#[message(name = "relay/Inbound@2", key = (), reply = RelayForwardOutcome, queue = RELAY_FRAME_QUEUE)]
 pub struct RelayInbound {
-    pub conn_peer: PeerId,
+    pub conn: ConnId,
     pub envelope: Envelope,
 }
 
-/// Outbound frame forwarded by the relay to a connected destination (`relay/Outbound@1`).
-#[derive(Debug, Clone, PartialEq, Eq, Event)]
-#[event(name = "relay/Outbound@1", key = ())]
-pub struct RelayOutbound {
+/// Validated frame handed by [`RelayPlugin`] to the destination connection's mailbox (`relay/Deliver@1`).
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "relay/Deliver@1", key = u64, reply = (), queue = RELAY_FRAME_QUEUE)]
+pub struct RelayDeliver {
     pub envelope: Envelope,
 }
 
-/// Public face of `RelayPlugin` (commands require explicit grants).
-#[derive(Clone, Face)]
+/// Per-connection outbound queue counter increments folded into [`RelayCounters`] in batches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(name = "relay/CountDelta@1", key = (), reply = (), queue = COUNTER_DELTA_QUEUE)]
+pub struct RelayCountDelta {
+    pub enqueued_rel: u64,
+    pub enqueued_disp: u64,
+    pub enqueued_bulk: u64,
+    pub dropped_disp: u64,
+    pub refused_rel: u64,
+    pub refused_bulk: u64,
+    pub written: u64,
+    pub high_water: u64,
+}
+
+impl RelayCountDelta {
+    pub fn record_enqueued(&mut self, class: FrameClass) {
+        match class {
+            FrameClass::Rel => self.enqueued_rel = self.enqueued_rel.saturating_add(1),
+            FrameClass::Disp => self.enqueued_disp = self.enqueued_disp.saturating_add(1),
+            FrameClass::Bulk => self.enqueued_bulk = self.enqueued_bulk.saturating_add(1),
+        }
+    }
+
+    pub fn record_refused(&mut self, class: FrameClass) {
+        match class {
+            FrameClass::Rel => self.refused_rel = self.refused_rel.saturating_add(1),
+            FrameClass::Bulk => self.refused_bulk = self.refused_bulk.saturating_add(1),
+            FrameClass::Disp => self.dropped_disp = self.dropped_disp.saturating_add(1),
+        }
+    }
+
+    pub fn record_dropped_disp(&mut self) {
+        self.dropped_disp = self.dropped_disp.saturating_add(1);
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.enqueued_rel == 0
+            && self.enqueued_disp == 0
+            && self.enqueued_bulk == 0
+            && self.dropped_disp == 0
+            && self.refused_rel == 0
+            && self.refused_bulk == 0
+            && self.written == 0
+            && self.high_water == 0
+    }
+}
+
+/// List all bound [`ConnId`]s matching optional `room` and/or `peer` filters (for `drop_conn`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(name = "relay/DropMatching@1", key = (), reply = Vec<ConnId>)]
+pub struct RelayDropMatching {
+    pub room: Option<RoomId>,
+    pub peer: Option<PeerId>,
+}
+
+/// Synchronized read of [`RelayCounters`] ordered after all earlier router and delta messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(name = "relay/Stats@1", key = (), reply = RelayCounters)]
+pub struct RelayStats;
+
+/// Public face of [`RelayPlugin`].
+#[derive(Clone, Copy, Face)]
 pub struct RelayFace {
-    pub connect: To<RelayConnect>,
-    pub disconnect: To<RelayDisconnect>,
+    pub attach: To<RelayAttach>,
+    pub detach: To<RelayDetach>,
     pub inbound: To<RelayInbound>,
-    pub outbound: EventRead<RelayOutbound>,
-    pub state: Read<RelayState>,
+    pub count_delta: To<RelayCountDelta>,
+    pub drop_matching: To<RelayDropMatching>,
+    pub stats: To<RelayStats>,
+    pub counters: Read<RelayCounters>,
 }
 
 // Handlers
 
-fn on_connect(m: In<RelayConnect>, st: &mut RelayState) {
-    let m = m.into_inner();
-    st.connections.insert((m.room, m.peer));
+async fn on_attach(
+    m: In<RelayAttach>,
+    counters: &mut RelayCounters,
+    routes: FamilySlot<PeerConn>,
+    bindings: FamilySlot<ConnBinding>,
+) -> Result<Reply<Option<ConnId>>, CallError> {
+    let RelayAttach { conn, room, peer } = m.into_inner();
+    let route_key = RouteKey {
+        room: room.clone(),
+        peer: peer.clone(),
+    };
+    let displaced = match routes.try_get(route_key.clone()).await? {
+        Some(PeerConn(old)) if old != conn => {
+            bindings.remove(old)?;
+            Some(old)
+        }
+        Some(PeerConn(_)) => return Ok(Reply(None)),
+        None => {
+            counters.connections = counters.connections.saturating_add(1);
+            None
+        }
+    };
+    routes.put(route_key, PeerConn(conn))?;
+    bindings.put(conn, ConnBinding { room, peer })?;
+    counters.accepted = counters.accepted.saturating_add(1);
+    Ok(Reply(displaced))
 }
 
-fn on_disconnect(m: In<RelayDisconnect>, st: &mut RelayState) {
-    let m = m.into_inner();
-    st.connections.remove(&(m.room, m.peer));
+async fn on_detach(
+    m: In<RelayDetach>,
+    counters: &mut RelayCounters,
+    routes: FamilySlot<PeerConn>,
+    bindings: FamilySlot<ConnBinding>,
+) -> Result<(), CallError> {
+    let conn = m.into_inner().conn;
+    let Some(ConnBinding { room, peer }) = bindings.try_get(conn).await? else {
+        return Ok(());
+    };
+    bindings.remove(conn)?;
+    let route_key = RouteKey { room, peer };
+    if matches!(routes.try_get(route_key.clone()).await?, Some(PeerConn(cur)) if cur == conn) {
+        routes.remove(route_key)?;
+        counters.connections = counters.connections.saturating_sub(1);
+    }
+    Ok(())
 }
 
-fn on_inbound(
+async fn on_inbound(
     m: In<RelayInbound>,
-    st: &mut RelayState,
+    counters: &mut RelayCounters,
     cfg: Config<RelayConfig>,
-    outbound: Emit<RelayOutbound>,
-) -> Reply<RelayForwardOutcome> {
-    let req = m.into_inner();
-    let env = req.envelope;
-    if env.v != PROTOCOL_VERSION {
-        st.stats.dropped_bad_version = st.stats.dropped_bad_version.saturating_add(1);
-        return Reply(RelayForwardOutcome::DroppedBadVersion);
+    routes: FamilySlot<PeerConn>,
+    bindings: FamilySlot<ConnBinding>,
+    deliver: ToFamily<RelayDeliver>,
+) -> Result<Reply<RelayForwardOutcome>, CallError> {
+    let RelayInbound { conn, envelope } = m.into_inner();
+    let Some(binding) = bindings.try_get(conn).await? else {
+        return Ok(Reply(RelayForwardOutcome::DroppedNotBound));
+    };
+    if envelope.room != binding.room {
+        counters.dropped_wrong_room = counters.dropped_wrong_room.saturating_add(1);
+        return Ok(Reply(RelayForwardOutcome::DroppedWrongRoom));
     }
-    if env.src != req.conn_peer {
-        st.stats.dropped_spoofed = st.stats.dropped_spoofed.saturating_add(1);
-        return Reply(RelayForwardOutcome::DroppedSpoofedSrc);
+    if envelope.v != PROTOCOL_VERSION {
+        counters.dropped_bad_version = counters.dropped_bad_version.saturating_add(1);
+        return Ok(Reply(RelayForwardOutcome::DroppedBadVersion));
     }
-    if cfg.drop_disp_under_pressure && env.class == FrameClass::Disp {
-        st.stats.dropped_disp_pressure = st.stats.dropped_disp_pressure.saturating_add(1);
-        return Reply(RelayForwardOutcome::DroppedDispPressure);
+    if envelope.src != binding.peer {
+        counters.dropped_spoofed = counters.dropped_spoofed.saturating_add(1);
+        return Ok(Reply(RelayForwardOutcome::DroppedSpoofedSrc));
     }
-    let dst_key = (env.room.clone(), env.dst.clone());
-    if !st.connections.contains(&dst_key) {
-        st.stats.dropped_disconnected = st.stats.dropped_disconnected.saturating_add(1);
-        return Reply(RelayForwardOutcome::DroppedDstDisconnected);
+    if cfg.drop_disp_under_pressure && envelope.class == FrameClass::Disp {
+        counters.dropped_disp_pressure = counters.dropped_disp_pressure.saturating_add(1);
+        return Ok(Reply(RelayForwardOutcome::DroppedDispPressure));
     }
-    st.stats.forwarded = st.stats.forwarded.saturating_add(1);
-    let _ = outbound.emit(RelayOutbound { envelope: env });
-    Reply(RelayForwardOutcome::Forwarded)
+    let dst_key = RouteKey {
+        room: envelope.room.clone(),
+        peer: envelope.dst.clone(),
+    };
+    let Some(PeerConn(dst_conn)) = routes.try_get(dst_key).await? else {
+        counters.dropped_disconnected = counters.dropped_disconnected.saturating_add(1);
+        return Ok(Reply(RelayForwardOutcome::DroppedDstDisconnected));
+    };
+    let class = envelope.class;
+    match deliver.try_send(dst_conn, RelayDeliver { envelope }) {
+        Ok(()) => {
+            counters.forwarded = counters.forwarded.saturating_add(1);
+            Ok(Reply(RelayForwardOutcome::Forwarded))
+        }
+        Err(CallError::Gone(_)) => {
+            counters.dropped_disconnected = counters.dropped_disconnected.saturating_add(1);
+            Ok(Reply(RelayForwardOutcome::DroppedDstDisconnected))
+        }
+        Err(CallError::Full) => {
+            counters.record_queue_full(class);
+            Ok(Reply(RelayForwardOutcome::RefusedQueueFull))
+        }
+        Err(err) => Err(err),
+    }
 }
 
-// Plugin and runtime assembly
+fn on_count_deltas(batch: Batch<RelayCountDelta>, counters: &mut RelayCounters) {
+    for delta in batch {
+        counters.enqueued_rel = counters.enqueued_rel.saturating_add(delta.enqueued_rel);
+        counters.enqueued_disp = counters.enqueued_disp.saturating_add(delta.enqueued_disp);
+        counters.enqueued_bulk = counters.enqueued_bulk.saturating_add(delta.enqueued_bulk);
+        counters.queue_dropped_disp = counters.queue_dropped_disp.saturating_add(delta.dropped_disp);
+        counters.queue_refused_rel = counters.queue_refused_rel.saturating_add(delta.refused_rel);
+        counters.queue_refused_bulk = counters.queue_refused_bulk.saturating_add(delta.refused_bulk);
+        counters.written = counters.written.saturating_add(delta.written);
+        counters.queue_high_water = counters.queue_high_water.max(delta.high_water);
+    }
+}
 
-/// Stateless relay plugin forwarding frames between connected `(room, peer)` sessions.
-#[derive(Debug, Clone, Default)]
+async fn on_drop_matching(
+    m: In<RelayDropMatching>,
+    _counters: &RelayCounters,
+    bindings: FamilySlot<ConnBinding>,
+) -> Result<Reply<Vec<ConnId>>, CallError> {
+    let RelayDropMatching { room, peer } = m.into_inner();
+    let rows = bindings.range_limited(.., MAX_DROP_SCAN).await;
+    let matched = rows
+        .into_iter()
+        .filter(|(_, b)| {
+            room.as_ref().is_none_or(|want| want == &b.room) && peer.as_ref().is_none_or(|want| want == &b.peer)
+        })
+        .map(|(conn, _)| conn)
+        .collect();
+    Ok(Reply(matched))
+}
+
+fn on_stats(_: In<RelayStats>, counters: &RelayCounters) -> Reply<RelayCounters> {
+    Reply(*counters)
+}
+
+// Plugin
+
+/// Stateless relay router plugin forwarding validated frames to per-connection mailboxes.
+#[derive(Clone)]
 pub struct RelayPlugin {
     pub config: RelayConfig,
+    pub deliver: ToFamily<RelayDeliver>,
 }
 
 impl Plugin for RelayPlugin {
     type Face = RelayFace;
 
-    fn build(self, _key: Key, s: &mut Setup) -> Result<RelayFace, SetupError> {
-        let state = s.state::<RelayState>(());
-        let connect = s.message::<RelayConnect>(());
-        let disconnect = s.message::<RelayDisconnect>(());
+    fn build(self, key: Key, s: &mut Setup) -> Result<RelayFace, SetupError> {
+        let counters = s.state::<RelayCounters>(());
+        let routes = s.family_slot::<PeerConn>(key.child("routes"));
+        let bindings = s.family_slot::<ConnBinding>(key.child("bindings"));
+        let attach = s.message::<RelayAttach>(());
+        let detach = s.message::<RelayDetach>(());
         let inbound = s.message::<RelayInbound>(());
-        let outbound = s.event::<RelayOutbound>(());
+        let count_delta = s.message::<RelayCountDelta>(());
+        let drop_matching = s.message::<RelayDropMatching>(());
+        let stats = s.message::<RelayStats>(());
 
-        s.group(state)
-            .on(connect, on_connect)
-            .on(disconnect, on_disconnect)
-            .on_with(inbound, on_inbound, (self.config, outbound));
-
-        s.export("relay/State@1", state);
-        s.export("relay/Connect@1", connect);
-        s.export("relay/Disconnect@1", disconnect);
-        s.export("relay/Inbound@1", inbound);
-        s.export("relay/Outbound@1", outbound);
+        s.group(counters)
+            .on_with(attach, on_attach, (routes, bindings))
+            .on_with(detach, on_detach, (routes, bindings))
+            .on_with(inbound, on_inbound, (self.config, routes, bindings, self.deliver))
+            .on(count_delta, on_count_deltas)
+            .on_with(drop_matching, on_drop_matching, bindings)
+            .on(stats, on_stats);
 
         Ok(RelayFace {
-            connect,
-            disconnect,
+            attach,
+            detach,
             inbound,
-            outbound: outbound.read_only(),
-            state: state.read_only(),
+            count_delta,
+            drop_matching,
+            stats,
+            counters: counters.read_only(),
         })
     }
-}
-
-/// Handles returned by [`assemble_relay`] for clean lifecycle management.
-pub struct RelayAssembly {
-    pub relay_handle: PluginHandle,
-    pub face: RelayFace,
-}
-
-/// Assemble the headless relay onto any `funga_stroma::Runtime` (multi-threaded or stepped deterministic).
-pub fn assemble_relay(rt: &Runtime, config: RelayConfig) -> Result<RelayAssembly, SetupError> {
-    let (relay_handle, face) = rt.add(RelayPlugin { config }, ())?;
-    Ok(RelayAssembly { relay_handle, face })
 }

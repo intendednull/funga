@@ -40,8 +40,9 @@ use funga_stroma_host::manager::StagedModule;
 use funga_stroma_host::module::ModStatus;
 use funga_stroma_host::wt::WtEngine;
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const STEP_BUDGET: u64 = 250_000;
@@ -549,8 +550,7 @@ pub struct SteppedCluster {
     peers: BTreeMap<PeerId, SteppedPeer>,
     // outside the runtime: deterministic in-memory network simulator owned by the test cluster across peer runtimes
     net: Arc<Mutex<NetState>>,
-    // outside the runtime: deterministic test-cluster counter shared across peer runtimes
-    relay_enc_ctr: Arc<Mutex<u64>>,
+    relay_enc_ctr: Cell<u64>,
     base_seed: u64,
 }
 
@@ -698,19 +698,21 @@ impl SteppedCluster {
                 let net_sink = net.clone();
                 let sink = Arc::new(move |env: Envelope| net_sink.lock().hand_over(env).0);
 
-                // outside the runtime: test cluster captures each peer's derived identity for network cap callbacks
-                let pid_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(label.clone()));
+                // In real mode peer_id is derived from Ed25519 key; capture peer_id once after boot.
+                let pid_slot: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
                 let net_cap = net.clone();
                 let pid_cap = pid_slot.clone();
+                let label_cap = label.clone();
                 let rel_cap = Arc::new(move |room: &str, targets: &[PeerId]| {
-                    let src = pid_cap.lock().clone();
-                    net_cap.lock().check_rel_cap(room, &src, targets)
+                    let src = pid_cap.get().map_or(label_cap.as_str(), String::as_str);
+                    net_cap.lock().check_rel_cap(room, src, targets)
                 });
                 let net_bcap = net.clone();
                 let pid_bcap = pid_slot.clone();
+                let label_bcap = label.clone();
                 let bulk_cap = Arc::new(move |room: &str, dst: &str| {
-                    let src = pid_bcap.lock().clone();
-                    net_bcap.lock().check_bulk_cap(room, &src, dst)
+                    let src = pid_bcap.get().map_or(label_bcap.as_str(), String::as_str);
+                    net_bcap.lock().check_bulk_cap(room, src, dst)
                 });
 
                 let crypto_cfg = CryptoConfig {
@@ -762,7 +764,7 @@ impl SteppedCluster {
                         return Err(format!("crypto SyncReady returned unexpected outcome: {other:?}"));
                     }
                 };
-                *pid_slot.lock() = pid.clone();
+                let _ = pid_slot.set(pid.clone());
                 all_initial_kas.push(ka.clone());
                 (pid, Some(ka))
             } else {
@@ -818,8 +820,7 @@ impl SteppedCluster {
             rooms: BTreeMap::new(),
             peers: peer_map,
             net,
-            // outside the runtime: deterministic test-cluster counter shared across peer runtimes
-            relay_enc_ctr: Arc::new(Mutex::new(1)),
+            relay_enc_ctr: Cell::new(1),
             base_seed: seed,
         };
 
@@ -1894,9 +1895,8 @@ impl SteppedCluster {
     }
 
     fn next_relay_ctr(&self) -> u64 {
-        let mut ctr = self.relay_enc_ctr.lock();
-        let c = *ctr;
-        *ctr = ctr.saturating_add(1);
+        let c = self.relay_enc_ctr.get();
+        self.relay_enc_ctr.set(c.saturating_add(1));
         c.saturating_add(1_000_000)
     }
 

@@ -239,17 +239,20 @@ impl ConnIo {
         waiting.into_iter().for_each(Waker::wake);
     }
 
-    /// Until no more than `bytes` wait to be written, or the connection has ended.
-    pub(crate) async fn drained_to(&self, bytes: usize) {
+    /// Wait until no more than `bytes` wait to be written (`true`), or the connection has ended (`false`).
+    pub(crate) async fn drained_to(&self, bytes: usize) -> bool {
         std::future::poll_fn(|cx| {
             let mut q = self.out.lock();
-            if q.ended || q.bytes <= bytes {
-                return Poll::Ready(());
+            if q.ended {
+                return Poll::Ready(false);
+            }
+            if q.bytes <= bytes {
+                return Poll::Ready(true);
             }
             q.waiting.push(cx.waker().clone());
             Poll::Pending
         })
-        .await;
+        .await
     }
 }
 
@@ -317,11 +320,13 @@ async fn write_out(_: In<Flush>, io: Local<Arc<ConnIo>>) {
         let mid = MidSend::arm(&io);
         let sent = sink.send(message).await;
         mid.disarm();
-        io.written(len);
         match (sent, closing) {
             (Err(e), _) => return io.end(EndReason::Io(e.to_string())),
-            (Ok(()), Some(kind)) => return io.end(EndReason::ServerClosed(kind)),
-            (Ok(()), None) => {}
+            (Ok(()), Some(kind)) => {
+                io.written(len);
+                return io.end(EndReason::ServerClosed(kind));
+            }
+            (Ok(()), None) => io.written(len),
         }
     }
 }

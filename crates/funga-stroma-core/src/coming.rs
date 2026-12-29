@@ -274,7 +274,7 @@ impl System {
     /// See to what was handed on to `core` if `core` cannot serve it: it is answered, unless `core` is still there and
     /// somebody may be coming to serve it. Called after such a request was queued and after a server ended, so that
     /// one of the two sees the other.
-    pub(crate) fn settle_unserved(&self, core: &Arc<SlotCore>) {
+    pub fn settle_unserved(&self, core: &Arc<SlotCore>) {
         let dead = core.dead_call_error();
         if dead.is_none() && !core.is_unserved() {
             return;
@@ -308,23 +308,39 @@ impl System {
             }
         }
         // Decided here; answered without the lock. A mount that begins in between comes too late for these.
-        let answer = core.mail().and_then(|mb| mb.take_handed_on());
+        let removed_transient = self.unlink_transient_placeholder(core);
+        let answer = if removed_transient {
+            None
+        } else {
+            core.mail().and_then(|mb| mb.take_handed_on())
+        };
         drop(coming);
         let why = dead.unwrap_or_else(|| CallError::Gone("nobody serves this key any more".into()));
-        if let Some(answer) = answer {
+        if removed_transient {
+            let reason = match &why {
+                CallError::Gone(r) => r.as_str(),
+                _ => "nobody serves this key any more",
+            };
+            self.finish_removed_slot(core, reason);
+        } else if let Some(answer) = answer {
             answer(why, self.rt.now());
         }
     }
 
     /// Wait for an expected member without following a replacement after removal.
-    pub async fn wait_for_member(&self, core: &SlotCore, fam: FamilyId) -> Result<(), CallError> {
+    pub async fn wait_for_member(&self, core: &Arc<SlotCore>, fam: FamilyId) -> Result<(), CallError> {
         while core.is_unserved() {
             let mut status = core.status_notify.listener();
             let mut changed = self.coming.lock().changed.listener();
             if let Some(e) = core.dead_call_error() {
                 return Err(e);
             }
-            self.may_hand_on(&core.kind, fam, &core.key, &|| !core.is_unserved(), &|_| false)?;
+            if let Err(e) = self.may_hand_on(&core.kind, fam, &core.key, &|| !core.is_unserved(), &|_| false) {
+                if core.transient.load(Ordering::Acquire) {
+                    self.settle_unserved(core);
+                }
+                return Err(e);
+            }
             if !core.is_unserved() {
                 break;
             }

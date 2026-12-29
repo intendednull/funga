@@ -1,3 +1,8 @@
+# Unreleased
+
+- `funga-armillaria`: `Transport` and `TransportWithBuffers` now support `.with_events(To<ConnEvent>)` to receive connection lifecycle notifications.
+- `funga-armillaria` (breaking): `ConnBuffers::drained_to` now returns `bool` (`true` when drained while still open, `false` when unknown or ended), and a failed outbound socket write ends the connection before waking `drained_to` instead of marking the failed frame written first.
+
 # 0.1.2
 
 - A kill racing a module restart, swap or reclaim can no longer leave the module stuck in `Restarting`, count the same kill twice or let a killed turn publish its results.

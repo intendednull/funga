@@ -356,6 +356,16 @@ pub(crate) mod imp {
         hand_on::<M>(&sys, r, fam, msg, asker, true)
     }
 
+    fn track_transient(sys: &System, core: &Arc<SlotCore>, created: bool) {
+        if created || core.transient.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(t) = funga_stroma_core::seam::current_txn(sys.sys_key()) {
+                t.lock().note_transient_slot(core);
+            } else {
+                sys.settle_unserved(core);
+            }
+        }
+    }
+
     /// [`ToFamily::hand_on`].
     pub(crate) fn hand_on_member<M: RequestKind + Codec>(
         id: FamilyHandleId,
@@ -378,9 +388,39 @@ pub(crate) mod imp {
         may_hand_on(&sys, &fam.kind, fam.id, &kb, &|| {
             sys.lookup_ns(&fam.kind, &fam.ns, &kb).is_some_and(|c| !c.is_unserved())
         })?;
-        let core = sys.import_request_core::<M>(&fam.ns, key).map_err(CallError::Failed)?;
+        let (core, created) = sys
+            .import_transient_request_core::<M>(&fam.ns, key)
+            .map_err(CallError::Failed)?;
+        track_transient(&sys, &core, created);
         let r = resolve_req_follow::<M>(sys.handle_id(&core))?.1;
         hand_on::<M>(&sys, r, fam.id, msg, asker, false)
+    }
+
+    /// Resolve an existing family member, or create a transient placeholder only while a server
+    /// for it may be coming (`Coming`). Existing keys take only `lookup_ns` with no extra locking.
+    pub(crate) fn resolve_family_target<M: RequestKind + Codec>(
+        id: FamilyHandleId,
+        key: M::Key,
+    ) -> Result<To<M>, CallError>
+    where
+        M::Reply: Codec,
+    {
+        let (sys, fam) = funga_stroma_core::system::resolve_family_handle(id)?;
+        let kb = key.encode_key();
+        if sys.lookup_ns(&fam.kind, &fam.ns, &kb).is_none() {
+            sys.check_current_perm_at(&fam.kind, &kb, None, "call")?;
+            may_hand_on(&sys, &fam.kind, fam.id, &kb, &|| {
+                sys.lookup_ns(&fam.kind, &fam.ns, &kb).is_some_and(|c| !c.is_unserved())
+            })?;
+        }
+        let (core, created) = sys
+            .import_transient_request_core::<M>(&fam.ns, key)
+            .map_err(CallError::Failed)?;
+        track_transient(&sys, &core, created);
+        Ok(To {
+            id: sys.handle_id(&core),
+            _t: PhantomData,
+        })
     }
 
     fn may_hand_on(sys: &System, kind: &str, fam: u64, key: &[u8], served: &dyn Fn() -> bool) -> Result<(), CallError> {
@@ -3047,17 +3087,28 @@ where
         }
     }
 
+    fn target_coming(self, key: impl IntoKey<M::Key>) -> Result<To<M>, CallError> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+        {
+            imp::resolve_family_target::<M>(self.id, key.into_key())
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
+        {
+            self.target(key)
+        }
+    }
+
     /// Try the selected member immediately. For a guest binding without a reserved
     /// place, use [`Self::try_send_dynamic`] to make the attempt through the host.
     pub fn try_send(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), CallError> {
-        self.target(key)?.try_send(msg)
+        self.target_coming(key)?.try_send(msg)
     }
 
     /// Decline on a member whose [`To`] was explicitly listed in `declines_on`.
     /// A different key is refused on saturation. A decline blocks the input kind,
     /// so independent streams should wait in independent tasks.
     pub fn send_or_decline(self, key: impl IntoKey<M::Key>, msg: M) -> Result<(), HandlerErr> {
-        self.target(key)?.send_or_decline(msg)
+        self.target_coming(key)?.send_or_decline(msg)
     }
 
     /// Wait for space at one member in a native task. A handler must use [`Self::try_send`].
@@ -3065,7 +3116,7 @@ where
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
             imp::task_only()?;
-            imp::send_wait(imp::Destination::Member(self.target(key)?.id), msg).await
+            imp::send_wait(imp::Destination::Member(self.target_coming(key)?.id), msg).await
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
         {
@@ -3079,7 +3130,7 @@ where
         #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
         {
             imp::task_only()?;
-            let to = self.target(key)?;
+            let to = self.target_coming(key)?;
             imp::start_ask::<M>(imp::Destination::RequestMember(to.id, self.id.fam), msg).await
         }
         #[cfg(all(target_arch = "wasm32", not(feature = "host")))]
@@ -3137,7 +3188,7 @@ where
 
     /// Start an immediate request to `key`. Like [`To::ask`], it can return `Full`.
     pub fn ask(self, key: impl IntoKey<M::Key>, msg: M) -> AskFut<M::Reply> {
-        match self.target(key) {
+        match self.target_coming(key) {
             Ok(to) => to.ask(msg),
             Err(e) => AskFut {
                 inner: imp::AskFutInner::Ready(Some(Err(e))),

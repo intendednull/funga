@@ -76,7 +76,8 @@ struct MemStoreInner {
     cap_bytes: Option<u64>,
 }
 
-/// Shared in-memory KV backing for one `(peer, room)` instance; survives `crash_restart`.
+/// Outside resource (simulated disk KV store) for one `(peer, room)` instance; survives
+/// `crash_restart` across runtime rebuilds.
 #[derive(Clone, Default)]
 pub struct RoomMemStore {
     // outside the runtime: fake in-memory KV disk owned by the test harness to survive crash restarts
@@ -183,7 +184,7 @@ impl RoomMemStore {
     }
 }
 
-/// Shared per-peer backing plugged into `funga_trametes::StorePlugin::with_sync_backing("main", ...)`.
+/// Outside resource (host storage router) plugged into `StorePlugin::with_sync_backing("main", ...)`.
 /// `StorePlugin` enforces `{instance}\0{key}` namespaces on the host; this backing routes each
 /// instance's keys to its `RoomMemStore` so write accounting and storage caps stay per-room.
 #[derive(Clone, Default)]
@@ -681,7 +682,8 @@ struct MemFileIoInner {
     committed_saves: Vec<(String, Vec<u8>)>,
 }
 
-/// Deterministic, crash-survivable in-memory `FileIo@2` backing for stepped crash sweeps.
+/// Outside resource (simulated host filesystem) for `FileIo@2` during stepped crash sweeps;
+/// survives runtime crashes and restarts.
 #[derive(Clone, Default)]
 pub struct MemFileIo {
     // outside the runtime: fake in-memory file I/O backing owned by the test harness across crash restarts
