@@ -453,7 +453,9 @@ impl Plugin for Processes {
 
         let (deliver, companion, inherits) = (self.deliver, self.companion, self.inherits);
         s.for_each_in(runs.read_only(), move |run_id, member, sub| {
-            let ProcRun { name, spec } = member.get().ok().flatten().unwrap_or_default();
+            let Some(ProcRun { name, spec }) = member.get().ok().flatten() else {
+                return Ok(());
+            };
             let stdin_rx = if spec.input {
                 let (tx, rx) = async_channel::bounded::<Line>(INPUT_LINES);
                 let feed = sub.message_in::<Feed>(&feed_scope, run_id);
@@ -708,39 +710,9 @@ fn fit_spawn_failed(name: &str, seq: u64, why: &str, budget: usize) -> Option<Pr
     })
 }
 
-/// Stack-allocated UTF-8 prefix of at most [`LINE_HEAD`] bytes, avoiding heap allocation on the
-/// normal delivery path while preserving the head if a line hits `CallError::TooLarge`.
-struct HeadBuf {
-    buf: [u8; LINE_HEAD],
-    len: usize,
-}
-
-impl HeadBuf {
-    fn from_str(s: &str) -> Self {
-        let mut end = 0;
-        for (i, ch) in s.char_indices() {
-            let next = i + ch.len_utf8();
-            if next > LINE_HEAD {
-                break;
-            }
-            end = next;
-        }
-        let mut buf = [0u8; LINE_HEAD];
-        if let (Some(dst), Some(src)) = (buf.get_mut(..end), s.as_bytes().get(..end)) {
-            dst.copy_from_slice(src);
-        }
-        Self { buf, len: end }
-    }
-
-    fn as_str(&self) -> &str {
-        let bytes = self.buf.get(..self.len).unwrap_or(&[]);
-        std::str::from_utf8(bytes).unwrap_or("")
-    }
-}
-
-/// Deliver one [`ProcessEvent`]. If a stdout/stderr line or `LineTooLong` preview exceeds the
-/// receiver's queue byte limit (`CallError::TooLarge`), shorten the preview to the largest UTF-8
-/// prefix that fits within `limit` (including `name`) and deliver at the same `seq`.
+/// Deliver one [`ProcessEvent`]. If a stdout/stderr line, `LineTooLong` preview, or `SpawnFailed`
+/// message exceeds the receiver's queue byte limit, shorten the preview to the largest UTF-8
+/// prefix that fits within `budget` (including `name`) and deliver at the same `seq`.
 async fn deliver_output(
     deliver: To<ProcessEvent>,
     name: &str,
@@ -749,7 +721,7 @@ async fn deliver_output(
     receiver_limit: Option<usize>,
 ) -> Result<(), CallError> {
     *seq += 1;
-    let what = match what {
+    let ev = match what {
         Output::LineTooLong {
             stderr,
             head,
@@ -758,70 +730,67 @@ async fn deliver_output(
         } => {
             if let Some(budget) = receiver_limit {
                 if let Some(ev) = fit_line_too_long(name, *seq, stderr, &head, limit, why, budget) {
-                    return deliver.send(ev).await;
+                    ev
+                } else {
+                    return Err(CallError::TooLarge {
+                        size: ProcessEvent {
+                            name: name.to_owned(),
+                            seq: *seq,
+                            what: Output::LineTooLong {
+                                stderr,
+                                head: String::new(),
+                                limit,
+                                why,
+                            },
+                        }
+                        .encoded_len()
+                        .unwrap_or(usize::MAX),
+                        limit: budget,
+                    });
                 }
-                return Err(CallError::TooLarge {
-                    size: ProcessEvent {
-                        name: name.to_owned(),
-                        seq: *seq,
-                        what: Output::LineTooLong {
-                            stderr,
-                            head: String::new(),
-                            limit,
-                            why,
-                        },
-                    }
-                    .encoded_len()
-                    .unwrap_or(usize::MAX),
-                    limit: budget,
-                });
-            }
-            Output::LineTooLong {
-                stderr,
-                head: fit_utf8_prefix(&head, LINE_HEAD),
-                limit,
-                why,
-            }
-        }
-        other => other,
-    };
-    let preview = match &what {
-        Output::Stdout(s) => Some((false, HeadBuf::from_str(s))),
-        Output::Stderr(s) => Some((true, HeadBuf::from_str(s))),
-        _ => None,
-    };
-    let spawn_err_copy = match &what {
-        Output::SpawnFailed(why) => Some(why.clone()),
-        _ => None,
-    };
-    match deliver
-        .send(ProcessEvent {
-            name: name.to_owned(),
-            seq: *seq,
-            what,
-        })
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err(CallError::TooLarge { size, limit }) => {
-            if let Some((stderr, head)) = preview {
-                let Some(ev) =
-                    fit_line_too_long(name, *seq, stderr, head.as_str(), limit, LineLimit::ReceiverQueue, limit)
-                else {
-                    return Err(CallError::TooLarge { size, limit });
-                };
-                deliver.send(ev).await
-            } else if let Some(why) = spawn_err_copy {
-                let Some(ev) = fit_spawn_failed(name, *seq, &why, limit) else {
-                    return Err(CallError::TooLarge { size, limit });
-                };
-                deliver.send(ev).await
             } else {
-                Err(CallError::TooLarge { size, limit })
+                ProcessEvent {
+                    name: name.to_owned(),
+                    seq: *seq,
+                    what: Output::LineTooLong {
+                        stderr,
+                        head: fit_utf8_prefix(&head, LINE_HEAD),
+                        limit,
+                        why,
+                    },
+                }
             }
         }
-        Err(e) => Err(e),
-    }
+        other => {
+            let ev = ProcessEvent {
+                name: name.to_owned(),
+                seq: *seq,
+                what: other,
+            };
+            if let Some(budget) = receiver_limit
+                && let Some(size) = ev.encoded_len()
+                && size > budget
+            {
+                match &ev.what {
+                    Output::Stdout(s) => {
+                        fit_line_too_long(name, *seq, false, s, budget, LineLimit::ReceiverQueue, budget)
+                            .ok_or(CallError::TooLarge { size, limit: budget })?
+                    }
+                    Output::Stderr(s) => {
+                        fit_line_too_long(name, *seq, true, s, budget, LineLimit::ReceiverQueue, budget)
+                            .ok_or(CallError::TooLarge { size, limit: budget })?
+                    }
+                    Output::SpawnFailed(why) => {
+                        fit_spawn_failed(name, *seq, why, budget).ok_or(CallError::TooLarge { size, limit: budget })?
+                    }
+                    _ => ev,
+                }
+            } else {
+                ev
+            }
+        }
+    };
+    deliver.send(ev).await
 }
 
 async fn pump_stdin(mut stdin: ChildStdin, stdin_rx: Receiver<Line>) {

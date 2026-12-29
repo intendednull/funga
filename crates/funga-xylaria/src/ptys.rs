@@ -840,7 +840,9 @@ impl Plugin for Ptys {
             paced_output: self.private_slots,
         };
         s.for_each_in(runs.read_only(), move |run_id, member, sub| {
-            let PtyRun { name, spec, killing } = member.get().ok().flatten().unwrap_or_default();
+            let Some(PtyRun { name, spec, killing }) = member.get().ok().flatten() else {
+                return Ok(());
+            };
             let kill_done = Arc::new(KillDone::new());
             let run_wait_kill = sub.message_in::<RunWaitKill>(&wait_kill_scope, run_id);
             sub.actor(on_run_wait_kill, (run_wait_kill, kill_done.clone()));
@@ -1544,6 +1546,16 @@ enum RunOutcome {
     Killed,
 }
 
+/// Settle a killed run in three strict steps so `KillWait` callers neither lose `Left(pids)` nor
+/// observe a stale killing entry on an immediate follow-up call:
+///
+/// 1. `KillDone` removes `run_id` from `book.killing` in the registry **before** waking any
+///    waiter, so a second `KillWait` issued right after the first returns sees `NotFound` rather
+///    than being handed on to this dying child scope.
+/// 2. `kill_done.complete` + `run_wait_kill.ask` wakes and drains every `KillWait` already queued
+///    on this child's wait actor so they receive `Left(pids)` instead of `if_gone`'s `Gone`.
+/// 3. `RemoveRun` removes `run_id` from `runs` last, tearing down the child scope only after all
+///    queued waiters have been answered.
 async fn finish_killed(
     run_guard: &mut RunDropGuard,
     run_id: u64,
@@ -1553,8 +1565,6 @@ async fn finish_killed(
     run_wait_kill: To<RunWaitKill>,
     run_notice_post: &Post<RunNotice>,
 ) {
-    // Clear `book.killing` in the registry BEFORE waking any waiting `KillWait`, so an immediate
-    // follow-up `KillWait` after the first returns never observes a stale `killing` entry.
     let _ = run_notice
         .ask(RunNotice::KillDone {
             run_id,
@@ -1562,8 +1572,6 @@ async fn finish_killed(
         })
         .await;
     kill_done.complete(still_alive);
-    // Flush any `KillWait` already queued on this run's wait actor so it receives `Left(pids)`
-    // before `RemoveRun` removes `run_id` and tears down the child scope.
     let _ = run_wait_kill.ask(RunWaitKill).await;
     run_guard.disarm();
     let _ = run_notice_post.send(RunNotice::RemoveRun { run_id });
