@@ -1101,6 +1101,23 @@ fn map_logical_key(key: &Key) -> Option<String> {
     }
 }
 
+/// Winit prefers Wayland when both displays are present. Only its X11 backend needs
+/// this library. Check with the same loader before winit asks for the keyboard.
+#[cfg(target_os = "linux")]
+fn check_x11_keyboard() -> Result<(), WindowError> {
+    let set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    if set("DISPLAY")
+        && !set("WAYLAND_DISPLAY")
+        && !set("WAYLAND_SOCKET")
+        && xkbcommon_dl::x11::xkbcommon_x11_option().is_none()
+    {
+        return Err(WindowError::EventLoop(
+            "X11 keyboard support is unavailable. Please install libxkbcommon-x11 (libxkbcommon-x11-0 on Debian or Ubuntu).".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Run the native OS window loop on the current (main) thread while Stroma runs on its worker pool.
 pub fn run_window_loop(
     config: WindowConfig,
@@ -1111,6 +1128,8 @@ pub fn run_window_loop(
     pictures: crate::pictures::PictureStore,
     clipboard: Option<Arc<SystemClipboard>>,
 ) -> Result<(), WindowError> {
+    #[cfg(target_os = "linux")]
+    check_x11_keyboard()?;
     let rasterizer = CpuRasterizer::new(&fonts)?.with_pictures(pictures);
     let event_loop = EventLoop::<MycenaWindowEvent>::with_user_event()
         .build()

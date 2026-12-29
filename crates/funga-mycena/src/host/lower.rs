@@ -97,6 +97,8 @@ pub(super) struct LowerEnv<'a> {
     pub(super) scroll_state_checks: Vec<(String, bool, u32, bool)>,
     pub(super) copy_targets: BTreeMap<String, String>,
     pub(super) placed_ids: PlacedIds,
+    // Opening an overlay must not change the count of matching names on the page.
+    pub(super) placed_overlay_ids: PlacedIds,
 }
 
 impl LowerEnv<'_> {
@@ -800,6 +802,7 @@ impl MycenaHost {
             scroll_state_checks: Vec::new(),
             copy_targets: BTreeMap::new(),
             placed_ids: PlacedIds::default(),
+            placed_overlay_ids: PlacedIds::default(),
         };
         let place = env.fragment_place(&self.root_key, &root);
         let lowered_root = lower_node_recursive(root, place, None, None, &[], &mut env, 0);
@@ -1459,7 +1462,7 @@ fn lower_node_special(
                     let row_key = item_keys.get(idx).filter(|k| !k.is_empty()).cloned();
                     let cplace = match (own_id(&item), row_key.as_deref()) {
                         (Some(id), _) => place_of_id(place, id, &mut env.placed_ids),
-                        (None, Some(k)) => place.part("key").part(k),
+                        (None, Some(k)) => place.part("key").part(k).distinct(&mut env.placed_ids),
                         (None, None) => place.part("item").nth(0, row_index),
                     };
                     let prev_vl = env.current_vlist.clone();
@@ -1701,7 +1704,7 @@ fn lower_node_special(
                     0
                 };
                 let content_place = match &spec.id {
-                    Some(id) => place_of_id(place, id, &mut env.placed_ids),
+                    Some(id) => place_of_id(place, id, &mut env.placed_overlay_ids),
                     None => place.part("overlay"),
                 };
                 env.pending_overlays.push(PendingOverlay {
@@ -2300,8 +2303,8 @@ fn lower_node_special(
             }
             if config.min_height.is_some() || config.max_height.is_some() {
                 let scroll_id = node_existing_raw_id(&lowered_child)
-                    .map(|rid| format!("__tf_scroll:{rid}"))
-                    .unwrap_or_else(|| format!("__tf_scroll:{}", place.id()));
+                    .map(|rid| format!("{}{rid}", super::FIELD_SCROLL_PREFIX))
+                    .unwrap_or_else(|| format!("{}{}", super::FIELD_SCROLL_PREFIX, place.id()));
                 ViewNode::ScrollBox {
                     style: ContainerStyle {
                         min_height: config.min_height,

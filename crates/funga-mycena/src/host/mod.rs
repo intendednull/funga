@@ -5,6 +5,8 @@
 //! `ActionRegistry` of a program without components, never inside `View` `State`.
 
 mod actions;
+#[cfg(test)]
+mod element_tests;
 mod field_press;
 mod inbox;
 mod links;
@@ -93,6 +95,7 @@ const RETRY_TIMER_KEY: &str = "mycena-dispatch-retry";
 const MOTION_TIMER_KEY: &str = "mycena-motion";
 const RETRY_DELAY_MS: u64 = 16;
 const FALLBACK_ITEM_HEIGHT_PX: f32 = 32.0;
+const FIELD_SCROLL_PREFIX: &str = "__tf_scroll:";
 const SYNTH_ID_PREFIX: &str = "__mycena_n:";
 const SYNTH_OV_PREFIX: &str = "__mycena_ov:";
 const OVERLAY_PROBE_ID: &str = "__mycena_n:ov_probe";
@@ -452,6 +455,8 @@ pub struct MycenaHost {
     last_display_list: DisplayList,
     facts: MycenaFacts,
     host_views_rejected: u64,
+    /// Report each kind of misplaced modifier once, even when a whole list uses it.
+    reported_warnings: BTreeSet<(String, String)>,
     action_blocked_by_owner: BTreeMap<String, u64>,
     last_list_info: BTreeMap<String, VirtualListLayoutInfo>,
     last_inputs_meta: Vec<TextInputMeta>,
@@ -564,6 +569,7 @@ impl MycenaHost {
             last_display_list: DisplayList::default(),
             facts: MycenaFacts::default(),
             host_views_rejected: 0,
+            reported_warnings: BTreeSet::new(),
             action_blocked_by_owner: BTreeMap::new(),
             last_list_info: BTreeMap::new(),
             last_inputs_meta: Vec::new(),
@@ -1039,6 +1045,19 @@ impl MycenaHost {
             );
             return None;
         }
+        if cfg!(debug_assertions) || self.test_probe.is_some() {
+            for warning in view.validate() {
+                if self
+                    .reported_warnings
+                    .insert((warning.element.clone(), warning.modifier.clone()))
+                {
+                    eprintln!(
+                        "mycena: view `{key}`, {}: {} {}",
+                        warning.element, warning.modifier, warning.message
+                    );
+                }
+            }
+        }
         Some(view.root)
     }
 
@@ -1055,7 +1074,7 @@ impl MycenaHost {
             if let Some(scope) = self.fragment_scope(key) {
                 scope_view_node(&scope, &mut root);
             }
-            let (has_input, cacheable) = inspect_child_flags(&root);
+            let (has_input, cacheable) = inspect_child(&root, |_| {});
             self.next_child_rev = self.next_child_rev.wrapping_add(1);
             let rev = self.next_child_rev;
             let k = key.to_owned();
@@ -1089,29 +1108,14 @@ impl MycenaHost {
         if keys.is_empty() {
             return;
         }
-        if keys.len() == 1 {
-            if let Some(k) = keys.first() {
-                self.stage_remove_view(k);
-            }
-            return;
-        }
-        if keys.iter().any(|k| k == &self.root_key) {
-            let rk = self.root_key.clone();
-            self.stage_remove_view(&rk);
-            let root_prefix = format!("{rk}/");
-            let outside: Vec<&String> = keys
-                .iter()
-                .filter(|k| *k != &rk && !k.starts_with(&root_prefix))
-                .collect();
-            for k in outside {
-                self.stage_remove_view(k);
-            }
-            return;
+        let root_removed = keys.iter().any(|k| k == &self.root_key);
+        if root_removed {
+            self.root_view = ViewNode::default();
         }
         let mut to_remove: BTreeSet<String> = BTreeSet::new();
         let mut scope_prefixes: Vec<String> = Vec::new();
         for key in keys {
-            if self.child_views.contains_key(key) {
+            if key == &self.root_key || self.child_views.contains_key(key) {
                 to_remove.insert(key.clone());
             }
             let child_prefix = format!("{key}/");
@@ -1126,10 +1130,40 @@ impl MycenaHost {
                 scope_prefixes.push(format!("{scope}/"));
             }
         }
+        let mut names = BTreeSet::new();
+        let mut removed_selection = root_removed;
         {
             let mut cache = self.lowered_child_cache.borrow_mut();
             for k in &to_remove {
-                self.child_views.remove(k);
+                if let Some(view) = self.child_views.remove(k)
+                    && !root_removed
+                {
+                    // A fragment outside the component tree has no scope prefix. Its local names
+                    // are the names the host knows. Embedded views have their own prefix too.
+                    let unscoped = self.fragment_scope(k).is_none();
+                    inspect_child(&view, |node| {
+                        match node {
+                            ViewNode::PluginSlot { plugin_id, .. } => {
+                                scope_prefixes
+                                    .push(format!("plugin:{}:", crate::proto::sanitize_identifier(plugin_id)));
+                            }
+                            ViewNode::Selectable { .. } => removed_selection = true,
+                            _ => {}
+                        }
+                        if unscoped {
+                            if let Some(id) = place::own_id(node) {
+                                names.insert(id.to_owned());
+                            }
+                            match node {
+                                ViewNode::ScrollBox { scroll_id, .. } | ViewNode::VirtualList { scroll_id, .. } => {
+                                    names.insert(scroll_id.clone());
+                                }
+                                ViewNode::Overlay { spec, .. } => names.extend(spec.id.iter().cloned()),
+                                _ => {}
+                            }
+                        }
+                    });
+                }
                 self.child_view_revs.remove(k);
                 self.child_has_input.remove(k);
                 self.child_cacheable.remove(k);
@@ -1137,6 +1171,10 @@ impl MycenaHost {
             }
         }
         let numbers = self.fragments.remove(|k| to_remove.contains(k));
+        if removed_selection {
+            // Document selections use reading order, which can change on removal.
+            self.clear_selection();
+        }
         scope_prefixes.sort();
         let mut minimal_prefixes: Vec<String> = Vec::with_capacity(scope_prefixes.len());
         for p in scope_prefixes {
@@ -1146,114 +1184,63 @@ impl MycenaHost {
             minimal_prefixes.push(p);
         }
         let in_any_scope = |id: &str| {
+            if root_removed || names.contains(id) || fragment_of_id(id).is_some_and(|n| numbers.contains(&n)) {
+                return true;
+            }
             let idx = minimal_prefixes.partition_point(|p| p.as_str() <= id);
             idx > 0
                 && minimal_prefixes
                     .get(idx - 1)
                     .is_some_and(|p| id.starts_with(p.as_str()))
         };
-        self.forget_elements(&numbers, in_any_scope);
+        self.forget_elements(in_any_scope);
     }
 
-    /// Forget what was remembered of the elements of removed fragments: those without an id go by the
-    /// numbers of these, those with one by their scope.
-    fn forget_elements(&mut self, fragments: &BTreeSet<u64>, in_scope: impl Fn(&str) -> bool) {
-        let in_scope = |id: &str| in_scope(id) || fragment_of_id(id).is_some_and(|n| fragments.contains(&n));
+    /// All removals pass through here before a replacement can be laid out. Geometry and
+    /// per-frame deadlines are rebuilt by layout. Only state used across frames needs pruning.
+    fn forget_elements(&mut self, removed: impl Fn(&str) -> bool) {
+        let in_scope = |id: &str| {
+            removed(id)
+                || id.strip_prefix(FIELD_SCROLL_PREFIX).is_some_and(&removed)
+                || id.rsplit_once(":link:").is_some_and(|(parent, _)| removed(parent))
+        };
         self.input_buffers.retain(|id, _| !in_scope(id));
         self.field_scrolls.retain(|id, _| !in_scope(id));
-        if self.field_press.as_ref().is_some_and(|p| in_scope(&p.id)) {
-            self.field_press = None;
-        }
+        self.field_press.take_if(|p| in_scope(&p.id));
         self.scrolls.retain(|id, _| !in_scope(id));
         self.scroll_xy.retain(|id, _| !in_scope(id));
+        self.vlist_measure_cache.get_mut().forget(in_scope);
+        self.scroll_cond_since.retain(|(id, _, _), _| !in_scope(id));
+        self.scrollbar_drag.take_if(|drag| in_scope(&drag.scroll_id));
+        self.active_transitions.retain(|(id, _), _| !in_scope(id));
+        self.transition_targets.retain(|(id, _), _| !in_scope(id));
+        self.context_at.take_if(|(id, _)| in_scope(id));
+        self.pending_foreign_link.take_if(|link| in_scope(&link.id));
+        self.keys_taken.take_if(|(wish, _)| in_scope(&wish.id));
+        self.dismissed_tooltip_anchors.retain(|id| !in_scope(id));
+        for (_, saved) in &mut self.overlay_focus_stack {
+            saved.take_if(|id| in_scope(id));
+        }
         if self.focus.focused_id.as_deref().is_some_and(&in_scope) {
             self.focus = FocusState::default();
         }
-        if self.wanted_focus.as_ref().is_some_and(|f| in_scope(&f.id)) {
-            self.wanted_focus = None;
-        }
-        if self.focus_went_with.as_deref().is_some_and(&in_scope) {
-            self.focus_went_with = None;
-        }
-        if self.hover.hit_id.as_deref().is_some_and(&in_scope) {
-            self.hover.hit_id = None;
-        }
-        self.hover.since.retain(|id, _| !in_scope(id));
-        if self.press.target.as_ref().is_some_and(|t| match t {
-            pointer::PressedTarget::HitBox(id) => in_scope(id),
-            pointer::PressedTarget::Link { track_id, .. } => in_scope(track_id),
-            pointer::PressedTarget::ForeignLinkDialogBtn(id) => in_scope(id),
-        }) {
-            self.press.target = None;
-        }
-        self.press.since.retain(|id, _| !in_scope(id));
+        self.wanted_focus.take_if(|f| in_scope(&f.id));
+        self.focus_went_with.take_if(|id| in_scope(id));
+        self.focus_since.retain(|id, _| !in_scope(id));
+        self.group_focus_since.retain(|(_, id, _), _| !in_scope(id));
+        self.forget_pointer_targets(in_scope);
         self.copied.retain(|id, _| !in_scope(id));
-        if self.active_drag.as_ref().is_some_and(|d| in_scope(&d.track_id)) {
-            self.active_drag = None;
-        }
-        if self.middle_press.as_deref().is_some_and(&in_scope) {
-            self.middle_press = None;
-        }
-        if self
-            .wanted_in_view
-            .as_ref()
-            .is_some_and(|(s, id)| in_scope(s) || in_scope(id))
-        {
-            self.wanted_in_view = None;
-        }
-        if self.wanted_in_middle.as_ref().is_some_and(|(s, _)| in_scope(s)) {
-            self.wanted_in_middle = None;
-        }
-        if self.wanted_item.as_ref().is_some_and(|(s, _)| in_scope(s)) {
-            self.wanted_item = None;
-        }
+        self.active_drag.take_if(|d| in_scope(&d.track_id));
+        self.middle_press.take_if(|id| in_scope(id));
+        self.wanted_in_view.take_if(|(s, id)| in_scope(s) || in_scope(id));
+        self.wanted_in_middle.take_if(|(s, _)| in_scope(s));
+        self.wanted_item.take_if(|(s, _)| in_scope(s));
         self.interactive_epoch = self.interactive_epoch.wrapping_add(1);
     }
 
     /// Stage removal of a fragment view without running `relayout()`.
     pub(super) fn stage_remove_view(&mut self, key: &str) {
-        if key == self.root_key {
-            self.root_view = ViewNode::default();
-            let root_prefix = format!("{}/", self.root_key);
-            self.fragments.remove(|k| k == key || k.starts_with(&root_prefix));
-            self.child_views.retain(|k, _| !k.starts_with(&root_prefix));
-            self.child_view_revs.retain(|k, _| !k.starts_with(&root_prefix));
-            self.child_has_input.retain(|k, _| !k.starts_with(&root_prefix));
-            self.child_cacheable.retain(|k, _| !k.starts_with(&root_prefix));
-            self.lowered_child_cache
-                .borrow_mut()
-                .retain(|k, _| !k.starts_with(&root_prefix));
-            self.input_buffers.clear();
-            self.field_scrolls.clear();
-            self.field_press = None;
-            self.scrolls.clear();
-            self.scroll_xy.clear();
-            self.focus = FocusState::default();
-            self.focus_since.clear();
-            self.group_focus_since.clear();
-            self.copied.clear();
-            self.wanted_focus = None;
-            self.focus_went_with = None;
-            self.hover = HoverState::default();
-            self.press = PressState::default();
-            self.active_drag = None;
-            self.middle_press = None;
-            self.wanted_in_view = None;
-            self.wanted_in_middle = None;
-            self.wanted_item = None;
-            self.interactive_epoch = self.interactive_epoch.wrapping_add(1);
-            return;
-        }
-        let child_prefix = format!("{key}/");
-        let remove_key = |k: &String| k == key || k.starts_with(&child_prefix);
-        self.child_views.retain(|k, _| !remove_key(k));
-        self.child_view_revs.retain(|k, _| !remove_key(k));
-        self.child_has_input.retain(|k, _| !remove_key(k));
-        self.child_cacheable.retain(|k, _| !remove_key(k));
-        self.lowered_child_cache.borrow_mut().retain(|k, _| !remove_key(k));
-        let numbers = self.fragments.remove(|k| k == key || k.starts_with(&child_prefix));
-        let id_prefix = self.fragment_scope(key).map(|scope| format!("{scope}/"));
-        self.forget_elements(&numbers, |id| id_prefix.as_ref().is_some_and(|p| id.starts_with(p)));
+        self.stage_remove_views(&[key.to_owned()]);
     }
 
     /// Replace a fragment view (or the root view when `key == root_key`) and relayout.
@@ -2071,11 +2058,12 @@ impl MycenaHost {
 }
 
 /// Inspect a child fragment once on `stage_view`: returns `(has_input_or_nested_child, cacheable)`.
-fn inspect_child_flags(root: &ViewNode) -> (bool, bool) {
+fn inspect_child(root: &ViewNode, mut visit: impl FnMut(&ViewNode)) -> (bool, bool) {
     let mut has_input = false;
     let mut cacheable = true;
     let mut stack: Vec<&ViewNode> = vec![root];
     while let Some(node) = stack.pop() {
+        visit(node);
         match node {
             ViewNode::TextInput { .. } => {
                 has_input = true;
@@ -2100,7 +2088,14 @@ fn inspect_child_flags(root: &ViewNode) -> (bool, bool) {
             ViewNode::PluginSlot { .. } => {
                 cacheable = false;
             }
-            ViewNode::Motion { child, .. } | ViewNode::Tooltip { child, .. } => {
+            ViewNode::Tooltip { child, content, .. } => {
+                cacheable = false;
+                stack.push(child);
+                if let crate::proto::TooltipContent::View(v) = content {
+                    stack.push(v);
+                }
+            }
+            ViewNode::Motion { child, .. } => {
                 cacheable = false;
                 stack.push(child);
             }

@@ -18,6 +18,8 @@ funga-mycena = { version = "0.1", features = ["window"] }
 funga-stroma = "0.1"
 ```
 
+On Linux with X11, opening a window requires `libxkbcommon-x11`, which most desktop systems already provide.
+
 ```rust
 use funga_mycena::{Align, Component, Justify, Theme, Ui, View, button, column, row, text};
 use funga_stroma::{In, Message, Out, Setup, SetupError, State, To, Watch};
@@ -80,6 +82,72 @@ assert!(app.has_text("1"));
 `funga_mycena::testing::App` runs the same component on a stepped Stroma runtime: press controls by id or unique
 visible label, click/hover/scroll at points, resize the window, focus/type/paste into text fields, switch
 light/dark `ColorScheme`, check copied text and window commands, and advance component timers with `app.advance`.
+
+In tests and debug builds, Mycena prints a warning to standard error the first time a modifier
+doesn't apply to an element kind. For example, to set the width of a text field, put it inside
+`panel(text_input("city", "")).width(240)`. Use `view.validate()` to see every warning on a view.
+
+## Two fields in one component
+
+Use `ui.message_at` to give each field its own address for the same message type. The first argument
+names the address within the component. The id passed to `text_input` names the field on screen.
+
+Group the addresses in a struct. Pass that struct to `ui.view` and receive it as a read-only
+`Config<Edits>`. Both fields can then update the same state through separate handlers.
+
+```rust
+use funga_mycena::{Component, TextEditCmd, Ui, View, column, text, text_input};
+use funga_stroma::{Config, In, Key, Out, Setup, SetupError, State, To, Watch};
+
+#[derive(Clone, Default, PartialEq, Eq, State)]
+#[state(name = "address/Place@1", key = Key)]
+struct Place {
+    city: String,
+    country: String,
+}
+
+struct Edits {
+    city: To<TextEditCmd>,
+    country: To<TextEditCmd>,
+}
+
+fn form(place: Watch<Place>, edits: Config<Edits>) -> Out<View> {
+    Out(column([
+        text_input("city", &place.city).placeholder("City").on_edit(edits.city),
+        text_input("country", &place.country).placeholder("Country").on_edit(edits.country),
+        text(format!("{}, {}", place.city, place.country)),
+    ]))
+}
+
+struct Address;
+
+impl Component for Address {
+    type Face = ();
+
+    fn build(self, ui: &mut Ui, s: &mut Setup) -> Result<(), SetupError> {
+        let place = ui.state::<Place>(s);
+        let edits = Edits {
+            city: ui.message_at("city", s),
+            country: ui.message_at("country", s),
+        };
+        s.group(place)
+            .on(edits.city, |m: In<TextEditCmd>, p: &mut Place| p.city = m.value.clone())
+            .on(edits.country, |m: In<TextEditCmd>, p: &mut Place| p.country = m.value.clone());
+        ui.view(form, (place.read_only(), edits), s);
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), funga_mycena::testing::TestError> {
+    let mut app = funga_mycena::testing::App::new(Address)?;
+    app.focus("city")?;
+    app.type_text("Kyoto")?;
+    app.focus("country")?;
+    app.type_text("Japan")?;
+    assert!(app.has_text("Kyoto, Japan"));
+    Ok(())
+}
+```
 
 ## Features and embedding
 

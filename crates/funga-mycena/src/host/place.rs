@@ -50,6 +50,8 @@ impl Fragments {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Place {
     fragment: u64,
+    // Named elements start here. An overlay has its own set of names.
+    origin: u64,
     way: u64,
 }
 
@@ -68,7 +70,22 @@ fn fingerprint(text: &str) -> u64 {
 
 impl Place {
     pub(super) fn new(fragment: u64) -> Self {
-        Self { fragment, way: 1 }
+        Self {
+            fragment,
+            origin: 1,
+            way: 1,
+        }
+    }
+
+    /// An overlay is laid out separately. Its names are relative to its own place, including
+    /// when an element on the page or in another overlay has the same name.
+    pub(super) fn overlay(self) -> Self {
+        let origin = mix(self.way, fingerprint("overlay content"));
+        Self {
+            origin,
+            way: origin,
+            ..self
+        }
     }
 
     /// To a part of the element itself, or to something in it that has a name there.
@@ -84,9 +101,16 @@ impl Place {
         }
     }
 
-    /// The place of an element with an id, wherever it is: `nth` is how many of this id there were before.
-    pub(super) fn of_id(self, id: &str, nth: u64) -> Self {
-        Self::new(self.fragment).nth(fingerprint(id), nth)
+    /// Give a repeated name or row key its own place, in order of appearance.
+    pub(super) fn distinct(self, placed: &mut PlacedIds) -> Self {
+        let before = placed.entry(self).or_default();
+        let nth = *before;
+        *before += 1;
+        if nth == 0 {
+            self
+        } else {
+            self.nth(fingerprint("repeat"), nth)
+        }
     }
 
     /// The id of an element here that has none.
@@ -126,11 +150,7 @@ impl Siblings {
 }
 
 pub(super) fn place_of_id(at: Place, id: &str, placed: &mut PlacedIds) -> Place {
-    let first = at.of_id(id, 0);
-    let before = placed.entry(first).or_default();
-    let nth = *before;
-    *before += 1;
-    if nth == 0 { first } else { at.of_id(id, nth) }
+    Place { way: at.origin, ..at }.part(id).distinct(placed)
 }
 
 /// The id of an element, also if it is one of the wrappers around the thing itself that does not have it.

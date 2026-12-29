@@ -77,7 +77,7 @@ default = ["painter"]
 host = ["funga-stroma/host", "dep:parking_lot"]
 fonts = ["dep:skrifa"]
 painter = ["host", "fonts", "dep:tiny-skia", "dep:png", "dep:funga-mycena-pictures"]
-window = ["painter", "dep:winit", "dep:softbuffer", "dep:arboard"]
+window = ["painter", "dep:winit", "dep:softbuffer", "dep:arboard", "dep:xkbcommon-dl"]
 internals = []
 
 [dependencies]
@@ -94,6 +94,9 @@ funga-mycena-pictures = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 softbuffer = { workspace = true, optional = true }
 arboard = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+xkbcommon-dl = { workspace = true, optional = true }
 
 [dev-dependencies]
 png.workspace = true

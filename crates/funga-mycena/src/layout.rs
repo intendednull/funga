@@ -123,6 +123,10 @@ impl VirtualListMeasureCache {
         self.font_gen
     }
 
+    pub(crate) fn forget(&mut self, removed: impl Fn(&str) -> bool) {
+        self.lists.retain(|id, _| !removed(id));
+    }
+
     pub(crate) fn bump_font_generation(&mut self) {
         self.font_gen = self.font_gen.saturating_add(1);
         self.lists.clear();

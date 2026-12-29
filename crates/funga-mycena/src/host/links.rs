@@ -444,7 +444,7 @@ pub(super) fn build_foreign_link_confirm_overlay(
         anchor_track_id: FOREIGN_LINK_ANCHOR_ID.to_owned(),
         parent_overlay_id: None,
         nesting_depth: 0,
-        place: Place::new(0).of_id(FOREIGN_LINK_DIALOG_ID, 0),
+        place: Place::new(0).part(FOREIGN_LINK_DIALOG_ID),
         scope: None,
         spec: OverlaySpec {
             id: Some(FOREIGN_LINK_DIALOG_ID.to_owned()),

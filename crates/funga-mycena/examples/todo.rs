@@ -183,7 +183,7 @@ fn todo_view(
 ) -> Out<View> {
     let t = *theme.value();
     let rows: Vec<View> = if list.items.is_empty() {
-        vec![text("No tasks yet.").color(t.muted).padding(8.0)]
+        vec![panel(text("No tasks yet.").color(t.muted)).padding(8.0)]
     } else {
         list.items
             .iter()

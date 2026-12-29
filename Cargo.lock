@@ -1386,6 +1386,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "winit",
+ "xkbcommon-dl",
 ]
 
 [[package]]

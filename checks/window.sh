@@ -154,6 +154,14 @@ lib.XCloseDisplay(dpy)
 PY
 }
 
+check_view_warnings() {
+    local log="$1"
+    if grep -F 'mycena: view `' "$log" >&2; then
+        echo "FAIL [$(basename "$log")]: Mycena reported a view warning" >&2
+        exit 1
+    fi
+}
+
 close_and_check() {
     local pid="$1" wid="$2" label="$3"
     local t0 t1 rc=0
@@ -175,6 +183,7 @@ close_and_check() {
     echo "close [$label]: $((t1 - t0))ms (status $rc)"
     test "$rc" -eq 0
     test $((t1 - t0)) -lt 1000
+    check_view_warnings "$OUT/$label.log"
 }
 
 echo "building counter and todo examples..."
@@ -200,7 +209,7 @@ if [[ ! -d /usr/share/fonts && ! -d /usr/local/share/fonts && ! -d /run/current-
 fi
 
 # Start private Xvfb on an unused display number.
-unset WAYLAND_DISPLAY
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
 DISP_FILE="$OUT/xvfb-disp"
 exec 3>"$DISP_FILE"
 Xvfb -displayfd 3 -screen 0 1280x900x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 &
@@ -213,6 +222,21 @@ done
 exec 3>&-
 export DISPLAY=":$(cat "$DISP_FILE")"
 echo "xvfb display: $DISPLAY"
+
+# On Linux, make both names of the X11 keyboard library unavailable to this process only.
+# The example should return a useful error before winit tries to use the library.
+if [[ "$(uname -s)" == Linux ]]; then
+    MISSING_XKB=$(mktemp -d "$OUT/missing-xkb-XXXXXX")
+    touch "$MISSING_XKB/libxkbcommon-x11.so.0" "$MISSING_XKB/libxkbcommon-x11.so"
+    rc=0
+    LD_LIBRARY_PATH="$MISSING_XKB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" timeout 5 "$COUNTER" >"$OUT/missing-xkb.log" 2>&1 || rc=$?
+    if [[ "$rc" != 1 ]] || ! grep -q 'install libxkbcommon-x11' "$OUT/missing-xkb.log"; then
+        cat "$OUT/missing-xkb.log" >&2
+        echo "FAIL [missing X11 keyboard library]: expected an installation hint (status $rc)" >&2
+        exit 1
+    fi
+    echo "X11 without libxkbcommon-x11: installation hint shown"
+fi
 
 # --- counter ---
 T0=$(now_ms)
@@ -335,6 +359,7 @@ if command -v weston >/dev/null 2>&1; then
     echo "wayland headless: counter running cleanly on $WAYLAND_DISPLAY"
     kill -TERM "$WCPID" 2>/dev/null || true
     wait "$WCPID" 2>/dev/null || true
+    check_view_warnings "$OUT/counter-wl.log"
 fi
 
 echo "window check passed"

@@ -542,10 +542,17 @@ impl MycenaHost {
         let (ids, groups) = self.marks_of(self.press.on.as_ref());
         let press =
             keep_since(&mut self.press.since, ids, now_ms) | keep_since(&mut self.press.group_since, groups, now_ms);
+        // Without groups, no copied element needs an ancestor search. Still drop any group
+        // marks it had in the previous layout.
         let mut copied = std::mem::take(&mut self.copied);
+        let has_groups = !copied.is_empty() && self.last_tracked_metas.iter().any(|m| m.group.is_some());
         let mut copies = false;
         for (id, c) in &mut copied {
-            let groups = self.groups_of_copied(id, c.owner_plugin_id.as_ref());
+            let groups = if has_groups {
+                self.groups_of_copied(id, c.owner_plugin_id.as_ref())
+            } else {
+                BTreeSet::new()
+            };
             copies |= groups != c.groups;
             c.groups = groups;
         }
@@ -561,6 +568,30 @@ impl MycenaHost {
         let (ids, groups) = ids_and_groups(chain);
         let _ = keep_since(&mut self.press.since, ids, now_ms);
         let _ = keep_since(&mut self.press.group_since, groups, now_ms);
+    }
+
+    /// A press and a hover each own their whole chain of marks, including ancestor groups.
+    pub(super) fn forget_pointer_targets(&mut self, removed: impl Fn(&str) -> bool) {
+        if self.hover.on.as_deref().is_some_and(&removed)
+            || self.hover.hit_id.as_deref().is_some_and(&removed)
+            || self.hover.link.as_ref().is_some_and(|(id, _)| removed(id))
+        {
+            self.hover = HoverState::default();
+        }
+        if self.press.on.as_deref().is_some_and(&removed)
+            || self.press.target.as_ref().is_some_and(|target| match target {
+                PressedTarget::HitBox(id) | PressedTarget::ForeignLinkDialogBtn(id) => removed(id),
+                PressedTarget::Link { track_id, .. } => removed(track_id),
+            })
+        {
+            self.clear_press();
+        }
+        if self
+            .last_select_click
+            .is_some_and(|(_, x, y, _)| self.topmost_tracked_at(x, y).is_some_and(|t| removed(&t.track_id)))
+        {
+            self.last_select_click = None;
+        }
     }
 
     pub(super) fn clear_press(&mut self) {

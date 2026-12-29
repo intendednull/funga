@@ -478,8 +478,9 @@ impl MycenaHost {
                 scroll_state_checks: Vec::new(),
                 copy_targets: BTreeMap::new(),
                 placed_ids: PlacedIds::default(),
+                placed_overlay_ids: PlacedIds::default(),
             };
-            let place = Siblings::default().place(pend.place, &pend.content, &mut sub_env.placed_ids);
+            let place = Siblings::default().place(pend.place.overlay(), &pend.content, &mut sub_env.placed_ids);
             let lowered_content = lower_node_recursive(pend.content, place, None, None, &[], &mut sub_env, 0);
             let LowerEnv {
                 host: _,
@@ -511,6 +512,7 @@ impl MycenaHost {
                 scroll_state_checks: _,
                 copy_targets: sub_copy_targets,
                 placed_ids: _,
+                placed_overlay_ids: _,
             } = sub_env;
             next_tr_targets.extend(sub_next_tr_targets);
             next_tr_active.extend(sub_next_tr_active);
