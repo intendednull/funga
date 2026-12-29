@@ -3,6 +3,8 @@
 - A handler group can now own two state slots at once: `s.group((a, b))`, natively and in WebAssembly modules. Each handler borrows the two states right after its trigger in any of the four `&`/`&mut` combinations. Both states commit together on `Ok`, roll back together on `Err`, and keep their last committed values on a crash. A turn that changes only one state does not wake watchers of the other, and a downstream handler watching both sees both new values in one pass. Passing the same slot twice fails setup.
 - `Asker::if_gone` lets a handler handing a request on with `hand_on` supply a fallback reply when the target is gone — whether missing at hand-off or removed before it can answer. A panic in the fallback settles the caller with `CallError::Crashed` without taking down the settling thread.
 - Under the `faults` test feature, `Fault::Panic` injects a handler crash just before commit so tests can check that committed states stay intact and uncommitted writes vanish.
+- `funga-armillaria`: live connection tracking now lives in a private companion state (`s.group((facts, live))`) so a registry crash or rollback no longer leaves closed connections counted open or stranded in the family; a panic inside `LastLook` now closes the connection with `WriterFailed` and clears its outbound buffer.
+- `funga-mycena`: embedder callbacks (`on_display_list`, `CopySink`) and component action mappers are isolated from `MycenaPlugin` state; host sync caches, flush flags, `bind_fragment_view` retries, and `Pictures` queues/pixel-store updates now survive handler crashes and pre-commit rollbacks without stranding `Decoding` rows or freezing flushes.
 
 # 0.1.2
 

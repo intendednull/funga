@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// receiver looks here on every call, and one look takes what several have left. So a call may be lost
 /// to a full queue, because the calls in the queue come after what was left, and a call may find
 /// nothing. Whether a call is under way is noted nowhere, since such a note can outlive the call.
+// outside the runtime: components leave mount changes here and MycenaPlugin drains them on flush
 #[derive(Default)]
 pub(crate) struct Inbox<T> {
     contents: Mutex<T>,

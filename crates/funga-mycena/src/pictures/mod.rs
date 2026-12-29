@@ -106,6 +106,7 @@ struct Shared {
 }
 
 /// The decoded pictures, for those who paint. Clones are the same one.
+// outside the runtime: Pictures stores decoded RGBA buffers here so painters read them without copying through State
 #[derive(Clone, Default)]
 pub struct PictureStore(Arc<Shared>);
 
@@ -124,16 +125,30 @@ impl PictureStore {
         (held.len(), held.values().map(|p| p.rgba.len()).sum())
     }
 
-    /// `false`: together with the others it would be too much, not counting the one it takes the place of.
-    fn put(&self, key: &str, pixels: Pixels) -> bool {
+    /// Insert `pixels` if within [`MAX_HELD`], returning `Some(previous)` so a rolled-back commit
+    /// can restore the prior entry, or `None` if the limit would be exceeded.
+    fn put_staged(&self, key: &str, pixels: Pixels) -> Option<Option<Arc<Pixels>>> {
         let mut held = self.0.held.lock();
         let others: usize = held.iter().filter(|(k, _)| *k != key).map(|(_, p)| p.rgba.len()).sum();
         if others.saturating_add(pixels.rgba.len()) > MAX_HELD {
-            return false;
+            return None;
         }
-        held.insert(key.to_owned(), Arc::new(pixels));
+        let prev = held.insert(key.to_owned(), Arc::new(pixels));
         self.0.version.fetch_add(1, Ordering::Release);
-        true
+        Some(prev)
+    }
+
+    fn restore(&self, key: &str, prev: Option<Arc<Pixels>>) {
+        let mut held = self.0.held.lock();
+        match prev {
+            Some(old) => {
+                held.insert(key.to_owned(), old);
+            }
+            None => {
+                held.remove(key);
+            }
+        }
+        self.0.version.fetch_add(1, Ordering::Release);
     }
 
     fn take(&self, key: &str) {

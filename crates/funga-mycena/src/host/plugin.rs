@@ -8,7 +8,8 @@ use crate::proto::{
     ColorScheme, DisplayList, FocusState, InputEvent, MycenaFacts, ScrollState, View, ViewportClass, WindowSize,
 };
 use funga_stroma::{
-    ActorRef, Face, FamilyRead, In, Inputs, Key, Local, Out, Plugin, Read, Setup, SetupError, State, To, Watch,
+    ActorRef, Config, Dep, Face, FamilyRead, In, Inputs, Key, Local, Out, Plugin, Read, Setup, SetupError, State, To,
+    Watch,
 };
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -20,7 +21,7 @@ use super::actions::{
     SetViews, SyncColorScheme, SyncDisplayList, SyncFacts, SyncFocus, SyncViewport, SyncWindowSize,
 };
 use super::mounts::{Change, Mount, MountId};
-use super::{MOTION_TIMER_KEY, MycenaConfig, MycenaHost, RETRY_DELAY_MS, RETRY_TIMER_KEY};
+use super::{DisplayListCallback, MOTION_TIMER_KEY, MycenaConfig, MycenaHost, RETRY_DELAY_MS, RETRY_TIMER_KEY};
 use crate::pictures::{Picture, PictureChanged, PictureCmd, Pictures};
 
 /// Public face exposed by [`MycenaPlugin`].
@@ -152,11 +153,42 @@ impl FragmentOutbox {
     }
 }
 
-#[derive(Clone)]
-struct FragBindingLocal {
-    key: String,
-    latest: Option<View>,
-    retry_queued: bool,
+const FRAG_RETRY_TIMER_KEY: &str = "mycena-frag-retry";
+const FRAG_RETRY_DELAY_MS: u64 = 10;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "mycena/FragRetry@1", key = Key)]
+struct FragRetryState {
+    dirty: bool,
+}
+
+fn send_or_schedule_fragment(
+    st: &mut FragRetryState,
+    key: &str,
+    view: View,
+    to_set: To<SetView>,
+    to_retry: To<FragmentRetry>,
+) {
+    match to_set.try_send(SetView::new(key.to_owned(), view)) {
+        Ok(()) => {
+            st.dirty = false;
+            let _ = funga_stroma::cancel_timer(FRAG_RETRY_TIMER_KEY);
+        }
+        Err(funga_stroma::CallError::Full) => {
+            st.dirty = true;
+            // may be lost: the named timer below retries if the retry mailbox is full
+            let _ = to_retry.try_send(FragmentRetry);
+            let _ = funga_stroma::after(
+                FRAG_RETRY_TIMER_KEY,
+                Duration::from_millis(FRAG_RETRY_DELAY_MS),
+                to_retry,
+                FragmentRetry,
+            );
+        }
+        Err(e) => {
+            funga_stroma::log(&format!("mycena: fragment `{key}` failed to send view: {e}"));
+        }
+    }
 }
 
 /// Bind a component's `Read<View>` slot to `MycenaFace::set_view` under `key` so that even when
@@ -169,65 +201,34 @@ struct FragBindingLocal {
 pub fn bind_fragment_view(s: &mut Setup, set_view: To<SetView>, key: impl Into<String>, view: Read<View>) -> ActorRef {
     let frag_key = key.into();
     let slot_key = Key::from(frag_key.as_str());
-    let bind_state = s.private_state_with(slot_key.clone(), FragBindState);
+    let bind_state = s.private_state_with(slot_key.clone(), FragRetryState::default());
     let retry_to = s.private_message::<FragmentRetry>(slot_key);
-    let init = FragBindingLocal {
-        key: frag_key,
-        latest: None,
-        retry_queued: false,
-    };
     s.group(bind_state)
-        .local(init)
         .on_with(
             view,
             |v: Watch<View>,
-             _st: &FragBindState,
-             mut loc: Local<FragBindingLocal>,
+             st: &mut FragRetryState,
+             key: Config<String>,
              to_set: To<SetView>,
              to_retry: To<FragmentRetry>| {
-                let next = v.value().clone();
-                match to_set.try_send(SetView::new(loc.key.clone(), next.clone())) {
-                    Ok(()) => {
-                        loc.latest = None;
-                    }
-                    Err(funga_stroma::CallError::Full) => {
-                        loc.latest = Some(next);
-                        if !loc.retry_queued && to_retry.try_send(FragmentRetry).is_ok() {
-                            loc.retry_queued = true;
-                        }
-                    }
-                    Err(e) => {
-                        funga_stroma::log(&format!("mycena: fragment `{}` failed to send view: {e}", loc.key));
-                    }
-                }
+                send_or_schedule_fragment(st, &key, v.value().clone(), to_set, to_retry);
             },
-            (set_view, retry_to),
+            (frag_key.clone(), set_view, retry_to),
         )
         .on_with(
             retry_to,
             |_m: In<FragmentRetry>,
-             _st: &FragBindState,
-             mut loc: Local<FragBindingLocal>,
+             st: &mut FragRetryState,
+             view: Dep<View>,
+             key: Config<String>,
              to_set: To<SetView>,
              to_retry: To<FragmentRetry>| {
-                loc.retry_queued = false;
-                let Some(next) = loc.latest.take() else {
+                if !st.dirty {
                     return;
-                };
-                match to_set.try_send(SetView::new(loc.key.clone(), next.clone())) {
-                    Ok(()) => {}
-                    Err(funga_stroma::CallError::Full) => {
-                        loc.latest = Some(next);
-                        if to_retry.try_send(FragmentRetry).is_ok() {
-                            loc.retry_queued = true;
-                        }
-                    }
-                    Err(e) => {
-                        funga_stroma::log(&format!("mycena: fragment `{}` retry failed: {e}", loc.key));
-                    }
                 }
+                send_or_schedule_fragment(st, &key, view.value().clone(), to_set, to_retry);
             },
-            (set_view, retry_to),
+            (view, frag_key, set_view, retry_to),
         )
         .finish()
 }
@@ -270,6 +271,8 @@ struct HostRuns;
 
 struct HostCellInner {
     host: MycenaHost,
+    on_display_list: Option<DisplayListCallback>,
+    last_notified_frame_seq: u64,
     pending_views: BTreeMap<String, Option<View>>,
     /// Which mount is shown under a key.
     shown_mounts: BTreeMap<String, MountId>,
@@ -283,8 +286,49 @@ struct HostCellInner {
     motion_timer_armed: bool,
 }
 
+// outside the runtime: MycenaPlugin owns this non-Clone layout engine inside its single-writer group
 #[derive(Clone)]
 struct HostCell(Arc<Mutex<HostCellInner>>);
+
+struct CommitOrRollback<C: FnOnce(), R: FnOnce()> {
+    on_commit: Option<C>,
+    on_rollback: Option<R>,
+}
+
+impl<C: FnOnce(), R: FnOnce()> CommitOrRollback<C, R> {
+    fn commit(mut self) {
+        self.on_rollback = None;
+        if let Some(f) = self.on_commit.take() {
+            f();
+        }
+    }
+}
+
+impl<C: FnOnce(), R: FnOnce()> Drop for CommitOrRollback<C, R> {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_rollback.take() {
+            f();
+        }
+    }
+}
+
+fn stage_commit_or_rollback(on_commit: impl FnOnce() + Send + 'static, on_rollback: impl FnOnce() + Send + 'static) {
+    let guard = CommitOrRollback {
+        on_commit: Some(on_commit),
+        on_rollback: Some(on_rollback),
+    };
+    if let Err(e) = funga_stroma::at_commit(move || guard.commit()) {
+        funga_stroma::log(&format!("mycena: failed to stage commit hook: {e}"));
+    }
+}
+
+fn notify_display_list(cb: &Option<DisplayListCallback>, dl: &DisplayList) {
+    if let Some(cb) = cb
+        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(dl))).is_err()
+    {
+        funga_stroma::log("mycena: on_display_list callback panicked");
+    }
+}
 
 #[derive(Inputs)]
 struct PluginHandles {
@@ -299,7 +343,8 @@ struct PluginHandles {
     flush_to: To<FlushViews>,
 }
 
-fn flush_pending_views(inner: &mut HostCellInner, vs_slot: funga_stroma::FamilySlot<View>) -> bool {
+fn flush_pending_views(cell: &HostCell, inner: &mut HostCellInner, h: &PluginHandles) -> bool {
+    let vs_slot = h.views_slot;
     inner.flush_scheduled = false;
     let changes = inner.host.take_changed_mounts();
     if inner.pending_views.is_empty() && changes.is_empty() {
@@ -307,27 +352,34 @@ fn flush_pending_views(inner: &mut HostCellInner, vs_slot: funga_stroma::FamilyS
     }
     let mut over = Vec::new();
     let mut views = Vec::new();
+    let mut prev_shown: Vec<(String, Option<MountId>)> = Vec::new();
     for Change { id, key, ended, view } in changes {
         let shown = inner.shown_mounts.get(&key).copied();
         if ended {
             // Under this key there may be a newer one by now.
             if shown == Some(id) {
+                prev_shown.push((key.clone(), shown));
                 inner.shown_mounts.remove(&key);
                 over.push(key);
             }
             continue;
         }
-        if shown != Some(id) && inner.shown_mounts.insert(key.clone(), id).is_some() {
-            over.push(key.clone());
+        if shown != Some(id) {
+            prev_shown.push((key.clone(), shown));
+            if inner.shown_mounts.insert(key.clone(), id).is_some() {
+                over.push(key.clone());
+            }
         }
         views.extend(view.map(|view| (key, view)));
     }
+    let mut staged_ops: Vec<(String, Option<View>)> = Vec::new();
     // First all that is over, with the fields, the focus and the children under its key: a component shows
     // its first view after those around it have been heard of, so nothing new can be under there yet.
     for key in &over {
         if let Err(e) = vs_slot.remove(Key::from(key.as_str())) {
             funga_stroma::log(&format!("mycena: failed to remove view `{key}`: {e}"));
         }
+        staged_ops.push((key.clone(), None));
     }
     inner.host.stage_remove_views(&over);
     let batch = std::mem::take(&mut inner.pending_views);
@@ -337,12 +389,14 @@ fn flush_pending_views(inner: &mut HostCellInner, vs_slot: funga_stroma::FamilyS
                 if let Err(e) = vs_slot.put(Key::from(frag_key.as_str()), view.clone()) {
                     funga_stroma::log(&format!("mycena: failed to store view `{frag_key}`: {e}"));
                 }
+                staged_ops.push((frag_key.clone(), Some(view.clone())));
                 let _ = inner.host.stage_view(&frag_key, view);
             }
             None => {
                 if let Err(e) = vs_slot.remove(Key::from(frag_key.as_str())) {
                     funga_stroma::log(&format!("mycena: failed to remove view `{frag_key}`: {e}"));
                 }
+                staged_ops.push((frag_key.clone(), None));
                 inner.host.stage_remove_view(&frag_key);
             }
         }
@@ -351,14 +405,42 @@ fn flush_pending_views(inner: &mut HostCellInner, vs_slot: funga_stroma::FamilyS
         if let Err(e) = vs_slot.put(Key::from(frag_key.as_str()), view.clone()) {
             funga_stroma::log(&format!("mycena: failed to store view `{frag_key}`: {e}"));
         }
+        staged_ops.push((frag_key.clone(), Some(view.clone())));
         let _ = inner.host.stage_view(&frag_key, view);
     }
+    let cell_rb = cell.clone();
+    let flush_to = h.flush_to;
+    stage_commit_or_rollback(
+        || {},
+        move || {
+            {
+                let mut g = cell_rb.0.lock();
+                for (k, v) in staged_ops {
+                    g.pending_views.entry(k).or_insert(v);
+                }
+                for (k, prev) in prev_shown.into_iter().rev() {
+                    match prev {
+                        Some(id) => {
+                            g.shown_mounts.insert(k, id);
+                        }
+                        None => {
+                            g.shown_mounts.remove(&k);
+                        }
+                    }
+                }
+                g.flush_scheduled = false;
+            }
+            // may be lost: if flush_to is full another FlushViews is already queued
+            let _ = flush_to.try_send(FlushViews);
+        },
+    );
     let _ = inner.host.drain_pending_dispatches();
     let _ = inner.host.relayout();
     true
 }
 
 fn schedule_or_flush_views(
+    cell: &HostCell,
     inner: &mut HostCellInner,
     h: &PluginHandles,
     retry_to: To<RetryTick>,
@@ -368,10 +450,15 @@ fn schedule_or_flush_views(
         return;
     }
     if h.flush_to.try_send(FlushViews).is_ok() {
-        inner.flush_scheduled = true;
-    } else if flush_pending_views(inner, h.views_slot) {
+        let cell_c = cell.clone();
+        if let Err(e) = funga_stroma::at_commit(move || {
+            cell_c.0.lock().flush_scheduled = true;
+        }) {
+            funga_stroma::log(&format!("mycena: failed to stage flush_scheduled: {e}"));
+        }
+    } else if flush_pending_views(cell, inner, h) {
         let st = SyncTargets::from_handles(h, retry_to, motion_to);
-        sync_outputs(inner, &st);
+        sync_outputs(cell, inner, &st);
     }
 }
 
@@ -404,11 +491,12 @@ impl SyncTargets {
     }
 }
 
-fn sync_changed_scrolls(
+fn stage_changed_scrolls(
     current: BTreeMap<String, ScrollState>,
-    last: &mut BTreeMap<String, ScrollState>,
+    last: &BTreeMap<String, ScrollState>,
     mut put: impl FnMut(String, ScrollState) -> Result<(), funga_stroma::CallError>,
-) {
+) -> Vec<(String, ScrollState)> {
+    let mut staged = Vec::new();
     for (scroll_id, state) in current {
         if last.get(&scroll_id) == Some(&state) {
             continue;
@@ -416,64 +504,84 @@ fn sync_changed_scrolls(
         if let Err(e) = put(scroll_id.clone(), state.clone()) {
             funga_stroma::log(&format!("mycena: failed to publish scroll state: {e}"));
         } else {
-            last.insert(scroll_id, state);
+            staged.push((scroll_id, state));
         }
+    }
+    staged
+}
+
+#[cfg(test)]
+fn sync_changed_scrolls(
+    current: BTreeMap<String, ScrollState>,
+    last: &mut BTreeMap<String, ScrollState>,
+    put: impl FnMut(String, ScrollState) -> Result<(), funga_stroma::CallError>,
+) {
+    for (scroll_id, state) in stage_changed_scrolls(current, last, put) {
+        last.insert(scroll_id, state);
     }
 }
 
-fn sync_outputs(inner: &mut HostCellInner, targets: &SyncTargets) {
-    let mut unsent = targets
-        .dl_to
-        .try_send(SyncDisplayList(inner.host.display_list().clone()))
-        .is_err();
+fn sync_outputs(cell: &HostCell, inner: &mut HostCellInner, targets: &SyncTargets) {
+    let dl = inner.host.display_list().clone();
+    let dl_sent = targets.dl_to.try_send(SyncDisplayList(dl.clone())).is_ok();
+    let mut unsent = !dl_sent;
+    let dl_for_cb = if dl_sent && inner.on_display_list.is_some() && dl.frame_seq != inner.last_notified_frame_seq {
+        Some(dl)
+    } else {
+        None
+    };
+
     let vp = inner.host.viewport_class();
+    let mut next_vp = None;
     if vp != inner.last_vp {
         if let Err(e) = targets.vp_to.try_send(SyncViewport(vp)) {
             unsent |= matches!(e, funga_stroma::CallError::Full);
             funga_stroma::log(&format!("mycena: failed to sync viewport_class: {e}"));
         } else {
-            inner.last_vp = vp;
+            next_vp = Some(vp);
         }
     }
     let ws = inner.host.window_size();
+    let mut next_ws = None;
     if ws != inner.last_window_size {
         if let Err(e) = targets.ws_to.try_send(SyncWindowSize(ws)) {
             unsent |= matches!(e, funga_stroma::CallError::Full);
             funga_stroma::log(&format!("mycena: failed to sync window_size: {e}"));
         } else {
-            inner.last_window_size = ws;
+            next_ws = Some(ws);
         }
     }
     let cs = inner.host.color_scheme();
+    let mut next_cs = None;
     if cs != inner.last_color_scheme {
         if let Err(e) = targets.cs_to.try_send(SyncColorScheme(cs)) {
             unsent |= matches!(e, funga_stroma::CallError::Full);
             funga_stroma::log(&format!("mycena: failed to sync color_scheme: {e}"));
         } else {
-            inner.last_color_scheme = cs;
+            next_cs = Some(cs);
         }
     }
     let focus = inner.host.focus_state();
+    let mut next_focus = None;
     if focus != &inner.last_focus {
         if let Err(e) = targets.focus_to.try_send(SyncFocus(focus.clone())) {
             unsent |= matches!(e, funga_stroma::CallError::Full);
             funga_stroma::log(&format!("mycena: failed to sync focus_state: {e}"));
         } else {
-            inner.last_focus = focus.clone();
+            next_focus = Some(focus.clone());
         }
     }
-    sync_changed_scrolls(
-        inner.host.scroll_states(),
-        &mut inner.last_scrolls,
-        |scroll_id, state| targets.scrolls_slot.put(scroll_id, state),
-    );
+    let next_scrolls = stage_changed_scrolls(inner.host.scroll_states(), &inner.last_scrolls, |scroll_id, state| {
+        targets.scrolls_slot.put(scroll_id, state)
+    });
     let facts = inner.host.facts();
+    let mut next_facts = None;
     if facts != &inner.last_facts {
         if let Err(e) = targets.facts_to.try_send(SyncFacts(facts.clone())) {
             unsent |= matches!(e, funga_stroma::CallError::Full);
             funga_stroma::log(&format!("mycena: failed to sync facts: {e}"));
         } else {
-            inner.last_facts = facts.clone();
+            next_facts = Some(facts.clone());
         }
     }
     // The next one may not come soon, so this one is sent again.
@@ -487,6 +595,7 @@ fn sync_outputs(inner: &mut HostCellInner, targets: &SyncTargets) {
     {
         funga_stroma::log(&format!("mycena: failed to arm retry timer: {e}"));
     }
+    let mut next_motion_armed = None;
     if let Some(wait_ms) = inner.host.next_wake_ms() {
         if let Err(e) = funga_stroma::after(
             MOTION_TIMER_KEY,
@@ -496,11 +605,50 @@ fn sync_outputs(inner: &mut HostCellInner, targets: &SyncTargets) {
         ) {
             funga_stroma::log(&format!("mycena: failed to arm motion timer: {e}"));
         } else {
-            inner.motion_timer_armed = true;
+            next_motion_armed = Some(true);
         }
     } else if inner.motion_timer_armed {
         let _ = funga_stroma::cancel_timer(MOTION_TIMER_KEY);
-        inner.motion_timer_armed = false;
+        next_motion_armed = Some(false);
+    }
+
+    let cell_c = cell.clone();
+    if let Err(e) = funga_stroma::at_commit(move || {
+        let cb = {
+            let mut g = cell_c.0.lock();
+            if let Some(vp) = next_vp {
+                g.last_vp = vp;
+            }
+            if let Some(ws) = next_ws {
+                g.last_window_size = ws;
+            }
+            if let Some(cs) = next_cs {
+                g.last_color_scheme = cs;
+            }
+            if let Some(focus) = next_focus {
+                g.last_focus = focus;
+            }
+            for (k, v) in next_scrolls {
+                g.last_scrolls.insert(k, v);
+            }
+            if let Some(facts) = next_facts {
+                g.last_facts = facts;
+            }
+            if let Some(armed) = next_motion_armed {
+                g.motion_timer_armed = armed;
+            }
+            if let Some(dl) = &dl_for_cb {
+                g.last_notified_frame_seq = dl.frame_seq;
+                g.on_display_list.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(dl) = dl_for_cb {
+            notify_display_list(&cb, &dl);
+        }
+    }) {
+        funga_stroma::log(&format!("mycena: failed to stage sync_outputs commit: {e}"));
     }
 }
 
@@ -511,6 +659,7 @@ impl Plugin for MycenaPlugin {
         let pictures_key = key.child("pictures");
         let mut config = self.config;
         let root_view_sub = config.root_view;
+        let on_display_list = config.on_display_list.take();
         if config.clock.is_none() {
             config.clock = Some(StromaClock::new());
         }
@@ -518,6 +667,8 @@ impl Plugin for MycenaPlugin {
         let actions = config.actions.clone();
         let initial_host = MycenaHost::new(config);
         let initial_dl = initial_host.display_list().clone();
+        notify_display_list(&on_display_list, &initial_dl);
+        let initial_frame_seq = initial_dl.frame_seq;
         let initial_vp = initial_host.viewport_class();
         let initial_ws = initial_host.window_size();
         let initial_cs = initial_host.color_scheme();
@@ -526,6 +677,8 @@ impl Plugin for MycenaPlugin {
         let initial_facts = initial_host.facts().clone();
         let host_cell = HostCell(Arc::new(Mutex::new(HostCellInner {
             host: initial_host,
+            on_display_list,
+            last_notified_frame_seq: initial_frame_seq,
             pending_views: BTreeMap::new(),
             shown_mounts: BTreeMap::new(),
             flush_scheduled: false,
@@ -653,9 +806,9 @@ impl Plugin for MycenaPlugin {
             dl_to: sync_dl,
             flush_to: flush_views,
         };
-        let sync_all = move |inner: &mut HostCellInner, h: &PluginHandles| {
+        let sync_all = move |cell: &HostCell, inner: &mut HostCellInner, h: &PluginHandles| {
             let st = SyncTargets::from_handles(h, retry_tick, motion_tick);
-            sync_outputs(inner, &st);
+            sync_outputs(cell, inner, &st);
         };
 
         let runs = s.private_state_with((), HostRuns);
@@ -666,9 +819,9 @@ impl Plugin for MycenaPlugin {
                 raw_input,
                 move |msg: In<InputEvent>, _: &HostRuns, cell: Local<HostCell>, h: PluginHandles| {
                     let mut inner = cell.0.lock();
-                    let _ = flush_pending_views(&mut inner, h.views_slot);
+                    let _ = flush_pending_views(&cell, &mut inner, &h);
                     let _ = inner.host.handle_input(msg.into_inner());
-                    sync_all(&mut inner, &h);
+                    sync_all(&cell, &mut inner, &h);
                 },
                 wiring,
             )
@@ -683,7 +836,7 @@ impl Plugin for MycenaPlugin {
                     if !frag_key.is_empty() {
                         inner.pending_views.insert(frag_key, Some(view));
                     }
-                    schedule_or_flush_views(&mut inner, &h, retry_tick, motion_tick);
+                    schedule_or_flush_views(&cell, &mut inner, &h, retry_tick, motion_tick);
                 },
                 wiring,
             )
@@ -694,7 +847,7 @@ impl Plugin for MycenaPlugin {
                     for SetView { key: frag_key, view } in msg.into_inner().0 {
                         inner.pending_views.insert(frag_key, Some(view));
                     }
-                    schedule_or_flush_views(&mut inner, &h, retry_tick, motion_tick);
+                    schedule_or_flush_views(&cell, &mut inner, &h, retry_tick, motion_tick);
                 },
                 wiring,
             )
@@ -703,7 +856,7 @@ impl Plugin for MycenaPlugin {
                 move |msg: In<RemoveView>, _: &HostRuns, cell: Local<HostCell>, h: PluginHandles| {
                     let mut inner = cell.0.lock();
                     inner.pending_views.insert(msg.into_inner().key, None);
-                    schedule_or_flush_views(&mut inner, &h, retry_tick, motion_tick);
+                    schedule_or_flush_views(&cell, &mut inner, &h, retry_tick, motion_tick);
                 },
                 wiring,
             )
@@ -711,8 +864,8 @@ impl Plugin for MycenaPlugin {
                 flush_views,
                 move |_msg: In<FlushViews>, _: &HostRuns, cell: Local<HostCell>, h: PluginHandles| {
                     let mut inner = cell.0.lock();
-                    if flush_pending_views(&mut inner, h.views_slot) {
-                        sync_all(&mut inner, &h);
+                    if flush_pending_views(&cell, &mut inner, &h) {
+                        sync_all(&cell, &mut inner, &h);
                     }
                 },
                 wiring,
@@ -722,7 +875,7 @@ impl Plugin for MycenaPlugin {
                 move |msg: In<ScrollCmd>, _: &HostRuns, cell: Local<HostCell>, h: PluginHandles| {
                     let ScrollCmd { scroll_id, kind } = msg.into_inner();
                     let mut inner = cell.0.lock();
-                    let _ = flush_pending_views(&mut inner, h.views_slot);
+                    let _ = flush_pending_views(&cell, &mut inner, &h);
                     match kind {
                         ScrollCmdKind::JumpToBottom => {
                             let _ = inner.host.jump_to_bottom(&scroll_id);
@@ -740,7 +893,7 @@ impl Plugin for MycenaPlugin {
                             let _ = inner.host.jump_to_top(&scroll_id);
                         }
                     }
-                    sync_all(&mut inner, &h);
+                    sync_all(&cell, &mut inner, &h);
                 },
                 wiring,
             )
@@ -750,7 +903,7 @@ impl Plugin for MycenaPlugin {
                     let mut inner = cell.0.lock();
                     let PictureChanged { key, size } = msg.into_inner();
                     if inner.host.picture_changed(&key, size) {
-                        sync_all(&mut inner, &h);
+                        sync_all(&cell, &mut inner, &h);
                     }
                 },
                 wiring,
@@ -760,9 +913,9 @@ impl Plugin for MycenaPlugin {
                 move |msg: In<FocusCmd>, _: &HostRuns, cell: Local<HostCell>, h: PluginHandles| {
                     let mut inner = cell.0.lock();
                     // What it is to go to may be in a view that has not been laid out.
-                    let _ = flush_pending_views(&mut inner, h.views_slot);
+                    let _ = flush_pending_views(&cell, &mut inner, &h);
                     let _ = inner.host.want_focus(msg.into_inner());
-                    sync_all(&mut inner, &h);
+                    sync_all(&cell, &mut inner, &h);
                 },
                 wiring,
             )
@@ -772,7 +925,7 @@ impl Plugin for MycenaPlugin {
                     let mut inner = cell.0.lock();
                     if inner.host.set_text_styles(msg.into_inner()) {
                         let _ = inner.host.relayout();
-                        sync_all(&mut inner, &h);
+                        sync_all(&cell, &mut inner, &h);
                     }
                 },
                 wiring,
@@ -789,8 +942,8 @@ impl Plugin for MycenaPlugin {
                     let mut inner = cell.0.lock();
                     // The element may be in a view that has not been laid out.
                     inner.host.take_keys(msg.into_inner());
-                    if flush_pending_views(&mut inner, h.views_slot) {
-                        sync_all(&mut inner, &h);
+                    if flush_pending_views(&cell, &mut inner, &h) {
+                        sync_all(&cell, &mut inner, &h);
                     } else {
                         inner.host.settle_taken_keys();
                     }
@@ -801,9 +954,9 @@ impl Plugin for MycenaPlugin {
                 retry_tick,
                 move |_msg: In<RetryTick>, _: &HostRuns, cell: Local<HostCell>, h: PluginHandles| {
                     let mut inner = cell.0.lock();
-                    let _ = flush_pending_views(&mut inner, h.views_slot);
+                    let _ = flush_pending_views(&cell, &mut inner, &h);
                     let _ = inner.host.drain_pending_dispatches();
-                    sync_all(&mut inner, &h);
+                    sync_all(&cell, &mut inner, &h);
                 },
                 wiring,
             )
@@ -812,9 +965,9 @@ impl Plugin for MycenaPlugin {
                 move |_msg: In<MotionTick>, _: &HostRuns, cell: Local<HostCell>, h: PluginHandles| {
                     let mut inner = cell.0.lock();
                     inner.motion_timer_armed = false;
-                    let flushed = flush_pending_views(&mut inner, h.views_slot);
+                    let flushed = flush_pending_views(&cell, &mut inner, &h);
                     if inner.host.tick() || flushed {
-                        sync_all(&mut inner, &h);
+                        sync_all(&cell, &mut inner, &h);
                     } else if let Some(wait_ms) = inner.host.next_wake_ms() {
                         if let Err(e) = funga_stroma::after(
                             MOTION_TIMER_KEY,
@@ -824,7 +977,10 @@ impl Plugin for MycenaPlugin {
                         ) {
                             funga_stroma::log(&format!("mycena: failed to re-arm motion timer: {e}"));
                         } else {
-                            inner.motion_timer_armed = true;
+                            let cell_c = cell.clone();
+                            let _ = funga_stroma::at_commit(move || {
+                                cell_c.0.lock().motion_timer_armed = true;
+                            });
                         }
                     }
                 },
@@ -839,7 +995,7 @@ impl Plugin for MycenaPlugin {
                     let mut inner = cell.0.lock();
                     let root_key = inner.host.root_key.clone();
                     inner.pending_views.insert(root_key, Some(v));
-                    schedule_or_flush_views(&mut inner, &h, retry_tick, motion_tick);
+                    schedule_or_flush_views(&cell, &mut inner, &h, retry_tick, motion_tick);
                 },
                 wiring,
             );

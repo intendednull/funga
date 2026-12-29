@@ -22,6 +22,7 @@ struct TableEntry {
 
 /// Connections whose handshake is done, for the child mounted per member to find its socket and
 /// for `on_opened` to coordinate cancellation safely with `ConnGuard`.
+// outside the runtime: transport owns the live socket and outbox table shared with native I/O tasks and ConnBuffers
 #[derive(Clone, Default)]
 pub(crate) struct Table(Arc<Mutex<HashMap<ConnId, TableEntry>>>);
 
@@ -287,11 +288,13 @@ async fn write_out(_: In<Flush>, io: Local<Arc<ConnIo>>) {
     loop {
         io.flush_pending.store(false, Ordering::SeqCst);
         let Some(item) = io.pop() else { return };
+        let mid = MidSend::arm(&io);
         let len = cost(&item);
         let item = match (item, &io.last_look) {
             (OutItem::Command(Outbound::Frame(frame)), Some(last)) => match last.look(io.id, frame) {
                 Some(frame) => OutItem::Command(Outbound::Frame(frame)),
                 None => {
+                    mid.disarm();
                     io.written(len);
                     continue;
                 }
@@ -310,11 +313,11 @@ async fn write_out(_: In<Flush>, io: Local<Arc<ConnIo>>) {
             OutItem::Ping(payload) => (Some(Message::Ping(payload.into())), None),
         };
         let Some(message) = message else {
+            mid.disarm();
             io.written(len);
             let why = closing.unwrap_or(CloseKind::Dropped);
             return io.end(EndReason::ServerClosed(why));
         };
-        let mid = MidSend::arm(&io);
         let sent = sink.send(message).await;
         mid.disarm();
         io.written(len);

@@ -17,6 +17,8 @@ const STEP: usize = 1 << 18;
 /// All steps of one picture together.
 const LONGEST_NS: u64 = 10_000_000_000;
 const NEXT: &str = "picture-step";
+const RECOVER: &str = "picture-recover";
+const RECOVER_DELAY_MS: u64 = 50;
 
 #[cfg(not(feature = "painter"))]
 use super::Pixels;
@@ -68,22 +70,43 @@ enum Owners {
 #[message(name = "mycena/PictureStep@1", reply = ())]
 struct Step;
 
-/// The files and pixels are in the group's memory; after a crash whoever put them is asked by nobody, so what is known
-/// of them goes with them.
+/// Authoritative picture bookkeeping kept in host-owned state so crashes and rollbacks never lose
+/// pending notices, owner checks, or the set of rows still marked `Decoding`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
 #[state(name = "mycena/PictureDesk@1")]
 struct Known {
     /// Keys with a row, and their owners.
     owners: BTreeMap<String, String>,
+    /// Keys currently published as `Outcome::Decoding`.
+    decoding: BTreeSet<String>,
+    /// For the host, until it has room.
+    tell: Vec<PictureChanged>,
+    /// Owners waiting for an existence check.
+    look: BTreeSet<String>,
 }
 
 #[derive(Default)]
 struct Desk {
     waiting: VecDeque<(String, Vec<u8>)>,
     now: Option<Now>,
-    /// For the host, until it has room.
-    tell: VecDeque<PictureChanged>,
-    look: BTreeSet<String>,
+}
+
+struct RollbackOnDrop<F: FnOnce()> {
+    on_rollback: Option<F>,
+}
+
+impl<F: FnOnce()> RollbackOnDrop<F> {
+    fn disarm(mut self) {
+        self.on_rollback = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for RollbackOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_rollback.take() {
+            f();
+        }
+    }
 }
 
 struct Now {
@@ -140,27 +163,30 @@ impl Plugin for Pictures {
             .on_with(
                 cmd,
                 move |m: In<PictureCmd>, known: &mut Known, mut desk: Local<Desk>, w: Ways| {
+                    desk.reconcile_decoding(known, &s1, &w);
                     match m.into_inner() {
                         PictureCmd::Put { owner, key, bytes } => desk.put(owner, key, bytes, known, &s1, &w),
                         PictureCmd::Drop { key } => desk.forget_all(&key, known, &s1, &w),
                     }
-                    desk.go_on(&w);
+                    desk.go_on(known, &w);
                 },
                 (ways(),),
             )
             .on_with(
                 step,
                 move |_: In<Step>, known: &mut Known, mut desk: Local<Desk>, w: Ways| {
+                    desk.reconcile_decoding(known, &s2, &w);
                     desk.step(known, &s2, &w);
-                    desk.go_on(&w);
+                    desk.go_on(known, &w);
                 },
                 (ways(),),
             )
             .on_with(
                 about,
                 move |m: In<Owners>, known: &mut Known, mut desk: Local<Desk>, w: Ways| {
+                    desk.reconcile_decoding(known, &s3, &w);
                     match m.into_inner() {
-                        Owners::Changed => desk.look.extend(known.owners.values().cloned()),
+                        Owners::Changed => known.look.extend(known.owners.values().cloned()),
                         Owners::Gone(owner) => {
                             let its: Vec<String> = known
                                 .owners
@@ -171,7 +197,7 @@ impl Plugin for Pictures {
                             its.iter().for_each(|key| desk.forget_all(key, known, &s3, &w));
                         }
                     }
-                    desk.go_on(&w);
+                    desk.go_on(known, &w);
                 },
                 (ways(),),
             );
@@ -180,19 +206,48 @@ impl Plugin for Pictures {
 }
 
 impl Desk {
+    /// Any row still marked `Decoding` whose bytes/decoder were lost to a crash or rolled-back step
+    /// is refused so it never stays `Decoding` forever.
+    fn reconcile_decoding(&mut self, known: &mut Known, store: &PictureStore, w: &Ways) {
+        let orphaned: Vec<String> = known
+            .decoding
+            .iter()
+            .filter(|key| {
+                self.now.as_ref().is_none_or(|n| n.key != **key) && !self.waiting.iter().any(|(k, _)| k == *key)
+            })
+            .cloned()
+            .collect();
+        for key in orphaned {
+            self.refuse(
+                key,
+                "The picture decoder stopped unexpectedly".to_owned(),
+                known,
+                store,
+                w,
+            );
+        }
+    }
+
     fn put(&mut self, owner: String, key: String, bytes: Vec<u8>, known: &mut Known, store: &PictureStore, w: &Ways) {
-        self.look.insert(owner.clone());
+        known.look.insert(owner.clone());
         // The one before is shown until this is ready; what was made of it so far is for nothing.
         self.forget(&key);
         known.owners.insert(key.clone(), owner);
         let waiting: usize = self.waiting.iter().map(|(_, b)| b.len()).sum();
         if bytes.len() > MAX_FILE {
-            return self.refuse(key, "The file is too large to show as a picture".to_owned(), store, w);
+            return self.refuse(
+                key,
+                "The file is too large to show as a picture".to_owned(),
+                known,
+                store,
+                w,
+            );
         }
         if waiting.saturating_add(bytes.len()) > MAX_WAITING {
-            return self.refuse(key, "Too many pictures at once".to_owned(), store, w);
+            return self.refuse(key, "Too many pictures at once".to_owned(), known, store, w);
         }
         log_err(w.rows.put(key.clone(), Picture(Outcome::Decoding)));
+        known.decoding.insert(key.clone());
         self.waiting.push_back((key, bytes));
     }
 
@@ -206,24 +261,30 @@ impl Desk {
 
     fn forget_all(&mut self, key: &str, known: &mut Known, store: &PictureStore, w: &Ways) {
         self.forget(key);
+        known.decoding.remove(key);
         if known.owners.remove(key).is_some() {
             // First what is known of it, so that nobody looks for pixels that are gone.
             log_err(w.rows.remove(key.to_owned()));
-            store.take(key);
-            self.tell.push_back(PictureChanged {
+            let store_c = store.clone();
+            let key_c = key.to_owned();
+            log_err(funga_stroma::at_commit(move || store_c.take(&key_c)));
+            known.tell.push(PictureChanged {
                 key: key.to_owned(),
                 size: None,
             });
         }
     }
 
-    fn refuse(&mut self, key: String, why: String, store: &PictureStore, w: &Ways) {
+    fn refuse(&mut self, key: String, why: String, known: &mut Known, store: &PictureStore, w: &Ways) {
+        known.decoding.remove(&key);
         log_err(w.rows.put(key.clone(), Picture(Outcome::Refused { why })));
-        store.take(&key);
-        self.tell.push_back(PictureChanged { key, size: None });
+        let store_c = store.clone();
+        let key_c = key.clone();
+        log_err(funga_stroma::at_commit(move || store_c.take(&key_c)));
+        known.tell.push(PictureChanged { key, size: None });
     }
 
-    fn step(&mut self, known: &Known, store: &PictureStore, w: &Ways) {
+    fn step(&mut self, known: &mut Known, store: &PictureStore, w: &Ways) {
         let begun = funga_stroma::now_ns();
         let mut now = match self.now.take() {
             Some(now) => now,
@@ -237,11 +298,12 @@ impl Desk {
                         decoding,
                         spent_ns: 0,
                     },
-                    Err(why) => return self.refuse(key, why, store, w),
+                    Err(why) => return self.refuse(key, why, known, store, w),
                 }
             }
         };
         if !known.owners.contains_key(&now.key) {
+            known.decoding.remove(&now.key);
             return;
         }
         match now.decoding.step(STEP) {
@@ -250,16 +312,29 @@ impl Desk {
                     .spent_ns
                     .saturating_add(funga_stroma::now_ns().saturating_sub(begun));
                 if now.spent_ns > LONGEST_NS {
-                    return self.refuse(now.key, "The picture takes too long to read".to_owned(), store, w);
+                    return self.refuse(
+                        now.key,
+                        "The picture takes too long to read".to_owned(),
+                        known,
+                        store,
+                        w,
+                    );
                 }
                 self.now = Some(now);
             }
             Ok(Some(pixels)) => {
                 let (width, height) = (pixels.width, pixels.height);
-                // The pixels are there before anybody hears of them.
-                if store.put(&now.key, pixels) {
+                // The pixels are there before anybody hears of them; restore prior pixels on rollback.
+                if let Some(prev) = store.put_staged(&now.key, pixels) {
+                    let store_rb = store.clone();
+                    let key_rb = now.key.clone();
+                    let guard = RollbackOnDrop {
+                        on_rollback: Some(move || store_rb.restore(&key_rb, prev)),
+                    };
+                    log_err(funga_stroma::at_commit(move || guard.disarm()));
+                    known.decoding.remove(&now.key);
                     log_err(w.rows.put(now.key.clone(), Picture(Outcome::Ready { width, height })));
-                    self.tell.push_back(PictureChanged {
+                    known.tell.push(PictureChanged {
                         key: now.key,
                         size: Some((width, height)),
                     });
@@ -267,35 +342,51 @@ impl Desk {
                     self.refuse(
                         now.key,
                         "There are too many pictures open to show this one".to_owned(),
+                        known,
                         store,
                         w,
                     );
                 }
             }
-            Err(why) => self.refuse(now.key, why, store, w),
+            Err(why) => self.refuse(now.key, why, known, store, w),
         }
     }
 
     /// Tell the host, and come back if something is left to do. At rest nothing runs.
-    fn go_on(&mut self, w: &Ways) {
-        while let Some(one) = self.tell.front() {
+    fn go_on(&mut self, known: &mut Known, w: &Ways) {
+        let mut sent = 0;
+        for one in &known.tell {
             match w.changed.try_send(one.clone()) {
                 Err(CallError::Full) => break,
-                sent => log_err(sent),
+                res => log_err(res),
             }
-            self.tell.pop_front();
+            sent += 1;
         }
-        while let Some(owner) = self.look.pop_first() {
+        known.tell.drain(..sent);
+        while let Some(owner) = known.look.pop_first() {
             match w.look.try_send(Look(owner.clone())) {
                 Err(CallError::Full) => {
-                    self.look.insert(owner);
+                    known.look.insert(owner);
                     break;
                 }
-                sent => log_err(sent),
+                res => log_err(res),
             }
         }
-        if self.now.is_some() || !self.waiting.is_empty() || !self.tell.is_empty() || !self.look.is_empty() {
+        if self.now.is_some()
+            || !self.waiting.is_empty()
+            || !known.decoding.is_empty()
+            || !known.tell.is_empty()
+            || !known.look.is_empty()
+        {
             log_err(funga_stroma::after(NEXT, Duration::from_millis(1), w.step, Step));
+            log_err(funga_stroma::after(
+                RECOVER,
+                Duration::from_millis(RECOVER_DELAY_MS),
+                w.step,
+                Step,
+            ));
+        } else {
+            let _ = funga_stroma::cancel_timer(RECOVER);
         }
     }
 }

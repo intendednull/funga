@@ -13,6 +13,7 @@ const ONE_ADDRESS: Duration = Duration::from_secs(5);
 
 /// The system's lookup keeps a thread for as long as it likes, also if nobody waits for it any more.
 const LOOKUPS: usize = 4;
+// outside the runtime: Armillaria owns this process-wide semaphore bounding blocking OS DNS lookup threads
 static ROOM: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(LOOKUPS)));
 
 /// Why there is no connection.

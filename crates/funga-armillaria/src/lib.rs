@@ -38,8 +38,7 @@ use funga_stroma::{
     Codec, Face, FamilyRead, FamilySlot, In, Key, Local, Message, Plugin, Read, Reply, Setup, SetupError, State, To,
     ToFamily,
 };
-use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -80,6 +79,7 @@ pub const CLOSE_GOING_AWAY: u16 = 1001;
 /// Transports may share one underlying `Arc<AtomicU64>` counter and/or assign distinct 2-bit
 /// ingress tags (`0..=3`) in the top two bits of the `u64` so ids from different front doors
 /// never collide.
+// outside the runtime: Armillaria owns this monotonic id counter shared across native I/O tasks
 #[derive(Clone)]
 pub struct ConnIdAllocator {
     counter: Arc<AtomicU64>,
@@ -595,22 +595,23 @@ impl ClientConfig {
     }
 }
 
-// Registry local state
+// Registry state and local handles
 
-/// Group-local bookkeeping ensuring `Opened` commits before `Ended` can decrement `open`.
+/// Authoritative set of open connections committed alongside [`TransportFacts`] so a handler
+/// crash or rollback cannot lose live connection ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "transport/LiveConns@1", key = Key)]
+struct LiveConns(BTreeSet<ConnId>);
+
+/// Non-data handles owned by the registry group (`Table` and optional client spawner).
 struct RegistryLocal {
     table: conn::Table,
-    live: Mutex<HashSet<ConnId>>,
     client_shared: Option<Arc<pump::Shared>>,
 }
 
 impl RegistryLocal {
     fn new(table: conn::Table, client_shared: Option<Arc<pump::Shared>>) -> Self {
-        Self {
-            table,
-            live: Mutex::new(HashSet::new()),
-            client_shared,
-        }
+        Self { table, client_shared }
     }
 }
 
@@ -715,11 +716,12 @@ fn build_transport(
             ..TransportFacts::default()
         },
     );
+    let live = s.private_state_with(key.child("live"), LiveConns::default());
     let conns = s.family_slot::<Connection>(key.child("connections"));
     let opened = s.private_message::<Opened>(key.clone());
     let ended = s.private_message::<Ended>(key.clone());
     let table_for_reg = table.clone();
-    s.group(facts)
+    s.group((facts, live))
         .local_with(move || RegistryLocal::new(table_for_reg.clone(), None))
         .on_with(opened, on_opened, conns)
         .on_with(ended, on_ended, conns);
@@ -859,8 +861,9 @@ fn build_ws_client(plugin: WsClient, table: conn::Table, key: Key, s: &mut Setup
         tasks: s.native_tasks(),
     });
 
+    let live = s.private_state_with(key.child("live"), LiveConns::default());
     let shared_for_reg = shared.clone();
-    s.group(facts)
+    s.group((facts, live))
         .local_with(move || RegistryLocal::new(table_for_reg.clone(), Some(shared_for_reg.clone())))
         .on_with(opened, on_opened, conns)
         .on_with(ended, on_ended, conns)
@@ -884,7 +887,12 @@ fn build_ws_client(plugin: WsClient, table: conn::Table, key: Key, s: &mut Setup
     })
 }
 
-fn on_connect(m: In<Connect>, _f: &TransportFacts, reg: Local<RegistryLocal>) -> Reply<Result<ConnId, String>> {
+fn on_connect(
+    m: In<Connect>,
+    _f: &TransportFacts,
+    _live: &LiveConns,
+    reg: Local<RegistryLocal>,
+) -> Reply<Result<ConnId, String>> {
     let Some(shared) = reg.client_shared.as_ref().map(Arc::clone) else {
         return Reply(Err("client connector state unavailable".into()));
     };
@@ -921,6 +929,7 @@ fn on_connect(m: In<Connect>, _f: &TransportFacts, reg: Local<RegistryLocal>) ->
 fn on_opened(
     m: In<Opened>,
     f: &mut TransportFacts,
+    live: &mut LiveConns,
     reg: Local<RegistryLocal>,
     conns: FamilySlot<Connection>,
 ) -> Result<(), funga_stroma::CallError> {
@@ -930,7 +939,7 @@ fn on_opened(
         return Ok(());
     }
     conns.put(conn, member)?;
-    reg.live.lock().insert(conn);
+    live.0.insert(conn);
     f.accepted = f.accepted.saturating_add(1);
     f.open = f.open.saturating_add(1);
     Ok(())
@@ -939,17 +948,16 @@ fn on_opened(
 fn on_ended(
     m: In<Ended>,
     f: &mut TransportFacts,
-    reg: Local<RegistryLocal>,
+    live: &mut LiveConns,
     conns: FamilySlot<Connection>,
 ) -> Result<(), funga_stroma::CallError> {
     let Ended { conn, why } = m.into_inner();
     if !matches!(why, EndReason::Handshake(_) | EndReason::HostNotFound(_)) {
-        if !reg.live.lock().contains(&conn) {
+        if !live.0.remove(&conn) {
             // `Opened` never committed for this id (e.g. cancelled mid-`opened.ask`).
             return Ok(());
         }
         conns.remove(conn)?;
-        reg.live.lock().remove(&conn);
         f.open = f.open.saturating_sub(1);
     }
     let count = match why {
