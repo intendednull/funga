@@ -8,6 +8,8 @@ use crate::clipboard::SystemClipboard;
 use crate::component::{Component, ThemePlugin, Ui};
 use crate::font::{FontBundle, FontMeasurer};
 use crate::host::{ActionRegistry, MycenaConfig, MycenaPlugin, WindowCmd};
+use crate::input_queue::InputInbox;
+use crate::proto::InputEvent;
 use crate::system_fonts::load_system_fonts;
 use crate::theme::{EmbeddedSlotChrome, ForeignLinkStrings, Theme, ViewportBreakpoints};
 use crate::view::Px;
@@ -162,7 +164,7 @@ impl WindowBuilder {
         let pictures = cfg.pictures.clone();
 
         let rt = Runtime::builder().build();
-        let setup_res: Result<crate::host::MycenaFace, SetupError> = (|| {
+        let setup_res: Result<(crate::host::MycenaFace, InputInbox), SetupError> = (|| {
             let (_ui_h, face) = rt.add(MycenaPlugin::new(cfg), "mycena")?;
             let (_th_h, theme_read) = rt.add(
                 ThemePlugin {
@@ -172,10 +174,11 @@ impl WindowBuilder {
                 },
                 "mycena-theme",
             )?;
-            let (_wc_h, window_cmd) = rt.add(
+            let (_wc_h, (window_cmd, input_inbox)) = rt.add(
                 WindowCmdPlugin {
                     bridge: Arc::clone(&bridge),
                     actions: actions.clone(),
+                    raw_input: face.raw_input,
                 },
                 "mycena-window-cmd",
             )?;
@@ -190,11 +193,11 @@ impl WindowBuilder {
                 },
                 "mycena-root",
             )?;
-            Ok(face)
+            Ok((face, input_inbox))
         })();
 
-        let face = match setup_res {
-            Ok(f) => f,
+        let (face, input_inbox) = match setup_res {
+            Ok(pair) => pair,
             Err(err) => {
                 shutdown_runtime(rt, clipboard.as_deref(), self.shutdown_timeout);
                 return Err(WindowError::Setup(err));
@@ -211,12 +214,11 @@ impl WindowBuilder {
         };
 
         let display_list = face.display_list;
-        let raw_input = Arc::new(face.raw_input);
 
         let loop_res = run_window_loop(
             win_cfg,
             display_list,
-            raw_input,
+            input_inbox,
             fonts,
             bridge,
             pictures,
@@ -287,10 +289,11 @@ struct BridgeLocal(Arc<FrameBridge>);
 struct WindowCmdPlugin {
     bridge: Arc<FrameBridge>,
     actions: crate::host::ActionRegistryHandle,
+    raw_input: To<InputEvent>,
 }
 
 impl funga_stroma::Plugin for WindowCmdPlugin {
-    type Face = To<WindowCmd>;
+    type Face = (To<WindowCmd>, InputInbox);
 
     fn build(self, _key: funga_stroma::Key, s: &mut funga_stroma::Setup) -> Result<Self::Face, SetupError> {
         let state = s.private_state_with((), WindowCmdBridgeState);
@@ -313,7 +316,14 @@ impl funga_stroma::Plugin for WindowCmdPlugin {
                 },
             )
             .finish();
-        Ok(cmd)
+        let inbox = InputInbox::connect(self.raw_input, &s.native_tasks()).map_err(|e| {
+            SetupError::new(
+                "mycena-window-cmd",
+                format!("failed to start window input task: {e}"),
+                "ensure the runtime has native workers enabled",
+            )
+        })?;
+        Ok((cmd, inbox))
     }
 }
 

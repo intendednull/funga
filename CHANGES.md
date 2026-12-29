@@ -1,3 +1,9 @@
+# Unreleased
+
+- `funga-mycena`: `SystemClipboard` keeps at most one waiting copy per clipboard (newest replaces older unstarted copies while keeping copy/paste order), bounds pending pastes, drops cancelled/timed-out paste callbacks at once, and answers refused or closed pastes as unavailable without inserting old text.
+- `funga-mycena`: window input uses `InputInbox` and a Stroma native task calling `To::send` instead of 4 ms polling, keeping order and bounds across backpressure, rival senders, and close.
+- Breaking (0.2.0): `InputWay` and `InputQueue::give` are removed; pass `InputInbox::connect(face.raw_input, &s.native_tasks())` or `InputInbox::on_runtime(face.raw_input, &rt)` to `run_window_loop` (custom key filters can wrap a `To<InputEvent>` actor with `declines_on`). `MycenaWindowEvent` is now `#[non_exhaustive]`.
+
 # 0.1.2
 
 - A kill racing a module restart, swap or reclaim can no longer leave the module stuck in `Restarting`, count the same kill twice or let a killed turn publish its results.

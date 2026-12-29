@@ -163,7 +163,7 @@ fn main() -> Result<(), funga_mycena::testing::TestError> {
 - **`window`** (enables `painter`): `funga_mycena::window("Title").run(Root)` with automatic system sans-serif,
   monospace, script-fallback, and colour-emoji font discovery (`.fonts(...)` overrides), system light/dark theme
   tracking on macOS and Windows (Linux defaults to dark unless `.theme(...)` is set), clean runtime shutdown via
-  `end_watch`, and the lower-level `run_window_loop`, `FrameBridge`, and `SystemClipboard`.
+  `end_watch`, and the lower-level `run_window_loop`, `InputInbox`, `FrameBridge`, and `SystemClipboard`.
 - **`internals`**: exposes lower-level `verify`, `field`, `raster_effects`, and selection helpers for integration
   tests and parity harnesses.
 - **`browser/`**: HTML5 `<canvas>` renderer (`mycena-canvas.js`), overlaid DOM input (`dom-input.js`), and host page

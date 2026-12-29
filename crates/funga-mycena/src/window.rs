@@ -1,10 +1,10 @@
 //! OS window event loop (`winit 0.30` + `softbuffer 0.4`) driven strictly by public `funga-stroma` handles
 //! and [`EventLoopProxy`] frame wakeups (zero `funga-stroma-core`, zero polling).
 
-use crate::clipboard::{Held, Said, SystemClipboard, Which};
+use crate::clipboard::{Held, PendingGet, RequestRefused, Said, SystemClipboard, Which};
 use crate::font::{FontBundle, FontError};
 use crate::host::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
-use crate::input_queue::{InputQueue, InputWay};
+use crate::input_queue::InputInbox;
 use crate::proto::{ColorScheme, CursorShape, DisplayList, InputEvent, InputEventKind, Rect};
 use crate::raster::{CpuRasterizer, RasterError, RasterImage};
 use funga_stroma::{Read, SetupError};
@@ -22,8 +22,6 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Theme, Window, WindowId};
 
 const WHEEL_LINE_PX: f32 = 40.0;
-/// Input the host had no room for is offered again after this time.
-const INPUT_RETRY: Duration = Duration::from_millis(4);
 /// Whoever holds the clipboard has this long to say what is in it.
 const CLIPBOARD_WAIT: Duration = Duration::from_secs(1);
 /// And this long, if there is no text, for a picture: a browser makes the file of a large one only when it is asked for it.
@@ -31,6 +29,7 @@ const PICTURE_WAIT: Duration = Duration::from_secs(6);
 
 /// User wakeup event delivered to `winit` whenever `MycenaPlugin` produces a new [`DisplayList`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MycenaWindowEvent {
     FrameReady,
     /// What the clipboard holds, for the question of this number. `None`: there is no clipboard.
@@ -235,8 +234,8 @@ impl FrameBridge {
 struct WindowApp {
     config: WindowConfig,
     display_list: Read<DisplayList>,
-    input: Arc<dyn InputWay>,
-    unsent: InputQueue,
+    input: InputInbox,
+    host_stopped_logged: bool,
     clipboard: Option<Arc<SystemClipboard>>,
     asked: Option<Asked>,
     questions: u64,
@@ -346,6 +345,7 @@ struct Asked {
     until: Instant,
     by: InputEventKind,
     held: Vec<InputEventKind>,
+    pending: PendingGet,
 }
 
 /// Which clipboard this pastes from.
@@ -365,7 +365,7 @@ fn pastes_from(kind: &InputEventKind) -> Option<Which> {
 }
 
 /// What the host gets when `by` pastes and the clipboard has answered.
-fn with_clipboard(by: InputEventKind, answer: Option<Held>) -> Vec<InputEventKind> {
+pub(crate) fn with_clipboard(by: InputEventKind, answer: Option<Held>) -> Vec<InputEventKind> {
     // Without a clipboard the host's own does.
     let Some(Held { text, picture }) = answer else {
         return vec![by];
@@ -427,14 +427,29 @@ impl WindowApp {
         if let (Some(which), Some(clipboard), Some(proxy)) = (pastes_from(&kind), &self.clipboard, proxy) {
             self.questions = self.questions.wrapping_add(1);
             let number = self.questions;
+            let until = Instant::now() + CLIPBOARD_WAIT;
+            let pending = match clipboard.request_for(which, until, move |said| {
+                drop(proxy.send_event(MycenaWindowEvent::Clipboard(number, said)))
+            }) {
+                Ok(pending) => pending,
+                Err(why) => {
+                    let msg = match why {
+                        RequestRefused::Busy => "mycena: nothing is pasted, the clipboard is busy",
+                        RequestRefused::Closed => "mycena: nothing is pasted, the clipboard is closed",
+                    };
+                    funga_stroma::log(msg);
+                    for ev in with_clipboard(kind, Some(Held::default())) {
+                        self.send_now(ev);
+                    }
+                    return;
+                }
+            };
             self.asked = Some(Asked {
                 number,
-                until: Instant::now() + CLIPBOARD_WAIT,
+                until,
                 by: kind,
                 held: Vec::new(),
-            });
-            clipboard.get(which, move |said| {
-                drop(proxy.send_event(MycenaWindowEvent::Clipboard(number, said)))
+                pending,
             });
             return;
         }
@@ -446,6 +461,7 @@ impl WindowApp {
         let Some(asked) = self.asked.take_if(|a| a.number == number) else {
             return;
         };
+        drop(asked.pending);
         for kind in with_clipboard(asked.by, answer) {
             self.send_now(kind);
         }
@@ -457,13 +473,10 @@ impl WindowApp {
 
     fn send_now(&mut self, kind: InputEventKind) {
         let ev = self.next_input_event(kind);
-        self.unsent.push(ev);
-        self.give_input();
-    }
-
-    /// Returns whether the host has to be offered more later.
-    fn give_input(&mut self) -> bool {
-        self.unsent.give(|| self.input.has_room(), |ev| self.input.give(ev))
+        if !self.input.push(ev) && self.input.is_closed() && !self.host_stopped_logged {
+            self.host_stopped_logged = true;
+            funga_stroma::log("mycena: window input dropped because the host stopped accepting input");
+        }
     }
 
     fn send_resize_if_changed(&mut self, width: f32, height: f32, scale_factor: f32) {
@@ -705,8 +718,7 @@ impl ApplicationHandler<MycenaWindowEvent> for WindowApp {
             funga_stroma::log("mycena: nothing is pasted, the program that holds the clipboard does not answer");
             self.clipboard_says(number, Some(Held::default()));
         }
-        let retry = self.give_input().then(|| now + INPUT_RETRY);
-        let next = retry.into_iter().chain(self.asked.as_ref().map(|a| a.until)).min();
+        let next = self.asked.as_ref().map(|a| a.until);
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -1122,7 +1134,7 @@ fn check_x11_keyboard() -> Result<(), WindowError> {
 pub fn run_window_loop(
     config: WindowConfig,
     display_list: Read<DisplayList>,
-    input: Arc<dyn InputWay>,
+    input: InputInbox,
     fonts: FontBundle,
     bridge: Arc<FrameBridge>,
     pictures: crate::pictures::PictureStore,
@@ -1140,7 +1152,7 @@ pub fn run_window_loop(
         config,
         display_list,
         input,
-        unsent: InputQueue::default(),
+        host_stopped_logged: false,
         clipboard,
         asked: None,
         questions: 0,

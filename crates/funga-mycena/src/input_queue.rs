@@ -1,9 +1,17 @@
-//! Input that waits outside for the host. An event loop of the system cannot wait and gives each event
-//! once, so what the host has no room for is kept here, in order. Only what the next event of its kind
-//! makes needless is folded: moves, wheel steps, sizes.
+//! Bounded, folding handoff for input events from an OS window loop to a Stroma host.
+//!
+//! A system event loop cannot block and hands each event once. [`InputInbox`] buffers what the
+//! host has no room for in FIFO order—folding only consecutive moves, wheel steps, and resizes—and
+//! lets one Stroma native task deliver events through [`funga_stroma::To::send`], waking directly
+//! when the mailbox has room or closes, with no polling.
 
 use crate::proto::{InputEvent, InputEventKind};
+use funga_stroma::{CallError, NativeTasks, Runtime, To};
+use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Poll, Waker};
 
 /// Far more than anyone types while the host is held up; beyond it the host is not coming back.
 pub(crate) const MAX_WAITING_INPUTS: usize = 65_536;
@@ -11,46 +19,96 @@ pub(crate) const MAX_WAITING_INPUTS: usize = 65_536;
 /// picture plus ordinary keyboard/pointer events without growing without bound).
 pub(crate) const MAX_WAITING_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Where a window's input goes: to the host, or first to an app that looks at the keys.
-pub trait InputWay: Send + Sync {
-    fn has_room(&self) -> bool;
-    /// Never waits: the window draws meanwhile.
-    fn give(&self, event: InputEvent);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueBounds {
+    pub(crate) max_inputs: usize,
+    pub(crate) max_bytes: usize,
 }
 
-impl InputWay for funga_stroma::To<InputEvent> {
-    fn has_room(&self) -> bool {
-        funga_stroma::To::has_room(*self)
-    }
-
-    fn give(&self, event: InputEvent) {
-        if let Err(e) = self.try_send(event) {
-            funga_stroma::log(&format!("mycena: an input event was lost: {e}"));
+impl Default for QueueBounds {
+    fn default() -> Self {
+        Self {
+            max_inputs: MAX_WAITING_INPUTS,
+            max_bytes: MAX_WAITING_INPUT_BYTES,
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug)]
+struct InFlight {
+    bytes: usize,
+    is_picture: bool,
+}
+
+/// Bounded FIFO queue for window input that folds consecutive moves, wheel steps, and resizes.
+///
+/// Tracks the single event currently in flight in [`Self::take_next`] so count, byte, and
+/// single-picture budgets hold strictly across backpressure and refusals.
 pub struct InputQueue {
     waiting: VecDeque<InputEvent>,
     waiting_bytes: usize,
     waiting_pictures: usize,
+    in_flight: Option<InFlight>,
+    bounds: QueueBounds,
     /// Events that found even this queue full.
     pub refused: u64,
 }
 
+impl Default for InputQueue {
+    fn default() -> Self {
+        Self::with_bounds(QueueBounds::default())
+    }
+}
+
 impl InputQueue {
-    pub fn push(&mut self, event: InputEvent) {
+    pub(crate) fn with_bounds(bounds: QueueBounds) -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            waiting_bytes: 0,
+            waiting_pictures: 0,
+            in_flight: None,
+            bounds,
+            refused: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.in_flight.is_none()
+    }
+
+    /// Total events retained here, including the one currently being offered to the host.
+    pub fn total_count(&self) -> usize {
+        self.waiting.len().saturating_add(usize::from(self.in_flight.is_some()))
+    }
+
+    /// Total estimated bytes retained here, including the event currently in flight.
+    pub fn total_bytes(&self) -> usize {
+        self.waiting_bytes.saturating_add(self.in_flight.map_or(0, |f| f.bytes))
+    }
+
+    /// Total pasted pictures retained here, including one currently in flight.
+    pub fn total_pictures(&self) -> usize {
+        self.waiting_pictures
+            .saturating_add(usize::from(self.in_flight.is_some_and(|f| f.is_picture)))
+    }
+
+    /// Queue `event`, folding into the tail when safe. Returns `false` if refused at capacity.
+    pub fn push(&mut self, event: InputEvent) -> bool {
         if let Some(last) = self.waiting.back_mut()
             && fold(last, &event)
         {
-            return;
+            return true;
         }
         let is_picture = matches!(event.kind, InputEventKind::PasteImage { .. });
         let size = event_bytes(&event);
-        let over_count = self.waiting.len() >= MAX_WAITING_INPUTS;
-        let over_bytes = !self.waiting.is_empty() && self.waiting_bytes.saturating_add(size) > MAX_WAITING_INPUT_BYTES;
-        let over_pictures = is_picture && self.waiting_pictures >= 1;
+        let total_count = self.total_count();
+        let over_count = total_count >= self.bounds.max_inputs;
+        let over_bytes = total_count > 0 && self.total_bytes().saturating_add(size) > self.bounds.max_bytes;
+        let over_pictures = is_picture && self.total_pictures() >= 1;
         if over_count || over_bytes || over_pictures {
             self.refused = self.refused.saturating_add(1);
             if self.refused.is_power_of_two() {
@@ -59,29 +117,273 @@ impl InputQueue {
                     self.refused
                 ));
             }
-            return;
+            return false;
         }
         self.waiting_bytes = self.waiting_bytes.saturating_add(size);
         if is_picture {
             self.waiting_pictures = self.waiting_pictures.saturating_add(1);
         }
         self.waiting.push_back(event);
+        true
     }
 
-    /// Hand on as much as there is `room` for. Returns whether something is left.
-    pub fn give(&mut self, room: impl Fn() -> bool, mut take: impl FnMut(InputEvent)) -> bool {
-        while room() {
-            let Some(event) = self.waiting.pop_front() else {
-                return false;
-            };
-            self.waiting_bytes = self.waiting_bytes.saturating_sub(event_bytes(&event));
-            if matches!(event.kind, InputEventKind::PasteImage { .. }) {
-                self.waiting_pictures = self.waiting_pictures.saturating_sub(1);
+    /// Take the oldest waiting event to deliver next, keeping its count, bytes, and picture slot
+    /// charged until [`Self::complete_in_flight`] or [`Self::restore_in_flight`] is called.
+    pub fn take_next(&mut self) -> Option<InputEvent> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let event = self.waiting.pop_front()?;
+        let bytes = event_bytes(&event);
+        let is_picture = matches!(event.kind, InputEventKind::PasteImage { .. });
+        self.waiting_bytes = self.waiting_bytes.saturating_sub(bytes);
+        if is_picture {
+            self.waiting_pictures = self.waiting_pictures.saturating_sub(1);
+        }
+        self.in_flight = Some(InFlight { bytes, is_picture });
+        Some(event)
+    }
+
+    /// Release the in-flight reservation after the host accepted or permanently rejected the event.
+    pub fn complete_in_flight(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// Return a temporarily refused in-flight event to the front of the queue without changing
+    /// order or retained byte/count/picture totals.
+    pub fn restore_in_flight(&mut self, event: InputEvent) {
+        let bytes = event_bytes(&event);
+        let is_picture = matches!(event.kind, InputEventKind::PasteImage { .. });
+        self.in_flight = None;
+        self.waiting_bytes = self.waiting_bytes.saturating_add(bytes);
+        if is_picture {
+            self.waiting_pictures = self.waiting_pictures.saturating_add(1);
+        }
+        self.waiting.push_front(event);
+    }
+
+    /// Offer waiting events in order while `offer` accepts them (`Ok(())`). On `Err(event)`, puts
+    /// `event` back at the front with bounds intact and returns `true`.
+    pub fn drain_offer(&mut self, mut offer: impl FnMut(InputEvent) -> Result<(), InputEvent>) -> bool {
+        while let Some(event) = self.take_next() {
+            match offer(event) {
+                Ok(()) => self.complete_in_flight(),
+                Err(back) => {
+                    self.restore_in_flight(back);
+                    return true;
+                }
             }
-            take(event);
         }
         !self.waiting.is_empty()
     }
+
+    /// Drop all queued waiting events and reset their byte and picture counters.
+    pub fn clear_waiting(&mut self) {
+        self.waiting.clear();
+        self.waiting_bytes = 0;
+        self.waiting_pictures = 0;
+    }
+}
+
+struct InboxState {
+    queue: InputQueue,
+    sender_closed: bool,
+    receiver_closed: bool,
+    /// Wakes the forwarder task while idle waiting for the next pushed event.
+    next_waker: Option<Waker>,
+    /// Wakes the forwarder task if the window closes while `To::send` is parked on a full mailbox.
+    close_waker: Option<Waker>,
+}
+
+struct InboxInner {
+    // outside the runtime: the OS window's event loop thread hands input events to the Stroma forwarder task
+    state: Mutex<InboxState>,
+}
+
+impl InboxInner {
+    fn new(bounds: QueueBounds) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(InboxState {
+                queue: InputQueue::with_bounds(bounds),
+                sender_closed: false,
+                receiver_closed: false,
+                next_waker: None,
+                close_waker: None,
+            }),
+        })
+    }
+}
+
+/// Nonblocking handoff from a window's OS event loop thread to a Stroma [`To<InputEvent>`].
+///
+/// One Stroma native task drains events in FIFO order via [`To::send`], sleeping directly on the
+/// target mailbox when backed up and waking when room opens or the target closes—with no polling
+/// and no event loss to competing senders. Dropping `InputInbox` cancels any pending wait and
+/// stops the forwarding task.
+pub struct InputInbox {
+    inner: Arc<InboxInner>,
+}
+
+impl InputInbox {
+    /// Start a plugin-owned native forwarding task delivering pushed events to `to`.
+    pub fn connect(to: To<InputEvent>, tasks: &NativeTasks) -> Result<Self, CallError> {
+        Self::connect_with_bounds(to, tasks, QueueBounds::default())
+    }
+
+    /// Start a runtime-owned background forwarding task delivering pushed events to `to`.
+    pub fn on_runtime(to: To<InputEvent>, rt: &Runtime) -> Self {
+        Self::on_runtime_with_bounds(to, rt, QueueBounds::default())
+    }
+
+    pub(crate) fn connect_with_bounds(
+        to: To<InputEvent>,
+        tasks: &NativeTasks,
+        bounds: QueueBounds,
+    ) -> Result<Self, CallError> {
+        let inner = InboxInner::new(bounds);
+        tasks.spawn("mycena-window-input", forward_loop(Arc::clone(&inner), to))?;
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn on_runtime_with_bounds(to: To<InputEvent>, rt: &Runtime, bounds: QueueBounds) -> Self {
+        let inner = InboxInner::new(bounds);
+        rt.spawn_background("mycena-window-input", forward_loop(Arc::clone(&inner), to));
+        Self { inner }
+    }
+
+    /// Enqueue `event` without blocking. Returns `false` if the inbox is closed or at capacity.
+    pub fn push(&self, event: InputEvent) -> bool {
+        let (accepted, waker) = {
+            let mut st = self.inner.state.lock();
+            if st.sender_closed || st.receiver_closed {
+                return false;
+            }
+            let accepted = st.queue.push(event);
+            let waker = if accepted { st.next_waker.take() } else { None };
+            (accepted, waker)
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+        accepted
+    }
+
+    /// Returns `true` once the receiver has stopped accepting input or this inbox has closed.
+    pub fn is_closed(&self) -> bool {
+        let st = self.inner.state.lock();
+        st.sender_closed || st.receiver_closed
+    }
+
+    /// Number of events refused because the bounded queue was full.
+    pub fn refused(&self) -> u64 {
+        self.inner.state.lock().queue.refused
+    }
+}
+
+impl Drop for InputInbox {
+    fn drop(&mut self) {
+        let (next_waker, close_waker) = {
+            let mut st = self.inner.state.lock();
+            st.sender_closed = true;
+            st.queue.clear_waiting();
+            (st.next_waker.take(), st.close_waker.take())
+        };
+        if let Some(w) = next_waker {
+            w.wake();
+        }
+        if let Some(w) = close_waker {
+            w.wake();
+        }
+    }
+}
+
+struct TaskGuard(Arc<InboxInner>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock();
+        st.receiver_closed = true;
+        st.queue.complete_in_flight();
+        st.queue.clear_waiting();
+        st.next_waker = None;
+        st.close_waker = None;
+    }
+}
+
+async fn forward_loop(inner: Arc<InboxInner>, to: To<InputEvent>) {
+    let _guard = TaskGuard(Arc::clone(&inner));
+    let mut too_large_logged: u64 = 0;
+
+    while let Some(event) = next_event(&inner).await {
+        match send_until_sender_closed(&inner, to.send(event)).await {
+            None => break,
+            Some(Ok(())) => {
+                inner.state.lock().queue.complete_in_flight();
+            }
+            Some(Err(CallError::TooLarge { size, limit })) => {
+                inner.state.lock().queue.complete_in_flight();
+                too_large_logged = too_large_logged.saturating_add(1);
+                if too_large_logged.is_power_of_two() {
+                    funga_stroma::log(&format!(
+                        "mycena: an input event ({size} bytes) exceeded the receiver limit ({limit} bytes) and was skipped"
+                    ));
+                }
+            }
+            Some(Err(why)) => {
+                funga_stroma::log(&format!("mycena: the host stopped accepting input: {why}"));
+                break;
+            }
+        }
+    }
+}
+
+fn next_event(inner: &Arc<InboxInner>) -> impl Future<Output = Option<InputEvent>> + '_ {
+    std::future::poll_fn(|cx| {
+        let mut st = inner.state.lock();
+        if st.sender_closed || st.receiver_closed {
+            st.next_waker = None;
+            return Poll::Ready(None);
+        }
+        if let Some(ev) = st.queue.take_next() {
+            st.next_waker = None;
+            return Poll::Ready(Some(ev));
+        }
+        st.next_waker = Some(cx.waker().clone());
+        Poll::Pending
+    })
+}
+
+async fn send_until_sender_closed<F: Future<Output = Result<(), CallError>>>(
+    inner: &Arc<InboxInner>,
+    send: F,
+) -> Option<Result<(), CallError>> {
+    let mut send = std::pin::pin!(send);
+    std::future::poll_fn(|cx| {
+        {
+            let mut st = inner.state.lock();
+            if st.sender_closed {
+                st.close_waker = None;
+                return Poll::Ready(None);
+            }
+            st.close_waker = Some(cx.waker().clone());
+        }
+        match send.as_mut().poll(cx) {
+            Poll::Ready(res) => {
+                inner.state.lock().close_waker = None;
+                Poll::Ready(Some(res))
+            }
+            Poll::Pending => {
+                let mut st = inner.state.lock();
+                if st.sender_closed {
+                    st.close_waker = None;
+                    return Poll::Ready(None);
+                }
+                st.close_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 fn event_bytes(event: &InputEvent) -> usize {
@@ -124,8 +426,12 @@ fn fold(last: &mut InputEvent, next: &InputEvent) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use funga_stroma::{In, Key, Plugin, Queue, Setup, SetupError};
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
 
     fn move_to(x: f32) -> InputEventKind {
         InputEventKind::PointerMove { x, y: 0.0 }
@@ -140,6 +446,130 @@ mod tests {
     }
     fn text(t: &str) -> InputEventKind {
         InputEventKind::TextInsert { text: t.to_owned() }
+    }
+    fn key(k: &str) -> InputEventKind {
+        InputEventKind::KeyDown {
+            key: k.to_owned(),
+            modifiers: 0,
+            repeat: false,
+        }
+    }
+    fn make_ev(seq: u64, kind: InputEventKind) -> InputEvent {
+        InputEvent { seq, ts_ns: 0, kind }
+    }
+    fn make_pic(seq: u64, len: usize) -> InputEvent {
+        InputEvent {
+            seq,
+            ts_ns: 0,
+            kind: InputEventKind::PasteImage {
+                target_id: None,
+                mime: "image/png".to_owned(),
+                bytes: crate::proto::BoundedList::try_new(vec![1; len]).unwrap(),
+                width: 1,
+                height: 1,
+            },
+        }
+    }
+
+    struct GateState {
+        blocked: bool,
+        in_gate: bool,
+        received: Vec<InputEventKind>,
+        freed_at: Option<Instant>,
+        key_at: Option<Instant>,
+    }
+
+    #[derive(Clone)]
+    struct GateControl {
+        shared: Arc<(StdMutex<GateState>, Condvar)>,
+    }
+
+    impl GateControl {
+        fn new(blocked: bool) -> Self {
+            Self {
+                shared: Arc::new((
+                    StdMutex::new(GateState {
+                        blocked,
+                        in_gate: false,
+                        received: Vec::new(),
+                        freed_at: None,
+                        key_at: None,
+                    }),
+                    Condvar::new(),
+                )),
+            }
+        }
+
+        fn wait_in_gate(&self) {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            while !st.in_gate {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.blocked = false;
+            cv.notify_all();
+        }
+
+        fn wait_for_count(&self, count: usize) -> Vec<InputEventKind> {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while st.received.len() < count {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for {count} events, got {:?}",
+                    st.received
+                );
+                let (next, _) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+            }
+            st.received.clone()
+        }
+    }
+
+    struct GatedReceiver {
+        queue: Queue,
+        ctrl: GateControl,
+    }
+
+    impl Plugin for GatedReceiver {
+        type Face = To<InputEvent>;
+
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let to = s.message_with::<InputEvent>((), self.queue);
+            let shared = Arc::clone(&self.ctrl.shared);
+            s.actor(
+                move |m: In<InputEvent>| {
+                    let ev = m.into_inner();
+                    let (lock, cv) = &*shared;
+                    if matches!(ev.kind, InputEventKind::FocusGained) {
+                        let mut st = lock.lock().unwrap();
+                        st.in_gate = true;
+                        cv.notify_all();
+                        while st.blocked {
+                            st = cv.wait(st).unwrap();
+                        }
+                        st.in_gate = false;
+                        st.freed_at = Some(Instant::now());
+                        return;
+                    }
+                    let mut st = lock.lock().unwrap();
+                    if matches!(ev.kind, InputEventKind::KeyDown { .. }) && st.key_at.is_none() {
+                        st.key_at = Some(Instant::now());
+                    }
+                    st.received.push(ev.kind);
+                    cv.notify_all();
+                },
+                to,
+            );
+            Ok(to)
+        }
     }
 
     #[test]
@@ -156,13 +586,26 @@ mod tests {
             move_to(3.0),
         ];
         for (seq, kind) in (0..).zip(all) {
-            q.push(InputEvent { seq, ts_ns: 0, kind });
+            assert!(q.push(make_ev(seq, kind)));
         }
         let mut got = Vec::new();
-        assert!(q.give(|| false, |e| got.push(e.kind)));
-        let left = std::cell::Cell::new(3);
-        assert!(q.give(|| left.replace(left.get() - 1) > 0, |e| got.push(e.kind)));
-        assert!(!q.give(|| true, |e| got.push(e.kind)));
+        // Immediate refusal restores the front event without losing it or changing accounting.
+        let bytes_before = q.total_bytes();
+        assert!(q.drain_offer(Err));
+        assert_eq!(q.total_bytes(), bytes_before);
+        let mut left = 3usize;
+        assert!(q.drain_offer(|e| {
+            if left == 0 {
+                return Err(e);
+            }
+            left -= 1;
+            got.push(e.kind);
+            Ok(())
+        }));
+        assert!(!q.drain_offer(|e| {
+            got.push(e.kind);
+            Ok(())
+        }));
         assert_eq!(
             got,
             [text("a"), move_to(2.0), text("b"), text("b"), wheel(7.0), move_to(3.0)]
@@ -170,39 +613,362 @@ mod tests {
     }
 
     #[test]
-    fn byte_limit_and_single_waiting_picture_bound_stalled_queue() {
+    fn byte_limit_and_single_waiting_picture_bound_stalled_queue_including_in_flight() {
         let mut q = InputQueue::default();
-        let make_pic = |seq: u64, len: usize| InputEvent {
-            seq,
-            ts_ns: 0,
-            kind: InputEventKind::PasteImage {
-                target_id: None,
-                mime: "image/png".to_owned(),
-                bytes: crate::proto::BoundedList::try_new(vec![1; len]).unwrap(),
-                width: 1,
-                height: 1,
-            },
-        };
-        // First picture is queued; second waiting picture is refused while the first is still queued.
-        q.push(make_pic(1, 1024));
-        q.push(make_pic(2, 1024));
+        // First picture is queued; second waiting picture is refused while the first is queued.
+        assert!(q.push(make_pic(1, 1024)));
+        assert!(!q.push(make_pic(2, 1024)));
         assert_eq!(q.refused, 1);
+
+        // Even while the first picture is in flight (popped for sending), a second picture is
+        // still refused and total_bytes stays exact.
+        let pic = q.take_next().unwrap();
+        let expected_bytes = event_bytes(&pic);
+        assert_eq!(q.total_count(), 1);
+        assert_eq!(q.total_bytes(), expected_bytes);
+        assert_eq!(q.total_pictures(), 1);
+        assert!(!q.push(make_pic(3, 1024)));
+        assert_eq!(q.refused, 2);
+
+        // Restoring the refused picture keeps totals exact.
+        q.restore_in_flight(pic);
+        assert_eq!(q.total_count(), 1);
+        assert_eq!(q.total_bytes(), expected_bytes);
+        assert_eq!(q.total_pictures(), 1);
 
         // Drain the first picture; a new picture is accepted again.
         let mut drained = 0usize;
-        assert!(!q.give(|| true, |_| drained += 1));
+        assert!(!q.drain_offer(|_| {
+            drained += 1;
+            Ok(())
+        }));
         assert_eq!(drained, 1);
+        assert_eq!(q.total_bytes(), 0);
+        assert_eq!(q.total_pictures(), 0);
 
         // Fill near the 64 MiB byte cap with text pastes; once past MAX_WAITING_INPUT_BYTES, events are refused.
         let chunk = "x".repeat(1024 * 1024);
         for seq in 0..80 {
-            q.push(InputEvent {
-                seq,
-                ts_ns: 0,
-                kind: InputEventKind::Paste { text: chunk.clone() },
-            });
+            q.push(make_ev(seq, InputEventKind::Paste { text: chunk.clone() }));
         }
-        assert!(q.refused > 1, "events past 64 MiB byte budget must be refused");
-        assert!(q.waiting_bytes <= MAX_WAITING_INPUT_BYTES);
+        assert!(q.refused > 2, "events past 64 MiB byte budget must be refused");
+        assert!(q.total_bytes() <= MAX_WAITING_INPUT_BYTES);
+    }
+
+    #[test]
+    fn rival_sender_taking_last_place_never_loses_window_input() {
+        let ctrl = GateControl::new(true);
+        let rt = Runtime::builder().native_workers(2).build();
+        let (_h, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue {
+                        places: 1,
+                        bytes: 65_536,
+                    },
+                    ctrl: ctrl.clone(),
+                },
+                "recv",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime(to, &rt);
+
+        // Block the receiver handler, then let a rival sender take the 1-place mailbox.
+        to.try_send(make_ev(1, InputEventKind::FocusGained)).unwrap();
+        ctrl.wait_in_gate();
+        to.try_send(make_ev(2, text("rival-1"))).unwrap();
+
+        // Push window keys while full.
+        assert!(inbox.push(make_ev(3, key("a"))));
+        assert!(inbox.push(make_ev(4, key("b"))));
+        assert!(inbox.push(make_ev(5, key("c"))));
+
+        // Unblock receiver while a rival sender concurrently competes for the 1-place slot.
+        let rival_to = to;
+        let rival = std::thread::spawn(move || {
+            let mut sent = 0u64;
+            for i in 0..50u64 {
+                if rival_to.try_send(make_ev(100 + i, text("rival"))).is_ok() {
+                    sent += 1;
+                }
+                std::thread::yield_now();
+            }
+            sent
+        });
+        ctrl.release();
+        let rival_sent = rival.join().unwrap();
+
+        // Every window key must arrive in exact relative order despite rival competition.
+        let got = ctrl.wait_for_count(1 + 3 + rival_sent as usize);
+        let keys: Vec<&str> = got
+            .iter()
+            .filter_map(|k| match k {
+                InputEventKind::KeyDown { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, ["a", "b", "c"]);
+        drop(inbox);
+    }
+
+    #[test]
+    fn closing_receiver_while_full_wakes_task_and_frees_queue() {
+        let ctrl = GateControl::new(true);
+        let rt = Runtime::builder().native_workers(2).build();
+        let (handle, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue {
+                        places: 1,
+                        bytes: 65_536,
+                    },
+                    ctrl: ctrl.clone(),
+                },
+                "recv",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime(to, &rt);
+
+        to.try_send(make_ev(1, InputEventKind::FocusGained)).unwrap();
+        ctrl.wait_in_gate();
+        to.try_send(make_ev(2, text("filler"))).unwrap();
+
+        for i in 0..10 {
+            assert!(inbox.push(make_ev(10 + i, text("waiting"))));
+        }
+        // Let the forwarder task park on `to.send`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inbox.inner.state.lock().queue.in_flight.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Start removing the receiver plugin while the mailbox is full and stalled; once the
+        // blocked handler exits, the actor stops without draining the full mailbox and closes it.
+        handle.remove();
+        ctrl.release();
+
+        // The forwarder task wakes with Gone, marks closed, and frees all buffered events.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !inbox.is_closed() {
+            assert!(Instant::now() < deadline, "inbox did not close after receiver removal");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let st = inbox.inner.state.lock();
+            assert_eq!(st.queue.total_count(), 0);
+            assert_eq!(st.queue.total_bytes(), 0);
+        }
+        // Subsequent pushes drop cleanly without retaining bytes.
+        assert!(!inbox.push(make_ev(99, text("after-close"))));
+        assert_eq!(inbox.inner.state.lock().queue.total_bytes(), 0);
+    }
+
+    #[test]
+    fn dropping_inbox_while_full_cancels_wait_and_frees_queue() {
+        let ctrl = GateControl::new(true);
+        let rt = Runtime::builder().native_workers(2).build();
+        let (_h, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue {
+                        places: 1,
+                        bytes: 65_536,
+                    },
+                    ctrl: ctrl.clone(),
+                },
+                "recv",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime(to, &rt);
+        let inner = Arc::clone(&inbox.inner);
+
+        to.try_send(make_ev(1, InputEventKind::FocusGained)).unwrap();
+        ctrl.wait_in_gate();
+        to.try_send(make_ev(2, text("filler"))).unwrap();
+
+        for i in 0..8 {
+            assert!(inbox.push(make_ev(10 + i, text("queued"))));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inner.state.lock().queue.in_flight.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Drop the window's InputInbox while the receiver is STILL stalled and full!
+        drop(inbox);
+
+        // The task cancels `to.send` immediately, clears in-flight/waiting, and exits while rt stays alive.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !inner.state.lock().receiver_closed {
+            assert!(Instant::now() < deadline, "forwarder task did not exit on inbox drop");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(inner.state.lock().queue.total_count(), 0);
+        assert_eq!(inner.state.lock().queue.total_bytes(), 0);
+        ctrl.release();
+    }
+
+    #[test]
+    fn bounds_hold_across_refusal_and_too_large_event_does_not_wedge_stream() {
+        let ctrl = GateControl::new(true);
+        let rt = Runtime::builder().native_workers(2).build();
+        // Tiny 256-byte mailbox budget so a 1 KiB paste triggers CallError::TooLarge while normal keys fit.
+        let (_h, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue { places: 1, bytes: 256 },
+                    ctrl: ctrl.clone(),
+                },
+                "recv",
+            )
+            .unwrap();
+        let bounds = QueueBounds {
+            max_inputs: 4,
+            max_bytes: 2048,
+        };
+        let inbox = InputInbox::on_runtime_with_bounds(to, &rt, bounds);
+
+        to.try_send(make_ev(1, InputEventKind::FocusGained)).unwrap();
+        ctrl.wait_in_gate();
+        to.try_send(make_ev(2, text("fill"))).unwrap();
+
+        // Push a 128-byte paste that fits in the 256-byte mailbox so it stays in flight while
+        // the 1-place mailbox is full; a 1900-byte paste then exceeds the 2048-byte inbox budget.
+        let small_paste = InputEventKind::Paste { text: "x".repeat(128) };
+        assert!(inbox.push(make_ev(3, small_paste.clone())));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inbox.inner.state.lock().queue.in_flight.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(
+            !inbox.push(make_ev(4, InputEventKind::Paste { text: "y".repeat(1900) })),
+            "byte limit must include in-flight event"
+        );
+        assert_eq!(inbox.refused(), 1);
+        assert!(inbox.inner.state.lock().queue.total_bytes() <= bounds.max_bytes);
+
+        // Next, queue a 1 KiB paste (fits in the inbox budget, exceeds the 256-byte receiver limit
+        // with CallError::TooLarge) followed by a small key; the key must still arrive in order.
+        assert!(inbox.push(make_ev(5, InputEventKind::Paste { text: "t".repeat(1024) })));
+        assert!(inbox.push(make_ev(6, key("z"))));
+        ctrl.release();
+
+        let got = ctrl.wait_for_count(3);
+        assert_eq!(got, [text("fill"), small_paste, key("z")]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inbox.inner.state.lock().queue.total_bytes() != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(inbox);
+    }
+
+    #[test]
+    fn folded_moves_keep_key_order_while_front_is_in_flight() {
+        let ctrl = GateControl::new(true);
+        let rt = Runtime::builder().native_workers(2).build();
+        let (_h, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue {
+                        places: 1,
+                        bytes: 65_536,
+                    },
+                    ctrl: ctrl.clone(),
+                },
+                "recv",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime(to, &rt);
+
+        to.try_send(make_ev(1, InputEventKind::FocusGained)).unwrap();
+        ctrl.wait_in_gate();
+        to.try_send(make_ev(2, text("fill"))).unwrap();
+
+        // First key enters in-flight wait on the full mailbox.
+        assert!(inbox.push(make_ev(3, key("a"))));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inbox.inner.state.lock().queue.in_flight.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Subsequent moves fold with each other, never across keys.
+        assert!(inbox.push(make_ev(4, move_to(1.0))));
+        assert!(inbox.push(make_ev(5, move_to(2.0))));
+        assert!(inbox.push(make_ev(6, key("b"))));
+        assert!(inbox.push(make_ev(7, move_to(3.0))));
+        assert!(inbox.push(make_ev(8, move_to(4.0))));
+        assert!(inbox.push(make_ev(9, key("c"))));
+
+        ctrl.release();
+        let got = ctrl.wait_for_count(6);
+        assert_eq!(
+            got,
+            [text("fill"), key("a"), move_to(2.0), key("b"), move_to(4.0), key("c")]
+        );
+        drop(inbox);
+    }
+
+    #[test]
+    #[ignore = "latency measurement helper"]
+    fn measure_key_delay_while_receiver_busy_after() {
+        let ctrl = GateControl::new(true);
+        let rt = Runtime::builder().native_workers(2).build();
+        let (_h, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue {
+                        places: 1,
+                        bytes: 65_536,
+                    },
+                    ctrl: ctrl.clone(),
+                },
+                "probe",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime(to, &rt);
+
+        let mut samples_us = Vec::new();
+        for seq in 0..40u64 {
+            {
+                let (lock, _) = &*ctrl.shared;
+                let mut st = lock.lock().unwrap();
+                st.blocked = true;
+                st.in_gate = false;
+                st.received.clear();
+                st.freed_at = None;
+                st.key_at = None;
+            }
+            to.try_send(make_ev(seq * 10, InputEventKind::FocusGained)).unwrap();
+            ctrl.wait_in_gate();
+            to.try_send(make_ev(seq * 10 + 1, InputEventKind::FocusLost)).unwrap();
+
+            assert!(inbox.push(make_ev(seq * 10 + 2, key("a"))));
+            // Wait until the forwarder task has parked on `to.send` (same point as WaitUntil before).
+            while inbox.inner.state.lock().queue.in_flight.is_none() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_micros(500));
+            ctrl.release();
+
+            let _ = ctrl.wait_for_count(2);
+            let (lock, _) = &*ctrl.shared;
+            let st = lock.lock().unwrap();
+            let delay = st.key_at.unwrap().saturating_duration_since(st.freed_at.unwrap());
+            samples_us.push(delay.as_micros());
+        }
+        samples_us.sort_unstable();
+        let median = samples_us[samples_us.len() / 2];
+        let p95 = samples_us[(samples_us.len() * 95) / 100];
+        let max = *samples_us.last().unwrap();
+        eprintln!(
+            "AFTER (To::send wake, n={}): median={median}us p95={p95}us max={max}us",
+            samples_us.len()
+        );
+        drop(inbox);
     }
 }
