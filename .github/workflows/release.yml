@@ -1,34 +1,230 @@
 name: Release
 
-# A tag v<version> on a commit of main publishes the crates under that version, from here and without a stored key:
-# crates.io trusts this workflow, in this environment.
+# Pushing an annotated tag v<version> on main publishes the crates under that version,
+# verifies what crates.io serves, tries an empty project against it, and writes the release page.
+# Running by hand (workflow_dispatch) performs the checks and shows what publish would do,
+# without entering the release environment or touching the crates.io key.
 on:
   push:
     tags: ["v[0-9]*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
-  publish:
+  prepare:
+    name: Check commit, nightly, CI and packages
     runs-on: ubuntu-24.04
-    environment: release
     timeout-minutes: 40
     permissions:
       contents: read
-      id-token: write
+      # Required by the GitHub REST API to inspect CI/Nightly runs and download CI's packages artifact.
+      actions: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
+      checksums: ${{ steps.compare.outputs.checksums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - name: The tag is the version, and the commit is on main
-        run: |
-          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "funga-stroma").version')"
-          test "$GITHUB_REF_NAME" = "v$version"
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - run: checks/advisories.sh
-      - run: checks/package.sh
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-        id: auth
-      - run: checks/publish.sh
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check tag, main, CHANGES.md, CI and full Nightly
+        id: check
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ github.event_name == 'push' && 'tag' || 'dry-run' }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          checks/release-check.sh preflight \
+            --mode "$RELEASE_MODE" \
+            --sha "$GITHUB_SHA" \
+            --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out-ci-checksums "$RUNNER_TEMP/ci-checksums.txt" \
+            --out-notes "$RUNNER_TEMP/release-notes.md" \
+            --out-github "$GITHUB_OUTPUT"
+      - name: Check known security holes
+        run: checks/advisories.sh
+      - name: Build and verify packages
+        run: checks/package.sh
+      - name: Compare packages with CI
+        id: compare
+        env:
+          RELEASE_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          checks/release-check.sh compare \
+            --ci-checksums "$RUNNER_TEMP/ci-checksums.txt" \
+            --version "$RELEASE_VERSION" \
+            --out-checksums "$RUNNER_TEMP/verified-checksums.txt" \
+            --out-github "$GITHUB_OUTPUT"
+      - name: Keep verified checksums and release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-checksums
+          path: |
+            ${{ runner.temp }}/verified-checksums.txt
+            ${{ runner.temp }}/release-notes.md
+          retention-days: 14
+
+  dry-run:
+    name: Dry run (what publish would do)
+    needs: [prepare]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Checkout by git and verify packages
+        env:
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_SUMS: ${{ needs.prepare.outputs.checksums }}
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          test -z "$(find . -name .cargo -print -quit)"
+          mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+          cargo --version
+          source checks/crates.sh
+          cargo package --locked --no-verify "${packages[@]}"
+          checks/release-check.sh verify-local \
+            --version "$EXPECTED_VERSION" \
+            --out-checksums "$RUNNER_TEMP/expected-checksums.txt"
+      - name: Show what publish and release page would do
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          set -euo pipefail
+          checks/publish.sh --dry-run --no-verify --checksums "$RUNNER_TEMP/expected-checksums.txt"
+          checks/release-check.sh extract-notes \
+            --version "$EXPECTED_VERSION" \
+            --out-notes "$RUNNER_TEMP/release-notes.md"
+          echo "== Release notes that would be published =="
+          cat "$RUNNER_TEMP/release-notes.md"
+
+  publish:
+    name: Publish to crates.io
+    needs: [prepare]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      # No third-party actions, no cache, no build scripts, and no key in this step.
+      - name: Checkout by git and verify packages
+        env:
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_SUMS: ${{ needs.prepare.outputs.checksums }}
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          test -z "$(find . -name .cargo -print -quit)"
+          mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+          cargo --version
+          source checks/crates.sh
+          cargo package --locked --no-verify "${packages[@]}"
+          checks/release-check.sh verify-local \
+            --version "$EXPECTED_VERSION" \
+            --out-checksums "$RUNNER_TEMP/expected-checksums.txt"
+      # The only step in the repository that sees CARGO_REGISTRY_TOKEN.
+      # --no-verify ensures no build script or proc-macro ever runs beside the key.
+      - name: Upload to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          set -euo pipefail
+          test -n "${CARGO_REGISTRY_TOKEN:-}" || { echo "error: CARGO_REGISTRY_TOKEN is not set" >&2; exit 1; }
+          checks/publish.sh --no-verify --checksums "$RUNNER_TEMP/expected-checksums.txt"
+
+  verify:
+    name: Verify crates.io packages and try empty project
+    needs: [prepare, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare crates.io downloads with verified checksums
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_SUMS: ${{ needs.prepare.outputs.checksums }}
+        run: |
+          set -euo pipefail
+          checks/release-check.sh decode-checksums \
+            --version "$EXPECTED_VERSION" \
+            --out-checksums "$RUNNER_TEMP/expected-checksums.txt"
+          checks/release-verify.sh \
+            --version "$EXPECTED_VERSION" \
+            --checksums "$RUNNER_TEMP/expected-checksums.txt"
+      - name: Try an empty project with the published crates
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: checks/tryout.sh "$EXPECTED_VERSION"
+
+  release-page:
+    name: Write GitHub release page
+    needs: [prepare, publish, verify]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create GitHub release from CHANGES.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          checks/release-check.sh extract-notes \
+            --version "$RELEASE_VERSION" \
+            --out-notes "$RUNNER_TEMP/release-notes.md"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists."
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "$RELEASE_VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
