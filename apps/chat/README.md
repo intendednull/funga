@@ -23,6 +23,10 @@ been audited. Do not rely on it to protect real messages.
 Each client runs one `crypto` module beside one `room` module per room, backed by Trametes
 storage. The relay sees only outer routing headers and sealed payloads.
 
+**Don't take `relay-server` as a model.** It is older than Armillaria, our crate for WebSockets, and still keeps its
+connections, queues and counters behind threads, locks and atomics of its own. With Stroma they belong in states and
+handlers, as in `relay` and the modules. It is going to be rebuilt that way.
+
 ## Not here yet
 
 There is no client with a window yet: the modules and relay are driven by `harness` and its
