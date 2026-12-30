@@ -1478,7 +1478,7 @@ fn decline_refusal(
     sys: &System,
 ) -> Option<String> {
     let label = &d.label;
-    if !declared.contains(&d.target) {
+    if !declared.contains(&d.target) && !(d.family != 0 && declared.contains(&d.family)) {
         return Some(format!(
             "the `{kind}` handler declined on `{label}`, which it did not declare; answered Full. \
              Declare it in build: `.on_with(..).declines_on(&target)`"
@@ -7522,6 +7522,7 @@ impl NativeSetupInner {
     pub(crate) fn for_each_in<S: StateKind + Codec>(
         &mut self,
         fam_handle: FamilyRead<S>,
+        targets: Vec<u64>,
         mut build_one: impl FnMut(S::Key, Read<S>, &mut Setup) -> Result<(), SetupError> + Send + 'static,
         errors: &mut Vec<SetupError>,
     ) -> ActorRef
@@ -7551,7 +7552,7 @@ impl NativeSetupInner {
             };
         }
         let own_scope = rec.own_scope;
-        let coming = sys.note_mounter(fam_idx.clone(), None);
+        let coming = sys.note_mounter_in(fam_idx.clone(), None, targets);
         let pass = self.pass.clone();
         let pass_mode = self.pass_mode;
         let rec2 = rec.clone();

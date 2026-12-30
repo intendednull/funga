@@ -28,7 +28,7 @@ impl Plugin for Echo {
             "ws",
         )?;
         let send = transport.send;
-        s.for_each_in(transport.connections, move |conn, member, sub| {
+        s.for_each_serving(transport.connections, &[&inbound], move |conn, member, sub| {
             let frames = sub.message_in::<Inbound>(scope.clone(), conn);
             sub.actor(echo, (frames, send, member));
             Ok(())
