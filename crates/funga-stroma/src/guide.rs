@@ -919,10 +919,18 @@ pub mod sending {
     //! # Ok::<(), Box<dyn std::error::Error>>(())
     //! ```
     //!
-    //! Unlike an ordinary `ToFamily::ask` (which waits when no member serves that key yet),
-    //! `hand_on` answers `Gone` right away when no member exists or is being mounted. The member
-    //! sees the desk as its sender (for grants); `ctx.try_asker_module_name()` names the original
-    //! caller for logs or refusals. Long work can check `m.is_wanted()` and stop if the asker left.
+    //! A family member that is still coming (its row is committed and its `for_each_serving` child is
+    //! being mounted or restarts, or this very turn has put its row) behaves like a full mailbox:
+    //! `try_send` and handler `ask` answer `Full`, `send_or_decline` (with `.declines_on(&fam)`)
+    //! declines and wakes when the member appears, and tasks (`send`, `start_ask`, `ask`) wait
+    //! until it appears or turns out not to come (`Gone`). A key that nobody serves or is about to
+    //! serve answers `Gone` at once without leaving a slot behind; a family whose plugin or module
+    //! has not started yet is `Gone`. Declare the families a child serves before it mounts
+    //! with `s.for_each_serving(rows, &[&pings], build)`. A guest uses `try_send_dynamic` or `ask` because
+    //! checking membership needs a host round trip. `hand_on` holds the waiting asker while the member is coming
+    //! and leaves nothing behind if it never arrives. The member sees the desk as its sender (for
+    //! grants); `ctx.try_asker_module_name()` names the original caller for logs or refusals. Long
+    //! work can check `m.is_wanted()` and stop if the asker left.
 }
 
 /// 5. Watching, windows, and derived state.
@@ -1137,7 +1145,8 @@ pub mod plugins {
     //!
     //!         // One child scope per live key in `specs`; torn down when the key is removed.
     //!         let child_scope = scope.clone();
-    //!         s.for_each_in(specs.read_only(), move |name: String, spec_rd: Read<WorkerSpec>, sub: &mut Setup| {
+    //!         let run = s.to_family_in::<Run>(scope);
+    //!         s.for_each_serving(specs.read_only(), &[&run], move |name: String, spec_rd: Read<WorkerSpec>, sub: &mut Setup| {
     //!             // Key every child slot by `name` (never `()`) so siblings do not collide.
     //!             let run = sub.message_in::<Run>(&child_scope, name);
     //!             sub.actor(on_run, (run, spec_rd));
@@ -1146,7 +1155,7 @@ pub mod plugins {
     //!
     //!         Ok(PoolFace {
     //!             add_worker,
-    //!             run: s.to_family_in::<Run>(scope),
+    //!             run,
     //!             specs: specs.read_only(),
     //!         })
     //!     }
@@ -1324,7 +1333,7 @@ pub mod plugins {
     //!             .on_with(drained, on_drained, runs.clone());
     //!
     //!         let scope = key;
-    //!         s.for_each_in(runs.read_only(), move |id: u64, _row: Read<RunRow>, sub: &mut Setup| {
+    //!         s.for_each_serving(runs.read_only(), &[&cmds], move |id: u64, _row: Read<RunRow>, sub: &mut Setup| {
     //!             let mb = sub.message_in::<RunCmd>(&scope, id);
     //!             sub.actor(on_run_cmd, (mb, id, drained));
     //!             Ok(())
@@ -1924,9 +1933,11 @@ pub mod pitfalls {
     //! 6. `Result<Reply<T>, AppErr>` fails to compile for `reply = Result<T, AppErr>` — returning
     //!    `Err` from a handler means rollback (`CallError::Failed`), not a normal reply — return
     //!    `Reply(Ok(..))` or `Reply(Err(..))` to commit an application error.
-    //! 7. `ToFamily::ask` hangs until timeout — an ordinary `ask` waits for a member key that
-    //!    nobody serves yet — check membership first, use `ask_timeout`, or route through `hand_on`
-    //!    (which returns `Gone` immediately when no member exists).
+    //! 7. `ToFamily::try_send` or handler `ToFamily::ask` answers `Full` or `Gone` — a member that
+    //!    is still coming answers `Full` (like a full mailbox), and a key nobody serves or is about
+    //!    to serve answers `Gone` without leaving a placeholder slot behind — wait from a task
+    //!    (`send`, `start_ask`, `ask`), decline with `.declines_on(&fam)`, route through `hand_on`,
+    //!    or watch state / `WatchOwner` for a plugin or module that has not started yet.
     //! 8. Program hangs on exit after `drop(rt)` — a task, actor, or plugin captured an outside
     //!    `Runtime` clone instead of `rt.for_inside()` — pass `rt.for_inside()` everywhere inside
     //!    the runtime, drop outside handles, and wait on `rt.end_watch().wait(limit)`.

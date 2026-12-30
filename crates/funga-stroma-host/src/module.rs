@@ -2232,8 +2232,9 @@ impl ModShared {
     pub(crate) fn note_mounter(
         &self,
         fam: Arc<funga_stroma_core::system::FamilyIdx>,
+        targets: Vec<u64>,
     ) -> Arc<funga_stroma_core::coming::MounterGuard> {
-        let guard = Arc::new(self.sys.note_mounter(fam, Some(self.name_arc.clone())));
+        let guard = Arc::new(self.sys.note_mounter_in(fam, Some(self.name_arc.clone()), targets));
         let mut all = self.mounters.lock();
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&guard));

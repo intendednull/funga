@@ -270,17 +270,17 @@ enum FamilyOp {
     Remove(u64),
 }
 
-struct UnservedFamily;
+struct BusyFamily;
 
 #[derive(Clone, Copy, Face)]
-struct UnservedFamilyFace {
+struct BusyFamilyFace {
     pings: ToFamily<MemberPing>,
     op: To<FamilyOp>,
 }
 
-impl Plugin for UnservedFamily {
-    type Face = UnservedFamilyFace;
-    fn build(self, key: Key, s: &mut Setup) -> Result<UnservedFamilyFace, SetupError> {
+impl Plugin for BusyFamily {
+    type Face = BusyFamilyFace;
+    fn build(self, key: Key, s: &mut Setup) -> Result<BusyFamilyFace, SetupError> {
         let tick = s.state::<FamilyTick>(());
         let members = s.family_slot::<Member>(key.child("members"));
         let op = s.message::<FamilyOp>(());
@@ -289,11 +289,12 @@ impl Plugin for UnservedFamily {
         let scope = key.child("pings");
         let scope_for_children = scope.clone();
         s.for_each_in(members.read_only(), move |id, _m, sub| {
-            let _ = sub.message_in::<MemberPing>(scope_for_children.clone(), id);
+            let ping = sub.message_in::<MemberPing>(scope_for_children.clone(), id);
+            sub.actor(|_: In<MemberPing>| async { std::future::pending::<()>().await }, ping);
             Ok(())
         });
 
-        Ok(UnservedFamilyFace {
+        Ok(BusyFamilyFace {
             pings: s.to_family_in::<MemberPing>(scope),
             op,
         })
@@ -344,7 +345,7 @@ impl Plugin for FamilySender {
 #[test]
 fn to_family_send_from_a_task_waits_for_a_place_and_fails_gone_when_the_target_goes() {
     let rt = Runtime::stepped(17);
-    let (_fam_h, fam) = rt.add(UnservedFamily, "fam").expect("fam");
+    let (_fam_h, fam) = rt.add(BusyFamily, "fam").expect("fam");
     fam.op.try_send(FamilyOp::Add(1)).expect("add 1");
     fam.op.try_send(FamilyOp::Add(2)).expect("add 2");
     let _ = rt.run_until_settled(100_000);

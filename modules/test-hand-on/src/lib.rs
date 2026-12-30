@@ -32,6 +32,77 @@ pub struct Served(pub u64);
 pub struct Child(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "$module/FamilyOp@1", key = (), reply = Result<Option<u64>, CallError>)]
+pub enum FamilyOp {
+    Ask {
+        id: String,
+        n: u64,
+    },
+    AskTimeout {
+        id: String,
+        n: u64,
+        ms: u64,
+        still_do: bool,
+    },
+    TrySendDynamic {
+        id: String,
+        n: u64,
+    },
+    TrySend {
+        id: String,
+        n: u64,
+    },
+    TargetAsk {
+        id: String,
+        n: u64,
+    },
+    PutAndSend {
+        id: String,
+        n: u64,
+    },
+    PutRemoveAsk {
+        id: String,
+        n: u64,
+    },
+    PutAndAsk {
+        id: String,
+        n: u64,
+    },
+    PutSendAwaitDesk {
+        id: String,
+        n: u64,
+        rollback: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "$module/PeerFamilyOp@1", key = (), reply = Result<Option<u64>, CallError>)]
+pub enum PeerFamilyOp {
+    Ask {
+        id: String,
+        n: u64,
+    },
+    AskTimeout {
+        id: String,
+        n: u64,
+        ms: u64,
+        still_do: bool,
+    },
+    TrySendDynamic {
+        id: String,
+        n: u64,
+    },
+    TrySend {
+        id: String,
+        n: u64,
+    },
+    TargetAsk {
+        id: String,
+        n: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "$module/Edit@1", key = (), reply = ())]
 pub struct Edit {
     pub id: String,
@@ -87,6 +158,98 @@ fn keep(m: In<KeeperRead>, st: &mut Child, ctx: Ctx) -> Reply<Seen> {
     })
 }
 
+async fn on_family_op(
+    m: In<FamilyOp>,
+    st: &mut Served,
+    rows: FamilySlot<Row>,
+    keepers: ToFamily<KeeperRead>,
+    desk: To<DeskRead>,
+) -> Result<Reply<Result<Option<u64>, CallError>>, HandlerErr> {
+    st.0 += 1;
+    let res = match m.into_inner() {
+        FamilyOp::Ask { id, n } => keepers.ask(id, KeeperRead { n, crash: false }).await.map(|s| Some(s.n)),
+        FamilyOp::AskTimeout { id, n, ms, still_do } => {
+            let d = Duration::from_millis(ms);
+            let r = if still_do {
+                keepers
+                    .ask_timeout_still_do(id, KeeperRead { n, crash: false }, d)
+                    .await
+            } else {
+                keepers.ask_timeout(id, KeeperRead { n, crash: false }, d).await
+            };
+            r.map(|s| Some(s.n))
+        }
+        FamilyOp::TrySendDynamic { id, n } => keepers
+            .try_send_dynamic(id, KeeperRead { n, crash: false })
+            .await
+            .map(|()| None),
+        FamilyOp::TrySend { id, n } => keepers.try_send(id, KeeperRead { n, crash: false }).map(|()| None),
+        FamilyOp::TargetAsk { id, n } => match keepers.target(id) {
+            Ok(to) => to.ask(KeeperRead { n, crash: false }).await.map(|s| Some(s.n)),
+            Err(e) => Err(e),
+        },
+        FamilyOp::PutAndSend { id, n } => {
+            rows.put(id.clone(), Row(n))?;
+            keepers
+                .try_send_dynamic(id, KeeperRead { n, crash: false })
+                .await
+                .map(|()| None)
+        }
+        FamilyOp::PutRemoveAsk { id, n } => {
+            rows.put(id.clone(), Row(n))?;
+            rows.remove(id.clone())?;
+            keepers.ask(id, KeeperRead { n, crash: false }).await.map(|s| Some(s.n))
+        }
+        FamilyOp::PutAndAsk { id, n } => {
+            rows.put(id.clone(), Row(n))?;
+            keepers.ask(id, KeeperRead { n, crash: false }).await.map(|s| Some(s.n))
+        }
+        FamilyOp::PutSendAwaitDesk { id, n, rollback } => {
+            rows.put(id.clone(), Row(n))?;
+            let r = keepers
+                .try_send_dynamic(id.clone(), KeeperRead { n, crash: false })
+                .await
+                .map(|()| None);
+            let _ = desk.ask(DeskRead { id, n, crash: false }).await;
+            if rollback {
+                return Err(HandlerErr::Text("guest rollback".into()));
+            }
+            r
+        }
+    };
+    Ok(Reply(res))
+}
+
+async fn on_peer_family_op(
+    m: In<PeerFamilyOp>,
+    keepers: ToFamily<KeeperRead>,
+) -> Reply<Result<Option<u64>, CallError>> {
+    let res = match m.into_inner() {
+        PeerFamilyOp::Ask { id, n } => keepers.ask(id, KeeperRead { n, crash: false }).await.map(|s| Some(s.n)),
+        PeerFamilyOp::AskTimeout { id, n, ms, still_do } => {
+            let d = Duration::from_millis(ms);
+            let r = if still_do {
+                keepers
+                    .ask_timeout_still_do(id, KeeperRead { n, crash: false }, d)
+                    .await
+            } else {
+                keepers.ask_timeout(id, KeeperRead { n, crash: false }, d).await
+            };
+            r.map(|s| Some(s.n))
+        }
+        PeerFamilyOp::TrySendDynamic { id, n } => keepers
+            .try_send_dynamic(id, KeeperRead { n, crash: false })
+            .await
+            .map(|()| None),
+        PeerFamilyOp::TrySend { id, n } => keepers.try_send(id, KeeperRead { n, crash: false }).map(|()| None),
+        PeerFamilyOp::TargetAsk { id, n } => match keepers.target(id) {
+            Ok(to) => to.ask(KeeperRead { n, crash: false }).await.map(|s| Some(s.n)),
+            Err(e) => Err(e),
+        },
+    };
+    Reply(res)
+}
+
 async fn ask_desk(m: In<AskDesk>, desk: To<DeskRead>) -> Reply<Result<Seen, CallError>> {
     let a = m.into_inner();
     let read = DeskRead {
@@ -120,22 +283,27 @@ fn at_commit(_: In<AtCommit>) -> Reply<(Result<(), CallError>, bool)> {
     memory_strict = false,
     exports = [Served],
     export_dynamic = [Row, Child],
-    export_open = [Edit, AskDesk, HandOn, AtCommit, KeeperRead],
+    export_open = [Edit, AskDesk, HandOn, AtCommit, KeeperRead, FamilyOp, PeerFamilyOp],
     needs = [opt_call(DeskRead)],
 )]
 fn entry(s: &mut Setup) {
     let served = s.state_with((), Served(0));
     let rows = s.family_slot::<Row>(());
     let edit = s.message::<Edit>(());
-    s.group(served).on_with(edit, on_edit, rows);
+    let fam_op = s.message::<FamilyOp>(());
+    let peer_op = s.message::<PeerFamilyOp>(());
     let (ask, hand) = (s.message::<AskDesk>(()), s.message::<HandOn>(()));
     let desk = s.import_message::<DeskRead>(());
-    s.actor(ask_desk, (ask, desk));
     let keepers = s.to_family::<KeeperRead>();
+    s.group(served)
+        .on_with(edit, on_edit, rows)
+        .on_with(fam_op, on_family_op, (rows, keepers, desk));
+    s.actor(on_peer_family_op, (peer_op, keepers));
+    s.actor(ask_desk, (ask, desk));
     s.actor(hand_on, (hand, keepers));
     let at = s.message::<AtCommit>(());
     s.actor(at_commit, at);
-    s.for_each_in(rows, |id, _row, s| {
+    s.for_each_serving(rows, &[&keepers], |id, _row, s| {
         let (st, read) = (s.state_with(id.clone(), Child(0)), s.message::<KeeperRead>(id));
         s.group(st).on(read, keep);
         Ok(())

@@ -48,6 +48,7 @@ pub(crate) struct Shared {
     pub(crate) max_first_message_size: Option<usize>,
     pub(crate) id_allocator: ConnIdAllocator,
     pub(crate) deliver: ToFamily<Inbound>,
+    pub(crate) send: ToFamily<crate::Outbound>,
     pub(crate) events: Option<Post<ConnEvent>>,
     pub(crate) memory: Option<MemoryNet>,
     pub(crate) opened: To<Opened>,
@@ -551,6 +552,12 @@ async fn run_connection(
         io: io.clone(),
         why: None,
     };
+    // The inbound and outbound children mount independently. An immediate reply
+    // to the first frame needs the outbox even if the inbound child won the race.
+    if sh.send.wait_for_member(id).await.is_err() {
+        guard.set_why(EndReason::Io("outbound mailbox unavailable".into()));
+        return;
+    }
     sh.tell(ConnEvent::Opened { conn: id });
 
     let mut consumer = Consumer::new(id, sh.deliver);
@@ -865,7 +872,7 @@ mod tests {
                 "ws",
             )?;
             let send = transport.send;
-            s.for_each_in(transport.connections, move |conn, _member, sub| {
+            s.for_each_serving(transport.connections, &[&inbound], move |conn, _member, sub| {
                 let frames = sub.message_in::<Inbound>(scope.clone(), conn);
                 sub.actor(echo, (frames, send));
                 Ok(())
@@ -1003,6 +1010,7 @@ mod tests {
         opened: To<Opened>,
         ended: To<Ended>,
         deliver: ToFamily<Inbound>,
+        send: ToFamily<Outbound>,
         facts: funga_stroma::Read<TransportFacts>,
         conns: funga_stroma::FamilyRead<Connection>,
     }
@@ -1031,6 +1039,7 @@ mod tests {
                 opened,
                 ended,
                 deliver: s.to_family_in::<Inbound>(key.child("inbound")),
+                send: s.to_family_in::<Outbound>(key.child("outbound")),
                 facts: facts.read_only(),
                 conns: conns.read_only(),
             })
@@ -1147,6 +1156,7 @@ mod tests {
             max_first_message_size: None,
             id_allocator: ConnIdAllocator::new(),
             deliver: harness.deliver,
+            send: harness.send,
             events: None,
             memory: Some(net.clone()),
             opened: harness.opened,

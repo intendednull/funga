@@ -1845,6 +1845,8 @@ pub enum HandlerErr {
 #[derive(Clone)]
 pub struct Declined {
     pub(crate) target: u64,
+    /// Non-zero when declining on a [`crate::ToFamily`]: matched if `.declines_on(&fam)` was declared.
+    pub(crate) family: u64,
     pub(crate) label: String,
     pub(crate) need: usize,
     /// The actor that consumes the target (its slot's producer), if known.

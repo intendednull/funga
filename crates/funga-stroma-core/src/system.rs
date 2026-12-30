@@ -706,6 +706,12 @@ impl WriteTxn {
             .is_some_and(|s| s.contains(key_bytes))
     }
 
+    /// A remove touches the key too, but cannot bring a new child.
+    pub fn has_staged_put(&self, family: FamilyId, key: &[u8]) -> bool {
+        self.staged_family_sorted_puts(family)
+            .is_some_and(|puts| puts.contains_key(key))
+    }
+
     pub fn staged_family_sorted_puts(&self, fam_id: FamilyId) -> Option<&BTreeMap<Vec<u8>, Bytes>> {
         self.rare.as_deref()?.family_sorted_puts.get(&fam_id)
     }
@@ -1770,7 +1776,7 @@ pub struct Sys {
     pub account_totals: Arc<AccountTotals>,
     pub mvcc: Arc<MvccState>,
     sys_reg_key: AtomicU64,
-    slots: Mutex<SlotMap>,
+    pub(crate) slots: Mutex<SlotMap>,
     slots_by_id: Mutex<HashMap<SlotId, Weak<SlotCore>>>,
     gone_reasons: Mutex<(VecDeque<SlotId>, HashMap<SlotId, String>)>,
     /// Per-owner-module bounded exported slot coordinate rings so imports follow the name
@@ -1855,9 +1861,11 @@ pub struct Sys {
     pub full_passed_over: Mutex<BTreeMap<(String, String), u64>>,
     /// The posts there are ([`Self::watch_post`]).
     posts: Mutex<Vec<std::sync::Weak<dyn crate::post::PostWatch>>>,
-    /// Members on their way, for requests handed on to them ([`crate::coming`]). Taken before any slot,
-    /// scope or mailbox lock.
+    /// Members on their way, for family sends and requests handed on to them ([`crate::coming`]).
+    /// Taken before any slot, scope or mailbox lock.
     pub(crate) coming: Mutex<crate::coming::Coming>,
+    /// Notified whenever a request member becomes live/served or a source of "coming" settles.
+    pub(crate) coming_changed: Arc<Notify>,
     /// Modules without an instance that will have one again ([`System::module_is_between`]). A leaf lock.
     pub(crate) modules_between: Mutex<HashSet<u32>>,
     /// Children of a `for_each_in` on their way out ([`System::children_leaving`]).
@@ -1975,6 +1983,7 @@ impl System {
             full_passed_over: Mutex::new(BTreeMap::new()),
             posts: Mutex::new(Vec::new()),
             coming: Default::default(),
+            coming_changed: Notify::new(),
             modules_between: Default::default(),
             leaving: AtomicUsize::new(0),
         };
@@ -2702,6 +2711,7 @@ impl System {
         }
         drop(sc);
         changes.wake(self);
+        self.coming_changed.notify();
     }
 
     /// Accept this instance's declarations together. Existing exports keep their owners.
@@ -4820,6 +4830,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(placeholder),
+            transient_placeholder: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(family_managed),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -4897,6 +4908,9 @@ impl System {
             ch_notify.notify();
             if !placeholder {
                 self.notify_slot_rebirth(&kind, &ns, &key);
+                if shape == "request" {
+                    self.coming_changed.notify();
+                }
             }
         }
         (core, true)
@@ -5076,6 +5090,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient_placeholder: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5162,6 +5177,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient_placeholder: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5303,6 +5319,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient_placeholder: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5389,6 +5406,22 @@ impl System {
     where
         T::Reply: Codec,
     {
+        self.import_request_core_with::<T>(kind, ns, key, self.root, false)
+    }
+
+    /// Import a request slot owned by `owner`, or mark a newly created placeholder as `transient`
+    /// (removable by `settle_unserved` if nobody claims it, used for `ToFamily::hand_on`).
+    pub fn import_request_core_with<T: RequestKind + Codec>(
+        &self,
+        kind: &str,
+        ns: &[u8],
+        key: T::Key,
+        owner: ScopeId,
+        transient: bool,
+    ) -> Result<Arc<SlotCore>, String>
+    where
+        T::Reply: Codec,
+    {
         T::QUEUE.validate()?;
         self.check_kind_shape_fp(kind, ns, T::KIND_FP)?;
         let kb = key.encode_key();
@@ -5399,19 +5432,22 @@ impl System {
             if let Err((existing, incoming)) = c.check_or_set_shape_fp(T::KIND_FP) {
                 return Err(Self::format_shape_fp_mismatch(kind, existing, incoming));
             }
+            if !transient {
+                c.transient_placeholder.store(false, Ordering::SeqCst);
+            }
             return Ok(c);
         }
         let share = self.staged_tell_sender_share_pct();
         let total_share = self.staged_tell_total_share_pct();
         let l = self.ledger.clone();
-        let (core, _) = self.get_or_create_ns(
+        let (core, created) = self.get_or_create_ns(
             kind,
             ns.to_vec(),
             "request",
             kb,
             T::KIND_FP,
             Arc::new(key),
-            self.root,
+            owner,
             Visibility::Exported,
             true,
             false,
@@ -5423,6 +5459,11 @@ impl System {
             },
             |c| self.complete_request::<T>(c),
         );
+        if created && transient {
+            core.transient_placeholder.store(true, Ordering::SeqCst);
+        } else if !transient {
+            core.transient_placeholder.store(false, Ordering::SeqCst);
+        }
         if let Err((existing, incoming)) = core.check_or_set_shape_fp(T::KIND_FP) {
             return Err(Self::format_shape_fp_mismatch(kind, existing, incoming));
         }
@@ -5736,6 +5777,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient_placeholder: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(true),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -5869,6 +5911,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(false),
+            transient_placeholder: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(true),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -6455,6 +6498,11 @@ impl System {
             }
             _ => {
                 *p = Some(by);
+                drop(p);
+                if core.shape == "request" {
+                    core.transient_placeholder.store(false, Ordering::Release);
+                    self.coming_changed.notify();
+                }
                 Ok(())
             }
         }
@@ -6558,6 +6606,9 @@ impl System {
             gr.1.insert(core.id, reason.into());
         }
         core.set_status(Status::Gone(reason.into()));
+        if core.is_family_managed() || core.shape == "request" {
+            self.coming_changed.notify();
+        }
         self.slots_by_id.lock().remove(&core.id);
         let fw = core.fail_waiting.lock().clone();
         if let Some(f) = fw {
@@ -6594,6 +6645,9 @@ impl System {
                 slots.remove(&(core.kind.clone(), core.family_ns.clone(), core.key.clone()));
             }
         }
+        self.finish_remove_slot(core, reason);
+    }
+    pub(crate) fn finish_remove_slot(&self, core: &Arc<SlotCore>, reason: &str) {
         if core.visibility() == Visibility::Exported
             && let Some(fam) = self.lookup_family_scoped(&core.kind, &core.family_ns)
         {
@@ -6640,6 +6694,9 @@ impl System {
             self.record_exported_coord(core);
             self.notify_slot_rebirth(&core.kind, &core.family_ns, &core.key);
             self.module_lifecycle_notify.notify();
+        }
+        if core.shape == "request" {
+            self.coming_changed.notify();
         }
     }
 
@@ -6941,6 +6998,7 @@ impl System {
             account: Mutex::new(None),
             created_at: self.rt.now(),
             placeholder: std::sync::atomic::AtomicBool::new(true),
+            transient_placeholder: std::sync::atomic::AtomicBool::new(false),
             family_managed: std::sync::atomic::AtomicBool::new(false),
             noop_publishes: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -7577,7 +7635,7 @@ impl System {
             }
             self.cancel_scope_named_timers(sc_id);
             for (sid, s) in slots {
-                if adopted_placeholders.contains(&sid) {
+                if adopted_placeholders.contains(&sid) && !s.transient_placeholder.load(Ordering::Acquire) {
                     // Return pre-existing placeholder to root with `Status::Failed(reason)` and
                     // fail any queued requests immediately with `CallError::Failed(reason)`.
                     *s.owner.lock() = self.root;

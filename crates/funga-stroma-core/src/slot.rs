@@ -243,6 +243,9 @@ pub struct SlotCore {
     /// True when this slot was created as a waiting placeholder by an importing module's granted
     /// lookup and may still be adopted by a real exporting module when it loads.
     pub placeholder: std::sync::atomic::AtomicBool,
+    /// True when this placeholder was created solely for an in-flight `ToFamily::hand_on` while a
+    /// member is coming, and may be removed by `settle_unserved` if nobody claims it.
+    pub(crate) transient_placeholder: std::sync::atomic::AtomicBool,
     /// True when this slot is managed via a `FamilySlot` owned by a declaring plugin scope.
     pub(crate) family_managed: std::sync::atomic::AtomicBool,
     /// Number of equal-value publishes skipped as no-ops.
@@ -402,6 +405,23 @@ impl SlotCore {
     }
     pub fn is_gone(&self) -> bool {
         self.status.tag() == TAG_GONE
+    }
+    /// A declaration alone cannot take input. Wait for the request server to claim its slot.
+    pub fn is_live_member(&self) -> bool {
+        if self.is_gone() || self.shape != "request" || self.is_unserved() {
+            return false;
+        }
+        // A native setup may still roll back after registering its actor.
+        let owner = *self.owner.lock();
+        self.module().is_some()
+            || self
+                .sys
+                .upgrade()
+                .is_some_and(|s| crate::system::System(s).owner_ready(owner, self.id))
+    }
+    /// True when this request slot holds at least one uncommitted send/hand-on reservation.
+    pub(crate) fn has_reserved(&self) -> bool {
+        self.mail().is_some_and(|m| m.has_reserved())
     }
     /// True when a call to this slot may go ahead without the slow checks: it is neither gone nor
     /// failed, and not empty (an empty slot may be another module's private one). Lock-free.

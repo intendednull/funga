@@ -500,8 +500,8 @@ impl WatchedFamily {
     pub(crate) fn seq(&self) -> u64 {
         self.0.current_change_seq()
     }
-    pub(crate) fn mounter(&self, m: &ModShared) -> Arc<funga_stroma_core::coming::MounterGuard> {
-        m.note_mounter(self.0.clone())
+    pub(crate) fn mounter(&self, m: &ModShared, targets: Vec<u64>) -> Arc<funga_stroma_core::coming::MounterGuard> {
+        m.note_mounter(self.0.clone(), targets)
     }
     /// The change count now, and whether a row that `m` may see changed since `seen`.
     pub(crate) fn changed(&self, m: &Arc<ModShared>, seen: u64) -> (u64, bool) {

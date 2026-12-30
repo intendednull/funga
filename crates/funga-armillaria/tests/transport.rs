@@ -39,7 +39,7 @@ impl Plugin for EchoServer {
             "ws",
         )?;
         let send = transport.send;
-        s.for_each_in(transport.connections, move |conn, _member, sub| {
+        s.for_each_serving(transport.connections, &[&inbound], move |conn, _member, sub| {
             let frames = sub.message_in::<Inbound>(scope.clone(), conn);
             sub.actor(echo, (frames, send));
             Ok(())
@@ -1028,7 +1028,7 @@ impl Plugin for Lets {
             .with_buffers(buffers.clone()),
             "ws",
         )?;
-        s.for_each_in(face.connections, move |id, _conn, sub| {
+        s.for_each_serving(face.connections, &[&deliver], move |id, _conn, sub| {
             let frames = sub.message_in::<Inbound>(routes.clone(), id);
             let buffers = buffers.clone();
             let on_frame = move |m: In<Inbound>, send: ToFamily<Outbound>| {
@@ -1197,7 +1197,7 @@ impl Plugin for RecordingClient {
             "cli",
         )?;
         let tx = self.frames_tx;
-        s.for_each_in(client.connections, move |conn, _member, sub| {
+        s.for_each_serving(client.connections, &[&inbound], move |conn, _member, sub| {
             let frames = sub.message_in::<Inbound>(scope.clone(), conn);
             sub.actor(forward_client_frame, (frames, funga_stroma::local(tx.clone())));
             Ok(())
@@ -1525,7 +1525,7 @@ impl Plugin for AckBigServer {
             "ws",
         )?;
         let send = transport.send;
-        s.for_each_in(transport.connections, move |conn, _member, sub| {
+        s.for_each_serving(transport.connections, &[&inbound], move |conn, _member, sub| {
             let frames = sub.message_in::<Inbound>(scope.clone(), conn);
             sub.actor(ack_big, (frames, send));
             Ok(())
@@ -1891,7 +1891,7 @@ impl Plugin for SlowConsumer {
             "ws",
         )?;
         let received = self.received;
-        s.for_each_in(transport.connections, move |conn, _member, sub| {
+        s.for_each_serving(transport.connections, &[&deliver], move |conn, _member, sub| {
             let frames = sub.message_in::<Inbound>(scope.clone(), conn);
             let received = received.clone();
             sub.actor(
