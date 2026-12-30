@@ -635,7 +635,6 @@ impl Plugin for PassStartPlugin {
 }
 
 #[test]
-#[ignore = "known startup pass double-fire race when a root call races initial pass driver"]
 fn immediate_root_call_after_mount_does_not_double_fire_pass() {
     let rt = TestRuntime::new(808);
     let (h, f) = rt.add(PassStartPlugin, "imm").expect("mount");
