@@ -3156,7 +3156,7 @@ impl NativePassEngine {
             let mut dirty = BTreeSet::new();
             if g.order.sort().is_ok() {
                 for origin in writes.iter().flatten() {
-                    if !(origin.is_equal)(&origin.value) {
+                    if g.order.watchers(origin.slot).next().is_some() && !(origin.is_equal)(&origin.value) {
                         g.order.add_watchers(origin.slot, None, &mut dirty);
                     }
                 }
