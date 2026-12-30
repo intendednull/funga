@@ -4,6 +4,7 @@
 - `Asker::if_gone` lets a handler handing a request on with `hand_on` supply a fallback reply when the target is gone — whether missing at hand-off or removed before it can answer. A panic in the fallback settles the caller with `CallError::Crashed` without taking down the settling thread.
 - Under the `faults` test feature, `Fault::Panic` injects a handler crash just before commit so tests can check that committed states stay intact and uncommitted writes vanish.
 - Breaking (0.2.0): Family sends and asks report `Gone` for absent keys instead of creating a mailbox. For a starting member, immediate admission reports `Full`. Native tasks can wait for the server with `send`, `start_ask` or `ask`. Removing the pending row ends the wait. Declare the `ToFamily` in the same setup as the `for_each_in` that mounts the receivers.
+- Native tasks can wait for a server without sending via `ToFamily::wait_for_member`. Armillaria waits for the outbound mailbox before delivering the first frame or reporting `Opened`.
 - Native handlers can use `.declines_on(&family)` and `send_or_decline` to retry when a member becomes available. In Wasm, use `try_send_dynamic` or `ask` for dynamic keys. A guest's `target()` is lazy and reports admission errors on the awaited operation.
 
 # 0.1.2

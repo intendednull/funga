@@ -361,7 +361,7 @@ impl EndReason {
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "transport/ConnEvent@1", reply = ())]
 pub enum ConnEvent {
-    /// Handshake completed and the connection member is live.
+    /// Handshake completed and the outbound mailbox has a server.
     Opened { conn: ConnId },
     /// A WebSocket protocol `Pong` frame was received.
     Pong { conn: ConnId, payload: Vec<u8> },
@@ -620,7 +620,7 @@ impl RegistryLocal {
 /// (`s.to_family_in::<Inbound>(scope)`) and hands it in here, and serves each connection's member
 /// in the connection's child (`sub.message_in::<Inbound>(scope, conn)`), so one connection's
 /// frames never wait behind another's. A frame that comes before its child is mounted waits for
-/// it.
+/// it. The outbound mailbox has a server before the first inbound frame is delivered.
 pub struct Transport {
     pub config: TransportConfig,
     pub deliver: ToFamily<Inbound>,
@@ -716,6 +716,8 @@ fn build_transport(
         },
     );
     let conns = s.family_slot::<Connection>(key.child("connections"));
+    let out_scope = key.child("outbound");
+    let send = s.to_family_in::<Outbound>(&out_scope);
     let opened = s.private_message::<Opened>(key.clone());
     let ended = s.private_message::<Ended>(key.clone());
     let table_for_reg = table.clone();
@@ -725,12 +727,10 @@ fn build_transport(
         .on_with(ended, on_ended, conns);
 
     // One child per member: the connection's outbox and writer.
-    let out_scope = key.child("outbound");
     let table_for_children = table.clone();
-    let scope_for_children = out_scope.clone();
     s.for_each_in(conns.read_only(), move |id, _member, sub| {
         match table_for_children.get(id) {
-            Some(io) => conn::wire(sub, scope_for_children.clone(), id, io),
+            Some(io) => conn::wire(sub, out_scope.clone(), id, io),
             // Ended before its child was mounted: the member is on its way out.
             None => Ok(()),
         }
@@ -750,6 +750,7 @@ fn build_transport(
         max_first_message_size: plugin.config.max_first_message_size,
         id_allocator: plugin.config.id_allocator,
         deliver: plugin.deliver,
+        send,
         events: None,
         memory: None,
         opened,
@@ -764,7 +765,7 @@ fn build_transport(
 
     Ok(TransportFace {
         connections: conns.read_only(),
-        send: s.to_family_in::<Outbound>(out_scope),
+        send,
         facts: facts.read_only(),
     })
 }
@@ -832,6 +833,8 @@ fn build_ws_client(plugin: WsClient, table: conn::Table, key: Key, s: &mut Setup
         },
     );
     let conns = s.family_slot::<Connection>(key.child("connections"));
+    let out_scope = key.child("outbound");
+    let send = s.to_family_in::<Outbound>(&out_scope);
     let opened = s.private_message::<Opened>(key.clone());
     let ended = s.private_message::<Ended>(key.clone());
     let connect = s.message::<Connect>(key.child("connect"));
@@ -851,6 +854,7 @@ fn build_ws_client(plugin: WsClient, table: conn::Table, key: Key, s: &mut Setup
         max_first_message_size: None,
         id_allocator: plugin.config.id_allocator,
         deliver: plugin.deliver,
+        send,
         events: plugin.events.map(|to| s.post(&to, pump::MAX_TOLD)).transpose()?,
         memory: plugin.memory,
         opened,
@@ -866,19 +870,17 @@ fn build_ws_client(plugin: WsClient, table: conn::Table, key: Key, s: &mut Setup
         .on_with(ended, on_ended, conns)
         .on(connect, on_connect);
 
-    let out_scope = key.child("outbound");
     let table_for_children = table;
-    let scope_for_children = out_scope.clone();
     s.for_each_in(conns.read_only(), move |id, _member, sub| {
         match table_for_children.get(id) {
-            Some(io) => conn::wire(sub, scope_for_children.clone(), id, io),
+            Some(io) => conn::wire(sub, out_scope.clone(), id, io),
             None => Ok(()),
         }
     });
 
     Ok(ClientFace {
         connections: conns.read_only(),
-        send: s.to_family_in::<Outbound>(out_scope),
+        send,
         connect,
         facts: facts.read_only(),
     })

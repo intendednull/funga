@@ -1350,7 +1350,7 @@ impl<'a, St, Looks> GroupBuilderCore<'a, St, Looks> {
 
     fn declines_on<T: DeclineTarget>(&mut self, target: &T) {
         const FIX: &str = "write `.on_with(msg, handler, ..).declines_on(&target)` for a handler taking `In<M>`";
-        let slot = target.decline_target_id();
+        let (slot, kind) = target.decline_target();
         let why = match self.members.last_mut() {
             // The module group loop has no decline, so a module that asks for one is
             // told so at setup rather than meeting `Full` at run time.
@@ -1374,7 +1374,7 @@ impl<'a, St, Looks> GroupBuilderCore<'a, St, Looks> {
             }
         };
         if let (Some((why, fix)), Some(setup)) = (why, self.setup.as_mut()) {
-            setup.errors.push(SetupError::new(T::decline_target_name(), why, fix));
+            setup.errors.push(SetupError::new(kind, why, fix));
         }
     }
 
@@ -1494,32 +1494,18 @@ pub struct GroupBuilder<'a, S: StateKind + Codec> {
 /// A target a native group handler may decline on ([`To`] or [`ToFamily`]).
 pub trait DeclineTarget {
     #[doc(hidden)]
-    fn decline_target_id(&self) -> u64;
-    #[doc(hidden)]
-    fn decline_target_name() -> &'static str;
+    fn decline_target(&self) -> (u64, &'static str);
 }
 
-impl<M: RequestKind + Codec> DeclineTarget for To<M>
-where
-    M::Reply: Codec,
-{
-    fn decline_target_id(&self) -> u64 {
-        self.slot_id()
-    }
-    fn decline_target_name() -> &'static str {
-        M::NAME
+impl<M: RequestKind> DeclineTarget for To<M> {
+    fn decline_target(&self) -> (u64, &'static str) {
+        (self.slot_id(), M::NAME)
     }
 }
 
-impl<M: RequestKind + Codec> DeclineTarget for ToFamily<M>
-where
-    M::Reply: Codec,
-{
-    fn decline_target_id(&self) -> u64 {
-        self.family_id()
-    }
-    fn decline_target_name() -> &'static str {
-        M::NAME
+impl<M: RequestKind> DeclineTarget for ToFamily<M> {
+    fn decline_target(&self) -> (u64, &'static str) {
+        (self.family_id(), M::NAME)
     }
 }
 

@@ -285,6 +285,17 @@ fn a_declared_member_waits_for_its_server_without_blocking_an_absent_key() {
     .unwrap()
     .unwrap();
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        rt.block_on(other.wait_for_member("a")).unwrap(),
+        Err(CallError::Gone(_))
+    ));
+    let mut ready = Box::pin(pings.wait_for_member("a"));
+    assert!(
+        ready
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
     let unrelated = other.try_send("a", Ping(0));
     let pending = pings.try_send("a", Ping(1));
     let absent = pings.try_send("b", Ping(2));
@@ -294,6 +305,7 @@ fn a_declared_member_waits_for_its_server_without_blocking_an_absent_key() {
         .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
     resume.send(()).unwrap();
     assert!(matches!(unrelated, Err(CallError::Gone(_))), "{unrelated:?}");
+    assert_eq!(rt.block_on(ready).unwrap(), Ok(()));
     assert_eq!(pending, Err(CallError::Full));
     assert!(matches!(absent, Err(CallError::Gone(_))), "{absent:?}");
     assert!(poll.is_pending(), "{poll:?}");

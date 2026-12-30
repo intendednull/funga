@@ -293,25 +293,18 @@ pub(crate) mod imp {
         kb: Vec<u8>,
         msg: M,
     ) -> Result<(), HandlerErr> {
-        let (sys, fam, core) = family_live_or_coming::<M>(id, &kb).map_err(HandlerErr::Call)?;
-        if let Member::Live(core) = core {
-            return send_or_decline_on_core::<M>(&sys, core, fam.id, msg, None);
-        }
-        // Coming: decline only if coming independently of this turn (declining rolls back this turn).
-        let from = HandlerSend::now(&sys);
-        match sys.lookup_or_coming(&fam.kind, &fam.ns, &kb, &|_| false) {
-            Ok(Member::Live(core)) => send_or_decline_on_core::<M>(&sys, core, fam.id, msg, None),
-            Err(_) => {
-                if from.txn.is_some() {
-                    sys.record_decline_refused(format!(
-                        "the handler declined on `{}` after putting its row in the same run; answered Full, \
-                         since declining rolls back the put (commit the row first, or hand on)",
-                        fam.kind
-                    ));
-                }
+        let (sys, fam, member) = family_live_or_coming::<M>(id, &kb)?;
+        match member {
+            Member::Live(core) => send_or_decline_on_core::<M>(&sys, core, fam.id, msg, None),
+            Member::Staged => {
+                sys.record_decline_refused(format!(
+                    "declining on `{}` would roll back its own put. Commit the row first or hand on",
+                    fam.kind
+                ));
                 Err(HandlerErr::Call(CallError::Full))
             }
-            Ok(_) => {
+            Member::Mounting(_) => {
+                let from = HandlerSend::now(&sys);
                 let target_id = sys.lookup_ns(&fam.kind, &fam.ns, &kb).map_or(fam.id, |c| c.id);
                 let room = sys.coming_room_watch(fam.kind.clone(), fam.ns.clone(), kb);
                 Err(from.decline(
@@ -792,7 +785,9 @@ pub(crate) mod imp {
 
     // Resolve exactly once per wait. A replacement with the same name must not
     // inherit a pending admission or an answer owed by the previous generation.
-    async fn task_target<M: RequestKind + Codec>(target: Destination) -> Result<(System, ResolvedReq<M>), CallError> {
+    pub(super) async fn task_target<M: RequestKind + Codec>(
+        target: Destination,
+    ) -> Result<(System, ResolvedReq<M>), CallError> {
         task_only()?;
         let (sys, r) = match target {
             Destination::Named(id) => resolve_req_follow::<M>(id)?,
@@ -3249,6 +3244,16 @@ impl<M: RequestKind + Codec> ToFamily<M>
 where
     M::Reply: Codec,
 {
+    /// Wait in a native task until this member has a server. This reserves no room.
+    /// An absent key or removal while mounting returns `Gone`. The next send can
+    /// still fail if the queue fills or the server goes away.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "host"))]
+    pub async fn wait_for_member(self, key: impl IntoKey<M::Key>) -> Result<(), CallError> {
+        imp::task_target::<M>(imp::Destination::Family(self.id, key.into_key().encode_key()))
+            .await
+            .map(|_| ())
+    }
+
     /// Resolve the `To<M>` for `key`. Outside setup (`build()` / `stroma_init`), this never creates
     /// a placeholder slot: it returns `Ok(to)` for a live member, `Err(Full)` while the member is
     /// still being mounted, and `Err(Gone)` if nobody serves or is about to serve `key`.
