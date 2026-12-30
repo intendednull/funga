@@ -87,7 +87,7 @@ pub use params::{
 pub use params::{IsLocal, NotLocal};
 pub use pass::{ChainTuple, PassMode};
 pub use plugin::{
-    EntryRet, GroupBuilder, GroupSlots, KeyedPlugins, LocalGroupBuilder, LongWork, PairGroupBuilder,
+    DeclineTarget, EntryRet, GroupBuilder, GroupSlots, KeyedPlugins, LocalGroupBuilder, LongWork, PairGroupBuilder,
     PairLocalGroupBuilder, Plugin, Setup, SetupError, qualify_kind,
 };
 

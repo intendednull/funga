@@ -233,3 +233,73 @@ fn a_handle_from_outside_finds_the_family_again() {
         rt.remove(m);
     });
 }
+
+#[test]
+fn a_declared_member_waits_for_its_server_without_blocking_an_absent_key() {
+    use funga_stroma::ToFamily;
+    use std::sync::mpsc;
+
+    #[derive(Debug, Clone, Message)]
+    #[message(name = "family_lifetime/Ping@1", key = String, reply = u64)]
+    struct Ping(u64);
+
+    struct Mount(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Plugin for Mount {
+        type Face = (To<Edit>, ToFamily<Ping>);
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let rows = s.family_slot::<Row>("members");
+            let ask = s.message::<Edit>(());
+            s.actor(edit, (ask, rows));
+            let pings = s.to_family_in::<Ping>("pings");
+            s.for_each_in(rows, move |id, _, child| {
+                let ping = child.message_in::<Ping>("pings", id);
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+                child.actor(|m: In<Ping>| Reply(m.0), ping);
+                Ok(())
+            });
+            Ok((ask, pings))
+        }
+    }
+    struct Elsewhere;
+    impl Plugin for Elsewhere {
+        type Face = ToFamily<Ping>;
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            Ok(s.to_family_in::<Ping>("other"))
+        }
+    }
+    let rt = Runtime::builder().native_workers(4).build();
+    let (_, other) = rt.add(Elsewhere, ()).unwrap();
+    let missing = rt
+        .block_on(other.ask_timeout("a", Ping(0), Duration::from_millis(100)))
+        .unwrap();
+    assert!(matches!(missing, Err(CallError::Gone(_))), "{missing:?}");
+    let (started, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (_, (edit, pings)) = rt.add(Mount(started, wait), ()).unwrap();
+    rt.block_on(edit.ask(Edit {
+        id: "a".into(),
+        to: Some(1),
+    }))
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let unrelated = other.try_send("a", Ping(0));
+    let pending = pings.try_send("a", Ping(1));
+    let absent = pings.try_send("b", Ping(2));
+    let mut send = std::pin::pin!(pings.send("a", Ping(3)));
+    let poll = send
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    resume.send(()).unwrap();
+    assert!(matches!(unrelated, Err(CallError::Gone(_))), "{unrelated:?}");
+    assert_eq!(pending, Err(CallError::Full));
+    assert!(matches!(absent, Err(CallError::Gone(_))), "{absent:?}");
+    assert!(poll.is_pending(), "{poll:?}");
+    assert_eq!(
+        rt.block_on(pings.ask_timeout("a", Ping(4), Duration::from_secs(2)))
+            .unwrap(),
+        Ok(4)
+    );
+}

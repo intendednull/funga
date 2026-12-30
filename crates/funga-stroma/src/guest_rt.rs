@@ -181,6 +181,7 @@ struct InternEntry {
     key_bytes: Vec<u8>,
     fp: u64,
     raw: u64,
+    family: Option<u32>,
 }
 
 type GuestEntryFn = fn(&mut Setup) -> Result<(), SetupError>;
@@ -270,7 +271,7 @@ thread_local! {
     static ROOT_HANDLE: RefCell<Option<PluginHandle>> = const { RefCell::new(None) };
 
     static HANDLE_INTERN: RefCell<Vec<InternEntry>> = const { RefCell::new(Vec::new()) };
-    static HANDLE_INTERN_IDX: RefCell<BTreeMap<GuestInternKey, u32>> = const { RefCell::new(BTreeMap::new()) };
+    static HANDLE_INTERN_IDX: RefCell<BTreeMap<(GuestInternKey, Option<u32>), u32>> = const { RefCell::new(BTreeMap::new()) };
     static LAZY_OPENED: RefCell<BTreeMap<GuestInternKey, u64>> = const { RefCell::new(BTreeMap::new()) };
 
     static LOG_SEQ: RefCell<HashMap<(u32, &'static str), u64>> = RefCell::new(HashMap::new());
@@ -835,7 +836,22 @@ pub(crate) fn intern_handle_ns_fp(
     fp: u64,
     raw: u64,
 ) -> u32 {
-    let k = (kind.clone(), shape, ns.clone(), key_bytes.clone());
+    intern_entry((kind, shape, ns, key_bytes), fp, raw, None)
+}
+
+pub(crate) fn intern_target<M: RequestKind>(family: u32, key: Vec<u8>) -> u32 {
+    let entry = (
+        std::borrow::Cow::Borrowed(M::NAME),
+        SHAPE_REQUEST,
+        intern_ns_bytes(family),
+        key,
+    );
+    intern_entry(entry, M::KIND_FP, 0, (!IN_SETUP.with(Cell::get)).then_some(family))
+}
+
+fn intern_entry(entry: GuestInternKey, fp: u64, raw: u64, family: Option<u32>) -> u32 {
+    let k = (entry.clone(), family);
+    let (kind, shape, ns, key_bytes) = entry;
     if let Some(id) = HANDLE_INTERN_IDX.with(|m| m.borrow().get(&k).copied()) {
         HANDLE_INTERN.with(|t| {
             if let Some(e) = t.borrow_mut().get_mut(id as usize) {
@@ -859,6 +875,7 @@ pub(crate) fn intern_handle_ns_fp(
             key_bytes,
             fp,
             raw,
+            family,
         });
         idx
     });
@@ -904,6 +921,14 @@ pub(crate) fn resolve_handle(raw: u64, intern: u32) -> Result<u64, CallError> {
                 .is_some_and(|c| c.generation == g && c.entry.is_some())
         });
         return if ok { Ok(raw) } else { Err(CallError::InvalidHandle) };
+    }
+    if member(raw, intern).is_some() {
+        return Err(CallError::Refused(Refusal::new(
+            "family member",
+            "call",
+            RefusalReason::UndeclaredSendTarget,
+            "use try_send_dynamic or ask for a dynamic family member",
+        )));
     }
     let meta = HANDLE_INTERN.with(|t| {
         t.borrow()
@@ -1633,41 +1658,86 @@ fn alloc_call_id() -> u64 {
     })
 }
 
+// A guest cannot check a dynamic member synchronously. Keep its family and key
+// until the awaited call, without opening a host handle for every missed key.
+fn member(raw: u64, intern: u32) -> Option<(u32, Vec<u8>)> {
+    if raw != 0 {
+        return None;
+    }
+    HANDLE_INTERN.with(|t| {
+        let entries = t.borrow();
+        let entry = entries.get(intern as usize)?;
+        Some((entry.family?, entry.key_bytes.clone()))
+    })
+}
+
+pub(crate) fn ask_target<M: RequestKind>(raw: u64, intern: u32) -> GuestAskTarget {
+    match member(raw, intern) {
+        Some((family, key)) => GuestAskTarget::Family {
+            fh: 0,
+            intern: family,
+            kind: M::NAME,
+            key,
+        },
+        None => GuestAskTarget::Handle { raw, intern },
+    }
+}
+
+pub(crate) enum GuestAskTarget {
+    Handle {
+        raw: u64,
+        intern: u32,
+    },
+    Family {
+        fh: u64,
+        intern: u32,
+        kind: &'static str,
+        key: Vec<u8>,
+    },
+}
+
 pub(crate) fn poll_ask<R: Codec>(
-    raw_handle: &mut u64,
-    intern: u32,
+    target: &mut GuestAskTarget,
     msg: &mut Option<Vec<u8>>,
     limit: Option<crate::v2_wire::CallLimit>,
     call_id: &mut u64,
     cx: &mut Context<'_>,
 ) -> Poll<Result<R, CallError>> {
     if let Some(m) = msg.take() {
-        let h = match resolve_handle(*raw_handle, intern) {
-            Ok(h) => {
-                *raw_handle = h;
-                h
-            }
-            Err(e) => return Poll::Ready(Err(e)),
-        };
-        let (wid, _) = unpack_raw(h);
         let cid = alloc_call_id();
         let cur_actor = CUR_ACTOR.with(Cell::get);
-        OUTBOX.with(|o| {
-            o.borrow_mut().write_call(cur_actor, cid, wid, limit, &m);
-        });
+        match target {
+            GuestAskTarget::Handle { raw, intern } => {
+                let h = match resolve_handle(*raw, *intern) {
+                    Ok(h) => {
+                        *raw = h;
+                        h
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                };
+                OUTBOX.with(|o| o.borrow_mut().write_call(cur_actor, cid, unpack_raw(h).0, limit, &m));
+            }
+            GuestAskTarget::Family { fh, intern, kind, key } => {
+                let wid = unpack_raw(resolve_family_handle(*fh, *intern)?).0;
+                OUTBOX.with(|o| {
+                    o.borrow_mut()
+                        .write_call_family(cur_actor, cid, wid, kind, key, limit, &m)
+                });
+            }
+        }
         *call_id = cid;
     }
     let cid = *call_id;
     if let Some(AsyncReply::Call { status, payload, .. }) = REPLIES.with(|r| r.borrow_mut().remove(&cid)) {
-        WAITERS.with(|w| {
-            w.borrow_mut().remove(&cid);
-        });
+        WAITERS.with(|w| w.borrow_mut().remove(&cid));
         *call_id = 0;
-        return Poll::Ready(decode_call_reply::<R>(*raw_handle, status, &payload));
+        let raw_h = match *target {
+            GuestAskTarget::Handle { raw, .. } => raw,
+            GuestAskTarget::Family { .. } => 0,
+        };
+        return Poll::Ready(decode_call_reply::<R>(raw_h, status, &payload));
     }
-    WAITERS.with(|w| {
-        w.borrow_mut().insert(cid, cx.waker().clone());
-    });
+    WAITERS.with(|w| w.borrow_mut().insert(cid, cx.waker().clone()));
     Poll::Pending
 }
 
@@ -1751,17 +1821,10 @@ impl Future for GuestSendFut {
                     key,
                     msg,
                 } => {
-                    let resolved_fh = if fh == 0 && intern == 0 {
-                        0
-                    } else {
-                        match resolve_family_handle(fh, intern) {
-                            Ok(h) => unpack_raw(h).0,
-                            Err(_) => 0,
-                        }
-                    };
+                    let wid = unpack_raw(resolve_family_handle(fh, intern)?).0;
                     OUTBOX.with(|o| {
                         o.borrow_mut()
-                            .write_send_async_family_key(cur_actor, cid, resolved_fh, kind, &key, &msg);
+                            .write_send_async_family_key(cur_actor, cid, wid, kind, &key, &msg)
                     });
                 }
                 GuestSendAsyncInit::DynamicSlot { kind, key, msg } => {
@@ -1815,10 +1878,19 @@ impl Drop for GuestSendFut {
 pub(crate) fn send_async_handle_guest<M: RequestKind + Codec>(raw: u64, intern: u32, msg: &M) -> SendFut {
     SendFut {
         inner: crate::handles::imp::SendFutInner::Guest(GuestSendFut {
-            init: Some(GuestSendAsyncInit::Handle {
-                raw,
-                intern,
-                msg: msg.to_bytes(),
+            init: Some(match member(raw, intern) {
+                Some((family, key)) => GuestSendAsyncInit::FamilyKey {
+                    fh: 0,
+                    intern: family,
+                    kind: M::NAME,
+                    key,
+                    msg: msg.to_bytes(),
+                },
+                None => GuestSendAsyncInit::Handle {
+                    raw,
+                    intern,
+                    msg: msg.to_bytes(),
+                },
             }),
             call_id: 0,
         }),

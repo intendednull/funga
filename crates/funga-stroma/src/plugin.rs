@@ -1348,12 +1348,9 @@ impl<'a, St, Looks> GroupBuilderCore<'a, St, Looks> {
         false
     }
 
-    fn declines_on<M: RequestKind + Codec>(&mut self, target: &To<M>)
-    where
-        M::Reply: Codec,
-    {
+    fn declines_on<T: DeclineTarget>(&mut self, target: &T) {
         const FIX: &str = "write `.on_with(msg, handler, ..).declines_on(&target)` for a handler taking `In<M>`";
-        let slot = target.slot_id();
+        let slot = target.decline_target_id();
         let why = match self.members.last_mut() {
             // The module group loop has no decline, so a module that asks for one is
             // told so at setup rather than meeting `Full` at run time.
@@ -1377,7 +1374,7 @@ impl<'a, St, Looks> GroupBuilderCore<'a, St, Looks> {
             }
         };
         if let (Some((why, fix)), Some(setup)) = (why, self.setup.as_mut()) {
-            setup.errors.push(SetupError::new(M::NAME, why, fix));
+            setup.errors.push(SetupError::new(T::decline_target_name(), why, fix));
         }
     }
 
@@ -1494,6 +1491,38 @@ pub struct GroupBuilder<'a, S: StateKind + Codec> {
     slot: StateSlot<S>,
 }
 
+/// A target a native group handler may decline on ([`To`] or [`ToFamily`]).
+pub trait DeclineTarget {
+    #[doc(hidden)]
+    fn decline_target_id(&self) -> u64;
+    #[doc(hidden)]
+    fn decline_target_name() -> &'static str;
+}
+
+impl<M: RequestKind + Codec> DeclineTarget for To<M>
+where
+    M::Reply: Codec,
+{
+    fn decline_target_id(&self) -> u64 {
+        self.slot_id()
+    }
+    fn decline_target_name() -> &'static str {
+        M::NAME
+    }
+}
+
+impl<M: RequestKind + Codec> DeclineTarget for ToFamily<M>
+where
+    M::Reply: Codec,
+{
+    fn decline_target_id(&self) -> u64 {
+        self.family_id()
+    }
+    fn decline_target_name() -> &'static str {
+        M::NAME
+    }
+}
+
 impl<'a, S: StateKind + Codec> GroupBuilder<'a, S> {
     /// Declare an additional synchronous `To<M>` send target shared by handlers in this group.
     pub fn declare_send_target<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
@@ -1580,14 +1609,11 @@ impl<'a, S: StateKind + Codec> GroupBuilder<'a, S> {
         self
     }
 
-    /// The handler just added may decline its input while `target` is full:
-    /// it returns `target.send_or_decline(msg)?`'s decline, is rolled back, and its
-    /// input stays first in its queue until `target` has room, so the producer's waiting send
-    /// waits. Repeat for each target. Message handlers (`In<M>`) only.
-    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
-    where
-        M::Reply: Codec,
-    {
+    /// The handler just added may decline its input while `target` (a [`To`] or [`ToFamily`]) is
+    /// full or a family member is still being mounted: it returns `target.send_or_decline(..)?`'s
+    /// decline, is rolled back, and its input stays first in its queue until `target` has room, so
+    /// the producer's waiting send waits. Repeat for each target. Message handlers (`In<M>`) only.
+    pub fn declines_on<T: DeclineTarget>(mut self, target: &T) -> Self {
         self.core.declines_on(target);
         self
     }
@@ -1732,14 +1758,11 @@ impl<'a, S: StateKind + Codec, L: Send + 'static> LocalGroupBuilder<'a, S, L> {
         self
     }
 
-    /// The handler just added may decline its input while `target` is full:
-    /// it returns `target.send_or_decline(msg)?`'s decline, is rolled back, and its
-    /// input stays first in its queue until `target` has room, so the producer's waiting send
-    /// waits. Repeat for each target. Message handlers (`In<M>`) only.
-    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
-    where
-        M::Reply: Codec,
-    {
+    /// The handler just added may decline its input while `target` (a [`To`] or [`ToFamily`]) is
+    /// full or a family member is still being mounted: it returns `target.send_or_decline(..)?`'s
+    /// decline, is rolled back, and its input stays first in its queue until `target` has room, so
+    /// the producer's waiting send waits. Repeat for each target. Message handlers (`In<M>`) only.
+    pub fn declines_on<T: DeclineTarget>(mut self, target: &T) -> Self {
         self.core.declines_on(target);
         self
     }
@@ -1880,10 +1903,7 @@ impl<'a, A: StateKind + Codec, B: StateKind + Codec> PairGroupBuilder<'a, A, B> 
     }
 
     /// See [`GroupBuilder::declines_on`].
-    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
-    where
-        M::Reply: Codec,
-    {
+    pub fn declines_on<T: DeclineTarget>(mut self, target: &T) -> Self {
         self.core.declines_on(target);
         self
     }
@@ -2000,10 +2020,7 @@ impl<'a, A: StateKind + Codec, B: StateKind + Codec, L: Send + 'static> PairLoca
     }
 
     /// See [`GroupBuilder::declines_on`].
-    pub fn declines_on<M: RequestKind + Codec>(mut self, target: &To<M>) -> Self
-    where
-        M::Reply: Codec,
-    {
+    pub fn declines_on<T: DeclineTarget>(mut self, target: &T) -> Self {
         self.core.declines_on(target);
         self
     }

@@ -27,9 +27,9 @@ use funga_stroma::decl::{
     SPAWN_MODE_MULTI_WATCH,
 };
 use funga_stroma::v2_wire::{
-    AsyncReply, FAM_FLAG_DYNAMIC_INSTANCE, FAM_FLAG_MSG, FAM_FLAG_OPTIONAL, FAM_FLAG_WRITABLE, FamilyReadQueryRef,
-    FamilyReadReplyBody, InitEntry, OPEN_FLAG_DECLARE, OPEN_FLAG_DYNAMIC_INSTANCE, OPEN_FLAG_OPTIONAL,
-    OPEN_FLAG_PRIVATE, OpRef, OutboxIter, PatternUpdate, REPLY_STATUS_CALL_ERR, REPLY_STATUS_OK,
+    AsyncReply, CallTargetRef, FAM_FLAG_DYNAMIC_INSTANCE, FAM_FLAG_MSG, FAM_FLAG_OPTIONAL, FAM_FLAG_WRITABLE,
+    FamilyReadQueryRef, FamilyReadReplyBody, InitEntry, OPEN_FLAG_DECLARE, OPEN_FLAG_DYNAMIC_INSTANCE,
+    OPEN_FLAG_OPTIONAL, OPEN_FLAG_PRIVATE, OpRef, OutboxIter, PatternUpdate, REPLY_STATUS_CALL_ERR, REPLY_STATUS_OK,
     REPLY_STATUS_ONEWAY_OK, RawKeyRange, RawProbeFamQuery, RawProbeReq, RawProbeResp, RawWindowSpec, SHAPE_EVENT,
     SHAPE_REQUEST, SHAPE_STATE, SLEEP_FLAG_HAS_STAGED, SLEEP_FLAG_PERIODIC, SeededSlot, SendAsyncTargetRef, SlotUpdate,
     SpawnSpecV2, WINDOW_MODE_AROUND, WindowUpdate, WireBudget,
@@ -7600,7 +7600,7 @@ impl HostState {
                 OpRef::Call {
                     actor_id,
                     call_id,
-                    handle,
+                    target,
                     limit,
                     req,
                 } => {
@@ -7608,7 +7608,7 @@ impl HostState {
                         p2.new_outbound.push(call_id);
                     }
                     self.m.boundary.calls_out.fetch_add(1, Ordering::Relaxed);
-                    self.handle_async_call(actor_id, call_id, handle, limit, req);
+                    self.handle_async_call(actor_id, call_id, target, limit, req);
                 }
                 OpRef::CancelCall { call_id } => {
                     calls.retain(|c| !matches!(c, OpRef::Call { call_id: c, .. } if *c == call_id));
@@ -7870,14 +7870,14 @@ impl HostState {
             if let OpRef::Call {
                 actor_id,
                 call_id,
-                handle,
+                target,
                 limit,
                 req,
             } = op
                 && (actor_id == 0 || self.actor_by_idx(actor_id).is_some_and(|ga| ga.alive))
             {
                 self.m.boundary.calls_out.fetch_add(1, Ordering::Relaxed);
-                self.handle_async_call(actor_id, call_id, handle, limit, req);
+                self.handle_async_call(actor_id, call_id, target, limit, req);
             }
         }
         Ok(())
@@ -7963,19 +7963,44 @@ impl HostState {
         })
     }
 
+    fn resolve_call_handle(&mut self, wid: u32) -> Result<Open, CallError> {
+        let _ = self.try_rebind_handle(wid);
+        if let Some(hd) = self.handle(wid) {
+            return self.m.may_handle(hd, Dir::Call).map_err(CallError::Refused);
+        }
+        Err(CallError::InvalidHandle)
+    }
+
+    fn resolve_family_target(&self, actor_id: u32, fh: u32, kind: &str, key: &[u8]) -> Result<Open, CallError> {
+        let (eff_kind, ns, declared) = match self.family_handle(fh) {
+            Some(fe) => (fe.kind().to_string(), fe.ns().to_vec(), fe.declared_kind.clone()),
+            None => {
+                let rk = crate::decl::resolve_kind_for_module(kind, &self.m.name);
+                (self.m.resolve_imported_kind(&rk), Vec::new(), rk)
+            }
+        };
+        self.may_target(
+            actor_id,
+            &eff_kind,
+            &ns,
+            key,
+            &declared,
+            "has no live listener for this key",
+        )
+    }
+
     fn handle_async_call(
         &mut self,
         actor_id: u32,
         call_id: u64,
-        handle: u32,
+        target: CallTargetRef<'_>,
         limit: Option<funga_stroma::v2_wire::CallLimit>,
         req_bytes: &[u8],
     ) {
         let owner = (actor_id != 0).then_some(actor_id);
-        let _ = self.try_rebind_handle(handle);
-        let asked = match self.handle(handle) {
-            Some(hd) => self.m.may_handle(hd, Dir::Call).map_err(CallError::Refused),
-            None => Err(CallError::InvalidHandle),
+        let asked = match target {
+            CallTargetRef::Handle(wid) => self.resolve_call_handle(wid),
+            CallTargetRef::FamilyKey { fh, kind, key } => self.resolve_family_target(actor_id, fh, kind, key),
         };
         let target = match asked {
             Ok(target) => target,
@@ -8152,23 +8177,8 @@ impl HostState {
         }
         // Asked before anything is looked up: whether there is such a slot is for those to know who may use it.
         let asked = match target {
-            SendAsyncTargetRef::Handle(wid) => {
-                let _ = self.try_rebind_handle(wid);
-                match self.handle(wid) {
-                    Some(hd) => self.m.may_handle(hd, Dir::Call).map_err(CallError::Refused),
-                    None => Err(CallError::InvalidHandle),
-                }
-            }
-            SendAsyncTargetRef::FamilyKey { fh, kind, key } => {
-                let (eff_kind, ns, declared) = match self.family_handle(fh) {
-                    Some(fe) => (fe.kind().to_string(), fe.ns().to_vec(), fe.declared_kind.clone()),
-                    None => {
-                        let rk = crate::decl::resolve_kind_for_module(kind, &self.m.name);
-                        (self.m.resolve_imported_kind(&rk), Vec::new(), rk)
-                    }
-                };
-                self.may_target(&eff_kind, &ns, key, &declared, "has no live listener for this key")
-            }
+            SendAsyncTargetRef::Handle(wid) => self.resolve_call_handle(wid),
+            SendAsyncTargetRef::FamilyKey { fh, kind, key } => self.resolve_family_target(actor_id, fh, kind, key),
             SendAsyncTargetRef::DynamicSlot { kind, key } => {
                 let rk = crate::decl::resolve_kind_for_module(kind, &self.m.name);
                 let eff_kind = self.m.resolve_imported_kind(&rk);
@@ -8179,7 +8189,7 @@ impl HostState {
                         .any(|n| n.covers_kind(&rk) && n.dir() == "call")
                 };
                 if covered {
-                    self.may_target(&eff_kind, &[], key, &rk, "not found")
+                    self.may_target(actor_id, &eff_kind, &[], key, &rk, "not found")
                 } else {
                     let rk = cut(&rk, MAX_KIND_LEN);
                     let r = Refusal::new(
@@ -8299,22 +8309,44 @@ impl HostState {
     }
 
     /// The request slot of that name, to send to. Not counted yet.
-    fn may_target(&self, kind: &str, ns: &[u8], key: &[u8], declared: &str, absent: &str) -> Result<Open, CallError> {
-        match self.m.may_named(kind, ns, key, Dir::Call) {
-            Ok(Some(open)) => Ok(open),
-            // To ask for what is not there is a use too: how often a module may do that has the same limit.
-            Ok(None) => match self.m.ask_named(kind, ns, key, Dir::Call) {
-                Err(CallError::Refused(mut r)) => {
-                    r.target = cut(declared, MAX_KIND_LEN).to_string();
-                    Err(CallError::Refused(r))
-                }
-                _ => Err(CallError::Gone(format!("send target `{declared}` {absent}"))),
-            },
-            Err(CallError::Refused(mut r)) => {
+    /// If no live slot exists yet, checks whether one is coming (`Full`) or absent (`Gone`).
+    fn may_target(
+        &self,
+        actor_id: u32,
+        kind: &str,
+        ns: &[u8],
+        key: &[u8],
+        declared: &str,
+        absent: &str,
+    ) -> Result<Open, CallError> {
+        let map_err = |e| match e {
+            CallError::Refused(mut r) => {
                 r.target = cut(declared, MAX_KIND_LEN).to_string();
-                Err(CallError::Refused(r))
+                CallError::Refused(r)
             }
-            Err(e) => Err(e),
+            e => e,
+        };
+        if let Some(open) = self.m.may_named(kind, ns, key, Dir::Call).map_err(map_err)? {
+            return Ok(open);
+        }
+        // To ask for what is not there is a use too: how often a module may do that has the same limit.
+        let _ = self.m.ask_named(kind, ns, key, Dir::Call).map_err(map_err)?;
+        let staged = |f| {
+            self.pending_turns
+                .get(&actor_id)
+                .is_some_and(|pt| pt.txn.has_staged_family_key(f, key))
+        };
+        if let Some(fam) = self.m.sys.lookup_family_scoped(kind, ns) {
+            self.m.sys.make_way(kind, &fam, key, &staged);
+        }
+        match self.m.sys.lookup_or_coming(kind, ns, key, &staged) {
+            Ok(funga_stroma_core::coming::Member::Live(_)) => self
+                .m
+                .may_named(kind, ns, key, Dir::Call)
+                .map_err(map_err)?
+                .ok_or_else(|| CallError::Gone(format!("send target `{declared}` {absent}"))),
+            Ok(_) => Err(CallError::Full),
+            Err(_) => Err(CallError::Gone(format!("send target `{declared}` {absent}"))),
         }
     }
 

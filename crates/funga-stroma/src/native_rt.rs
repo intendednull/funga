@@ -1499,7 +1499,7 @@ fn decline_refusal(
     sys: &System,
 ) -> Option<String> {
     let label = &d.label;
-    if !declared.contains(&d.target) {
+    if !declared.contains(&d.target) && !(d.family != 0 && declared.contains(&d.family)) {
         return Some(format!(
             "the `{kind}` handler declined on `{label}`, which it did not declare; answered Full. \
              Declare it in build: `.on_with(..).declines_on(&target)`"
@@ -7600,7 +7600,7 @@ impl NativeSetupInner {
             };
         }
         let own_scope = rec.own_scope;
-        let coming = sys.note_mounter(fam_idx.clone(), None);
+        let coming = sys.note_mounter_in(fam_idx.clone(), None, Some(self.scope));
         let pass = self.pass.clone();
         let pass_mode = self.pass_mode;
         let rec2 = rec.clone();

@@ -989,7 +989,7 @@ impl ModShared {
         dir: Dir,
         ask: impl FnOnce(&Self, &Place<'_>, Dir) -> Result<T, Refusal>,
     ) -> Result<Option<Open>, CallError> {
-        let there = self.sys.lookup_ns(kind, ns, key).filter(|c| !c.is_gone());
+        let there = self.sys.lookup_ns(kind, ns, key).filter(|c| c.is_live_member());
         let p = Place {
             core: there.as_deref(),
             ..Place::named(kind, ns, key)

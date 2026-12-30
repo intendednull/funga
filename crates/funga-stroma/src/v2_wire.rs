@@ -227,6 +227,7 @@ pub const OP_RANDOM_BYTES: u8 = 35;
 pub const OP_NAMED_TIMER_ARM: u8 = 36;
 pub const OP_NAMED_TIMER_CANCEL: u8 = 37;
 pub const OP_RAW_PROBE: u8 = 38;
+pub const OP_CALL_FAMILY: u8 = 39;
 
 pub const OP_LOG: u8 = 40;
 pub const OP_DECODE_FAIL: u8 = 41;
@@ -1548,11 +1549,7 @@ impl OutboxWriter {
         self.op_count = self.op_count.saturating_add(1);
     }
 
-    pub fn write_call(&mut self, actor_id: u32, call_id: u64, handle: u32, limit: Option<CallLimit>, req: &[u8]) {
-        self.begin_op(OP_CALL);
-        actor_id.encode(&mut self.buf);
-        call_id.encode(&mut self.buf);
-        handle.encode(&mut self.buf);
+    fn put_call_limit(&mut self, limit: Option<CallLimit>) {
         match limit {
             None => {
                 0u8.encode(&mut self.buf);
@@ -1563,6 +1560,36 @@ impl OutboxWriter {
                 l.ms.encode(&mut self.buf);
             }
         }
+    }
+
+    pub fn write_call(&mut self, actor_id: u32, call_id: u64, handle: u32, limit: Option<CallLimit>, req: &[u8]) {
+        self.begin_op(OP_CALL);
+        actor_id.encode(&mut self.buf);
+        call_id.encode(&mut self.buf);
+        handle.encode(&mut self.buf);
+        self.put_call_limit(limit);
+        self.put_bytes(req);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_call_family(
+        &mut self,
+        actor_id: u32,
+        call_id: u64,
+        fh: u32,
+        kind: &str,
+        key: &[u8],
+        limit: Option<CallLimit>,
+        req: &[u8],
+    ) {
+        self.begin_op(OP_CALL_FAMILY);
+        actor_id.encode(&mut self.buf);
+        call_id.encode(&mut self.buf);
+        fh.encode(&mut self.buf);
+        self.put_str(kind);
+        self.put_bytes(key);
+        self.put_call_limit(limit);
         self.put_bytes(req);
         self.op_count = self.op_count.saturating_add(1);
     }
@@ -1784,6 +1811,12 @@ impl OutboxWriter {
 
 // Zero-copy OutboxIter<'a> (Host Parser)
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallTargetRef<'a> {
+    Handle(u32),
+    FamilyKey { fh: u32, kind: &'a str, key: &'a [u8] },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendAsyncTargetRef<'a> {
     Handle(u32),
@@ -1911,7 +1944,7 @@ pub enum OpRef<'a> {
     Call {
         actor_id: u32,
         call_id: u64,
-        handle: u32,
+        target: CallTargetRef<'a>,
         limit: Option<CallLimit>,
         req: &'a [u8],
     },
@@ -2169,10 +2202,18 @@ impl<'a> OutboxIter<'a> {
                 actor_id: u32::decode(&mut self.r)?,
                 committed: take_bool(&mut self.r)?,
             },
-            OP_CALL => {
+            tag @ (OP_CALL | OP_CALL_FAMILY) => {
                 let actor_id = u32::decode(&mut self.r)?;
                 let call_id = u64::decode(&mut self.r)?;
-                let handle = u32::decode(&mut self.r)?;
+                let target = if tag == OP_CALL {
+                    CallTargetRef::Handle(u32::decode(&mut self.r)?)
+                } else {
+                    CallTargetRef::FamilyKey {
+                        fh: u32::decode(&mut self.r)?,
+                        kind: take_str(&mut self.r)?,
+                        key: take_slice(&mut self.r)?,
+                    }
+                };
                 let limited = u8::decode(&mut self.r)?;
                 let ms = u64::decode(&mut self.r)?;
                 let limit = match limited {
@@ -2185,7 +2226,7 @@ impl<'a> OutboxIter<'a> {
                 OpRef::Call {
                     actor_id,
                     call_id,
-                    handle,
+                    target,
                     limit,
                     req,
                 }
