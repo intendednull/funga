@@ -1052,18 +1052,22 @@ trait NativeGroupHost: Send + 'static {
     fn wait_ready(&self, stopw: &mut funga_stroma_core::notify::FlagWait) -> impl Future<Output = bool> + Send;
     fn set_ready(&self);
     fn load(&self, looks: Self::Looks) -> Option<Self::Working>;
-    #[allow(clippy::too_many_arguments)]
-    fn commit(
+    fn stage(
         &self,
         sys: &System,
-        actor_id: u64,
-        pass: Option<&Arc<NativePassEngine>>,
-        new_state: Option<Self::Working>,
-        should_pub: bool,
+        txn: &mut WriteTxn,
+        state: Self::Working,
         looks: Self::Looks,
-        committed: funga_stroma_core::WriteTxn,
-    );
+    ) -> Result<GroupWrites<'_>, CallError>;
 }
+
+struct GroupOrigin<'a> {
+    slot: u64,
+    value: Arc<dyn Any + Send + Sync>,
+    is_equal: &'a OutIsEqualFn,
+}
+
+type GroupWrites<'a> = [Option<GroupOrigin<'a>>; 2];
 
 fn load_one_state<S: StateKind + Codec>(
     res: &crate::handles::imp::ResolvedState<S>,
@@ -1129,39 +1133,46 @@ impl<S: StateKind + Codec> NativeGroupHost for SingleGroupHost<S> {
         load_one_state(&self.state_res, looks)
     }
 
-    #[inline]
-    fn commit(
+    fn stage(
         &self,
         sys: &System,
-        actor_id: u64,
-        pass: Option<&Arc<NativePassEngine>>,
-        new_state: Option<GroupState<S>>,
-        should_pub: bool,
+        txn: &mut WriteTxn,
+        state: GroupState<S>,
         looks: bool,
-        mut committed: funga_stroma_core::WriteTxn,
-    ) {
-        if let Some(GroupState::Own(st_val)) = new_state
-            && should_pub
-            && !looks
-        {
-            let arc: Arc<dyn Any + Send + Sync> = Arc::new(Arc::new(st_val));
-            if let Some(p) = pass {
-                p.commit_pass_with_txn(
-                    actor_id,
-                    self.state_core.id,
-                    arc,
-                    &self.state_out.is_equal,
-                    &self.state_out.stage_arc,
-                    committed,
-                );
-                return;
+    ) -> Result<GroupWrites<'_>, CallError> {
+        Ok([self.stage_one(sys, txn, state, looks)?, None])
+    }
+}
+
+impl<S: StateKind + Codec> SingleGroupHost<S> {
+    fn stage_one(
+        &self,
+        sys: &System,
+        txn: &mut WriteTxn,
+        state: GroupState<S>,
+        looks: bool,
+    ) -> Result<Option<GroupOrigin<'_>>, CallError> {
+        let GroupState::Own(value) = state else { return Ok(None) };
+        if looks {
+            return Ok(None);
+        }
+        let value = Arc::new(value);
+        match &self.state_res {
+            crate::handles::imp::ResolvedState::Typed(r) => {
+                sys.check_write(r, &*value)?;
+                r.stage_into_txn(sys, txn, value.clone(), None)?;
             }
-            let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-            (self.state_out.stage_arc)(sys, &mut committed, arc);
+            crate::handles::imp::ResolvedState::Erased(core, st) => {
+                core.check_write(funga_stroma_core::seam::current_actor())?;
+                sys.check_state(Some(core), &*value)?;
+                sys.stage_state_erased(txn, core.clone(), st.clone(), value.to_bytes(), None);
+            }
         }
-        if !committed.is_empty() {
-            sys.commit_txn(committed);
-        }
+        Ok(Some(GroupOrigin {
+            slot: self.state_core.id,
+            value: Arc::new(value),
+            is_equal: &self.state_out.is_equal,
+        }))
     }
 }
 
@@ -1187,79 +1198,28 @@ impl<A: StateKind + Codec, B: StateKind + Codec> NativeGroupHost for PairGroupHo
         Some((self.a.load(looks.0)?, self.b.load(looks.1)?))
     }
 
-    fn commit(
+    fn stage(
         &self,
         sys: &System,
-        actor_id: u64,
-        pass: Option<&Arc<NativePassEngine>>,
-        new_state: Option<PairGroupState<A, B>>,
-        should_pub: bool,
-        looks: (bool, bool),
-        mut committed: funga_stroma_core::WriteTxn,
-    ) {
-        let (wr_a, wr_b) = match new_state {
-            Some((a, b)) if should_pub => (
-                match a {
-                    GroupState::Own(v) if !looks.0 => Some(v),
-                    _ => None,
-                },
-                match b {
-                    GroupState::Own(v) if !looks.1 => Some(v),
-                    _ => None,
-                },
-            ),
-            _ => (None, None),
-        };
-        match (wr_a, wr_b) {
-            (Some(a), Some(b)) => {
-                let arc_a: Arc<dyn Any + Send + Sync> = Arc::new(Arc::new(a));
-                let arc_b: Arc<dyn Any + Send + Sync> = Arc::new(Arc::new(b));
-                if let Some(p) = pass {
-                    p.commit_pass_pair_with_txn(
-                        actor_id,
-                        self.a.state_core.id,
-                        arc_a,
-                        &self.a.state_out.is_equal,
-                        &self.a.state_out.stage_arc,
-                        self.b.state_core.id,
-                        arc_b,
-                        &self.b.state_out.is_equal,
-                        &self.b.state_out.stage_arc,
-                        committed,
-                    );
-                    return;
-                }
-                {
-                    let _ag = funga_stroma_core::seam::enter_actor(actor_id);
-                    (self.a.state_out.stage_arc)(sys, &mut committed, arc_a);
-                    (self.b.state_out.stage_arc)(sys, &mut committed, arc_b);
-                }
-                sys.commit_txn(committed);
-            }
-            (Some(a), None) => {
-                self.a
-                    .commit(sys, actor_id, pass, Some(GroupState::Own(a)), true, false, committed);
-            }
-            (None, Some(b)) => {
-                self.b
-                    .commit(sys, actor_id, pass, Some(GroupState::Own(b)), true, false, committed);
-            }
-            (None, None) => {
-                if !committed.is_empty() {
-                    sys.commit_txn(committed);
-                }
-            }
-        }
+        txn: &mut WriteTxn,
+        state: Self::Working,
+        looks: Self::Looks,
+    ) -> Result<GroupWrites<'_>, CallError> {
+        Ok([
+            self.a.stage_one(sys, txn, state.0, looks.0)?,
+            self.b.stage_one(sys, txn, state.1, looks.1)?,
+        ])
     }
 }
 
 /// What every run of a group's handlers shares.
-struct GroupRunCx<'a, St, L> {
+struct GroupRunCx<'a, H> {
     sys: &'a System,
     rec: &'a funga_stroma_core::system::ActorRec,
     actor_id: u64,
     turn: &'a funga_stroma_core::turn::Turn,
-    commit: &'a (dyn Fn(Option<St>, bool, L, funga_stroma_core::WriteTxn) + Send + Sync),
+    host: &'a H,
+    pass: Option<&'a Arc<NativePassEngine>>,
     local_reset: Option<&'a (dyn Fn() + Send + Sync)>,
 }
 
@@ -1332,18 +1292,18 @@ async fn before_commit(
 /// answered `Full`. `claim` gives the input's reply just before the commit; one that was left in its queue
 /// while it ran is taken then, and if it is gone, nothing is committed (`Lost`).
 #[allow(clippy::too_many_arguments)]
-async fn run_once<St: Send + 'static, L: Copy>(
-    m: MemberRun<'_, St, L>,
-    mut cur_state: St,
+async fn run_once<H: NativeGroupHost + Sync>(
+    m: MemberRun<'_, H::Working, H::Looks>,
+    mut cur_state: H::Working,
     input: &mut RunInput,
     txn: &Arc<Mutex<funga_stroma_core::WriteTxn>>,
-    cx: &GroupRunCx<'_, St, L>,
+    cx: &GroupRunCx<'_, H>,
     stopw: &mut funga_stroma_core::notify::FlagWait,
     may_decline: bool,
     claim: &mut (dyn FnMut() -> Option<Option<ErasedReplyTx>> + Send),
 ) -> RunAnswer {
     let (sys, actor_id) = (cx.sys, cx.actor_id);
-    let ended: Result<(Option<St>, GroupResult), String> = if m.is_async {
+    let ended: Result<(Option<H::Working>, GroupResult), String> = if m.is_async {
         let run_async = m.run_async;
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _rt = funga_stroma_core::seam::enter_rt_ref(&sys.rt);
@@ -1407,10 +1367,24 @@ async fn run_once<St: Send + 'static, L: Copy>(
                 roll_back(txn, actor_id);
                 return RunAnswer::Lost;
             };
-            let reply = match hand_over(&*reply_any, reply, m.slot, &input.ctx) {
-                Ok(reply) => reply,
+            // Validate every state before a watcher can see any candidate or a handoff
+            // can take the reply. Dropping the transaction cancels all staged effects.
+            let mut committed = std::mem::replace(&mut *txn.lock(), WriteTxn::new(actor_id));
+            let writes = match new_state {
+                Some(state) if should_pub => {
+                    let _actor = funga_stroma_core::seam::enter_actor(actor_id);
+                    cx.host.stage(sys, &mut committed, state, m.looks_only)
+                }
+                _ => Ok([None, None]),
+            };
+            let transfer = match writes {
+                Ok(writes) => hand_over(&*reply_any, reply, m.slot, &input.ctx).map(|reply| (writes, reply)),
+                Err(why) => Err((why, reply)),
+            };
+            let (writes, reply) = match transfer {
+                Ok(ok) => ok,
                 Err((why, reply)) => {
-                    roll_back(txn, actor_id);
+                    drop(committed);
                     cx.rec.health.errors.fetch_add(1, Ordering::Relaxed);
                     if let Some(r) = reply {
                         r.answer(Err(why.clone()));
@@ -1418,8 +1392,13 @@ async fn run_once<St: Send + 'static, L: Copy>(
                     return RunAnswer::Err(why);
                 }
             };
-            let committed = std::mem::replace(&mut *txn.lock(), funga_stroma_core::WriteTxn::new(actor_id));
-            (cx.commit)(new_state, should_pub, m.looks_only, committed);
+            if let Some(pass) = cx.pass
+                && writes.iter().any(Option::is_some)
+            {
+                pass.commit_group(writes, committed);
+            } else if !committed.is_empty() {
+                sys.commit_txn(committed);
+            }
             RunAnswer::Ok(reply_any, reply)
         }
         Ok((_, Err(HandlerErr::Declined(d)))) if may_decline => RunAnswer::Declined(d),
@@ -3167,47 +3146,24 @@ impl NativePassEngine {
         self.sys.after_commit(after);
     }
 
-    /// Execute one complete in-module synchronous pass starting from a two-state group write
-    /// and atomically commit both origin states, derived outputs, family writes, and deferred
-    /// sends together at one MVCC sequence step. Each slot only wakes its own watchers if it
-    /// actually changed.
-    #[allow(clippy::too_many_arguments)]
-    fn commit_pass_pair_with_txn(
-        &self,
-        origin_actor: u64,
-        slot_a: u64,
-        arc_a: Arc<dyn Any + Send + Sync>,
-        is_eq_a: &dyn Fn(&Arc<dyn Any + Send + Sync>) -> bool,
-        stage_a: OutStageArcRef<'_>,
-        slot_b: u64,
-        arc_b: Arc<dyn Any + Send + Sync>,
-        is_eq_b: &dyn Fn(&Arc<dyn Any + Send + Sync>) -> bool,
-        stage_b: OutStageArcRef<'_>,
-        mut txn: funga_stroma_core::WriteTxn,
-    ) {
-        let mut committed_slots = vec![slot_a, slot_b];
+    /// Both candidates are already in the same transaction. A combined watcher
+    /// runs once, with both new values, if either state changed.
+    fn commit_group(&self, writes: GroupWrites<'_>, mut txn: WriteTxn) {
+        let mut committed_slots = writes.iter().flatten().map(|w| w.slot).collect();
         let one_pass = self.one_pass.lock();
         {
             let mut g = self.inner.lock();
-            {
-                let _ag = funga_stroma_core::seam::enter_actor(origin_actor);
-                stage_a(&self.sys, &mut txn, arc_a.clone());
-                stage_b(&self.sys, &mut txn, arc_b.clone());
-            }
             let mut dirty = BTreeSet::new();
             if g.order.sort().is_ok() {
-                if !is_eq_a(&arc_a) {
-                    g.order.add_watchers(slot_a, None, &mut dirty);
-                }
-                if !is_eq_b(&arc_b) {
-                    g.order.add_watchers(slot_b, None, &mut dirty);
+                for origin in writes.iter().flatten() {
+                    if !(origin.is_equal)(&origin.value) {
+                        g.order.add_watchers(origin.slot, None, &mut dirty);
+                    }
                 }
                 if !dirty.is_empty() {
                     let mut staged = StagedMap {
-                        by_slot: HashMap::new(),
+                        by_slot: writes.into_iter().flatten().map(|w| (w.slot, w.value)).collect(),
                     };
-                    staged.by_slot.insert(slot_a, arc_a);
-                    staged.by_slot.insert(slot_b, arc_b);
                     self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut committed_slots);
                 }
             }
@@ -7028,12 +6984,6 @@ impl NativeSetupInner {
                 .collect();
             let mut perm_l: Option<Listener> = sys.perm_notify().map(|n| n.listener_from(0));
 
-            let commit_group_txn = |new_state: Option<H::Working>,
-                                    should_pub: bool,
-                                    looks: H::Looks,
-                                    committed: funga_stroma_core::WriteTxn| {
-                host.commit(&sys, actor_id, pass.as_ref(), new_state, should_pub, looks, committed);
-            };
             // Handler decline: members whose head input was declined, each waiting
             // for room in its target. Empty unless something declined: then nothing below costs.
             let mut parked: Vec<ParkedInput> = Vec::new();
@@ -7042,7 +6992,8 @@ impl NativeSetupInner {
                 rec: &rec2,
                 actor_id,
                 turn: &turn,
-                commit: &commit_group_txn,
+                host: &host,
+                pass: pass.as_ref(),
                 local_reset: group_local_reset.as_deref(),
             };
 

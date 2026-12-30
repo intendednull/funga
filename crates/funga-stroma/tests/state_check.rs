@@ -293,3 +293,50 @@ fn a_message_can_carry_what_can_only_be_moved() {
         .unwrap();
     assert_eq!(debt.0.load(Ordering::SeqCst), 11);
 }
+
+#[test]
+fn a_rejected_pair_write_rolls_back_the_other_state_and_commit_effects() {
+    struct Pair {
+        pass: bool,
+        commits: Arc<AtomicU64>,
+    }
+    impl Plugin for Pair {
+        type Face = (To<Hold>, Read<Made>, Read<Held>);
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            if !self.pass {
+                s.without_pass();
+            }
+            let a = s.state_with((), Made::default());
+            let b = s.state_with((), Held::default());
+            let set = s.message::<Hold>(());
+            s.group((a, b)).on(set, move |m: In<Hold>, a: &mut Made, b: &mut Held| {
+                a.n = m.0;
+                b.left_out = m.1;
+                let commits = self.commits.clone();
+                funga_stroma::at_commit(move || {
+                    commits.fetch_add(1, Ordering::SeqCst);
+                })?;
+                Ok::<_, CallError>(Reply(a.n))
+            });
+            Ok((set, a.read_only(), b.read_only()))
+        }
+    }
+    for pass in [false, true] {
+        let rt = Runtime::stepped(8);
+        let commits = Arc::new(AtomicU64::new(0));
+        let (_, (set, a, b)) = rt
+            .add(
+                Pair {
+                    pass,
+                    commits: commits.clone(),
+                },
+                (),
+            )
+            .unwrap();
+        assert_eq!(rt.block_on(set.ask(Hold(5, 0))).unwrap(), Ok(5));
+        assert!(matches!(rt.block_on(set.ask(Hold(9, 1))), Err(CallError::Failed(_))));
+        assert_eq!(a.get().unwrap().unwrap().n, 5, "pass={pass}");
+        assert_eq!(b.get().unwrap(), Some(Held::default()));
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+    }
+}
