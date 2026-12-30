@@ -209,6 +209,24 @@ impl<R: Send + 'static> ReplyTx<R> {
         let watch = self.watch();
         ReplyTx::from_fn(Box::new(move |v| self.send(v.and_then(f))), watch)
     }
+    /// Replace [`CallError::Gone`] with the value returned by `fallback`.
+    /// All other answers and errors pass through unchanged and drop `fallback` unused.
+    /// A panic in `fallback` is caught and answered as [`CallError::Crashed`] so the
+    /// settling or teardown thread is never hurt.
+    pub fn or_if_gone(self, fallback: impl FnOnce() -> R + Send + 'static) -> ReplyTx<R> {
+        let watch = self.watch();
+        ReplyTx::from_fn(
+            Box::new(move |v| match v {
+                Err(CallError::Gone(_)) if self.asker() == ASKER_WAITS => {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fallback))
+                        .map_err(|e| CallError::Crashed(crate::func::runner::panic_msg(&e)));
+                    self.send(res);
+                }
+                other => self.send(other),
+            }),
+            watch,
+        )
+    }
 }
 impl<R> Drop for ReplyTx<R> {
     fn drop(&mut self) {

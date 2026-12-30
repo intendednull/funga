@@ -25,7 +25,7 @@ use crate::codec::{
     StateData, StateKind, Status, shape_id,
 };
 use crate::decl::{FamilyRangeQuery, SPAWN_MODE_FAMILY, SPAWN_MODE_GROUP, SPAWN_MODE_MULTI_WATCH, SPAWN_MODE_SINGLE};
-use crate::handler::{BoxFuture, GroupState, Handler};
+use crate::handler::{BoxFuture, GroupState, Handler, PairGroupState};
 use crate::handles::{
     ActorRef, AskFut, Emit, EventRead, FamFut, FamilyDelta, FamilyRangeResult, FamilyRead, FamilySlot,
     GrantedInstancesHandle, PluginHandle, Read, SendFut, StateSlot, To, ToFamily, WindowHandle,
@@ -2643,6 +2643,15 @@ impl GuestPassEngine {
         });
     }
 
+    fn add_producer_only_pair(&mut self, nid: u64, slot_a: u64, slot_b: u64) {
+        self.topo.add_node(PassNodeMeta {
+            node_id: nid,
+            watched_slots: Vec::new(),
+            dep_slots: Vec::new(),
+            produced_slots: vec![slot_a, slot_b],
+        });
+    }
+
     fn remove_node(&mut self, nid: u64) {
         self.topo.remove_node(nid);
         if let Some(node) = self.nodes.remove(&nid)
@@ -3374,17 +3383,169 @@ struct GroupQueuedItem {
     state_ver: u64,
 }
 
-struct GroupGuestRunner<S: StateKind + Codec> {
-    state_handle: u64,
+struct ExtraStateOuts(Vec<(u64, Vec<u8>)>);
+
+type AsyncFinisher<W> = Box<dyn FnOnce(W, bool, Vec<u8>) -> RetOutcome + Send>;
+
+trait GuestGroupHost: 'static {
+    type Working: Send + 'static;
+    type Looks: Copy + Send + Sync + 'static;
+
+    fn load(&self) -> Result<Option<Self::Working>, CallError>;
+    fn publish_sync(&self, working: &Self::Working, looks: Self::Looks, pass_enabled: bool) -> Result<(), CallError>;
+    fn make_async_finisher(&self, looks: Self::Looks) -> AsyncFinisher<Self::Working>;
+    fn single_out_handle(&self) -> Option<u64>;
+}
+
+struct SingleGuestHost<S: StateKind + Codec> {
+    handle: u64,
+    _t: PhantomData<fn() -> S>,
+}
+
+impl<S: StateKind + Codec> GuestGroupHost for SingleGuestHost<S> {
+    type Working = GroupState<S>;
+    type Looks = bool;
+
+    fn load(&self) -> Result<Option<GroupState<S>>, CallError> {
+        Ok(read_slot_typed::<S>(self.handle, 0)?.map(GroupState::Own))
+    }
+
+    fn publish_sync(&self, working: &GroupState<S>, looks: bool, _pass_enabled: bool) -> Result<(), CallError> {
+        if !looks && let GroupState::Own(new_state) = working {
+            publish_typed::<S>(self.handle, 0, new_state)?;
+        }
+        Ok(())
+    }
+
+    fn make_async_finisher(&self, looks: bool) -> AsyncFinisher<GroupState<S>> {
+        Box::new(move |new_state, should_pub, reply_bytes| RetOutcome::Ok {
+            state_out: match new_state {
+                GroupState::Own(new_state) if should_pub && !looks => {
+                    crate::state_check::check_state(&new_state);
+                    Some(new_state.to_bytes())
+                }
+                _ => None,
+            },
+            state_any: None,
+            reply_out: Some(reply_bytes),
+            reply_any: None,
+        })
+    }
+
+    fn single_out_handle(&self) -> Option<u64> {
+        Some(self.handle)
+    }
+}
+
+struct PairGuestHost<A: StateKind + Codec, B: StateKind + Codec> {
+    handle_a: u64,
+    handle_b: u64,
+    _t: PhantomData<fn() -> (A, B)>,
+}
+
+impl<A: StateKind + Codec, B: StateKind + Codec> GuestGroupHost for PairGuestHost<A, B> {
+    type Working = PairGroupState<A, B>;
+    type Looks = (bool, bool);
+
+    fn load(&self) -> Result<Option<PairGroupState<A, B>>, CallError> {
+        let Some(a) = read_slot_typed::<A>(self.handle_a, 0)? else {
+            return Ok(None);
+        };
+        let Some(b) = read_slot_typed::<B>(self.handle_b, 0)? else {
+            return Ok(None);
+        };
+        Ok(Some((GroupState::Own(a), GroupState::Own(b))))
+    }
+
+    fn publish_sync(
+        &self,
+        working: &PairGroupState<A, B>,
+        looks: (bool, bool),
+        pass_enabled: bool,
+    ) -> Result<(), CallError> {
+        let pub_a = !looks.0;
+        let pub_b = !looks.1;
+        if pub_a && pub_b && pass_enabled {
+            let has_pass = GUEST_PASS.with(|p| {
+                let w = &p.borrow().topo.watchers_of;
+                w.contains_key(&self.handle_a) || w.contains_key(&self.handle_b)
+            });
+            if has_pass {
+                if let (GroupState::Own(a), GroupState::Own(b)) = working {
+                    let (wa, ga) = unpack_raw(self.handle_a);
+                    let (wb, gb) = unpack_raw(self.handle_b);
+                    check_slot_writer(wa, ga, false)?;
+                    check_slot_writer(wb, gb, false)?;
+                    crate::state_check::check_state(a);
+                    crate::state_check::check_state(b);
+                    let ba = a.to_bytes();
+                    let bb = b.to_bytes();
+                    let (ha, hb) = (self.handle_a, self.handle_b);
+                    GUEST_PASS.with(|p| {
+                        p.borrow_mut().run_pass(&[ha, hb], vec![(ha, ba), (hb, bb)]);
+                    });
+                }
+                return Ok(());
+            }
+        }
+        if pub_a && let GroupState::Own(a) = &working.0 {
+            publish_typed::<A>(self.handle_a, 0, a)?;
+        }
+        if pub_b && let GroupState::Own(b) = &working.1 {
+            publish_typed::<B>(self.handle_b, 0, b)?;
+        }
+        Ok(())
+    }
+
+    fn make_async_finisher(&self, looks: (bool, bool)) -> AsyncFinisher<PairGroupState<A, B>> {
+        let ha = self.handle_a;
+        let hb = self.handle_b;
+        Box::new(move |new_state, should_pub, reply_bytes| {
+            let mut outs = Vec::new();
+            if should_pub {
+                if !looks.0
+                    && let GroupState::Own(a) = new_state.0
+                {
+                    crate::state_check::check_state(&a);
+                    outs.push((ha, a.to_bytes()));
+                }
+                if !looks.1
+                    && let GroupState::Own(b) = new_state.1
+                {
+                    crate::state_check::check_state(&b);
+                    outs.push((hb, b.to_bytes()));
+                }
+            }
+            let state_any: Option<Box<dyn std::any::Any + Send + Sync>> = if outs.is_empty() {
+                None
+            } else {
+                Some(Box::new(ExtraStateOuts(outs)))
+            };
+            RetOutcome::Ok {
+                state_out: None,
+                state_any,
+                reply_out: Some(reply_bytes),
+                reply_any: None,
+            }
+        })
+    }
+
+    fn single_out_handle(&self) -> Option<u64> {
+        None
+    }
+}
+
+struct GroupGuestRunner<H: GuestGroupHost> {
+    host: H,
     pass_enabled: bool,
-    members: Vec<ErasedGroupMember<S>>,
+    members: Vec<ErasedGroupMember<H::Working, H::Looks>>,
     member_state_ver: Vec<u64>,
     dep_map: Vec<(usize, u32)>,
     busy: bool,
     queue: VecDeque<GroupQueuedItem>,
 }
 
-impl<S: StateKind + Codec> GroupGuestRunner<S> {
+impl<H: GuestGroupHost> GroupGuestRunner<H> {
     fn dispatch_one(&mut self, actor_id: u32, item: GroupQueuedItem, from_queue: bool) -> RunResult {
         let member = item.entry.member_idx;
         let tag = item.entry.tag;
@@ -3409,8 +3570,8 @@ impl<S: StateKind + Codec> GroupGuestRunner<S> {
             complete_queued_err(REPLY_STATUS_TEXT_ERR, &err);
             return RunResult::SyncErr(REPLY_STATUS_TEXT_ERR, err);
         };
-        let mut cur_state = match read_slot_typed::<S>(self.state_handle, 0) {
-            Ok(Some(v)) => GroupState::Own(v),
+        let mut cur_state = match self.host.load() {
+            Ok(Some(v)) => v,
             Ok(None) => {
                 let err = b"group state slot empty".to_vec();
                 complete_queued_err(REPLY_STATUS_TEXT_ERR, &err);
@@ -3462,28 +3623,18 @@ impl<S: StateKind + Codec> GroupGuestRunner<S> {
             }
         };
 
-        // A handler that takes `&S` has nothing to write back.
         let looks_only = m.looks_only;
         if m.is_async {
             self.busy = true;
             let prev_actor = CUR_ACTOR.with(|c| c.replace(actor_id));
             let fut = (m.run_async)(cur_state, &mut input, &NoStaged);
             CUR_ACTOR.with(|c| c.set(prev_actor));
+            let out_handle = self.host.single_out_handle();
+            let finish_fn = self.host.make_async_finisher(looks_only);
             let wrapped: BoxFuture<'static, RetOutcome> = Box::pin(async move {
                 let (new_state, res) = fut.await;
                 match res {
-                    Ok((should_pub, reply_bytes, _)) => RetOutcome::Ok {
-                        state_out: match new_state {
-                            GroupState::Own(new_state) if should_pub && !looks_only => {
-                                crate::state_check::check_state(&new_state);
-                                Some(new_state.to_bytes())
-                            }
-                            _ => None,
-                        },
-                        state_any: None,
-                        reply_out: Some(reply_bytes),
-                        reply_any: None,
-                    },
+                    Ok((should_pub, reply_bytes, _)) => finish_fn(new_state, should_pub, reply_bytes),
                     Err(e) => RetOutcome::Err(e),
                 }
             });
@@ -3492,7 +3643,7 @@ impl<S: StateKind + Codec> GroupGuestRunner<S> {
                 is_bg_task: false,
                 token,
                 extra_tokens,
-                out_handle: Some(self.state_handle),
+                out_handle,
                 pass_enabled: self.pass_enabled,
                 fut: wrapped,
             });
@@ -3502,11 +3653,7 @@ impl<S: StateKind + Codec> GroupGuestRunner<S> {
         let save = begin_turn_save();
         match (m.run)(&mut cur_state, &mut input, &NoStaged) {
             Ok((should_pub, reply_bytes, _)) => {
-                if should_pub
-                    && !looks_only
-                    && let GroupState::Own(new_state) = &cur_state
-                    && let Err(e) = publish_typed::<S>(self.state_handle, 0, new_state)
-                {
+                if should_pub && let Err(e) = self.host.publish_sync(&cur_state, looks_only, self.pass_enabled) {
                     rollback_turn_save(save);
                     discard_actor_staged_tasks(actor_id);
                     OUTBOX.with(|o| o.borrow_mut().write_actor_turn_done(actor_id, false));
@@ -3554,7 +3701,7 @@ impl<S: StateKind + Codec> GroupGuestRunner<S> {
     }
 }
 
-impl<S: StateKind + Codec> Runner for GroupGuestRunner<S> {
+impl<H: GuestGroupHost> Runner for GroupGuestRunner<H> {
     fn deliver(&mut self, idx: u32, ver: u64, b: &[u8]) {
         if let Some(&(midx, pidx)) = self.dep_map.get(idx as usize)
             && let Some(m) = self.members.get_mut(midx)
@@ -3878,9 +4025,46 @@ fn complete_async_outcome(
 ) {
     match outcome {
         RetOutcome::Ok {
-            state_out, reply_out, ..
+            state_out,
+            state_any,
+            reply_out,
+            ..
         } => {
-            if let (Some(oh), Some(sbytes)) = (out_handle, state_out) {
+            if let Some(extra) = state_any.and_then(|a| a.downcast::<ExtraStateOuts>().ok()) {
+                let outs = extra.0;
+                if !outs.is_empty() {
+                    let prev_actor = CUR_ACTOR.with(|c| c.replace(actor_id));
+                    if pass_enabled {
+                        let seeds: Vec<u64> = outs.iter().map(|(h, _)| *h).collect();
+                        GUEST_PASS.with(|p| {
+                            p.borrow_mut().run_pass(&seeds, outs);
+                        });
+                    } else {
+                        for (oh, sbytes) in outs {
+                            let (wid, _) = unpack_raw(oh);
+                            OUTBOX.with(|o| {
+                                o.borrow_mut().write_publish_raw(actor_id, wid, false, &sbytes);
+                            });
+                            SLOTS.with(|s| {
+                                if let Some(cell) = s.borrow_mut().get_mut(wid as usize)
+                                    && let Some(e) = cell.entry.as_mut()
+                                {
+                                    let first = !e.has_staged;
+                                    if first {
+                                        e.prev_has_value = e.has_value;
+                                        e.has_staged = true;
+                                        DIRTY_STAGED_SLOTS.with(|d| d.borrow_mut().push(wid));
+                                    }
+                                    e.staged_bytes.clear();
+                                    e.staged_bytes.extend_from_slice(&sbytes);
+                                    e.status = Status::Ready;
+                                }
+                            });
+                        }
+                    }
+                    CUR_ACTOR.with(|c| c.set(prev_actor));
+                }
+            } else if let (Some(oh), Some(sbytes)) = (out_handle, state_out) {
                 let prev_actor = CUR_ACTOR.with(|c| c.replace(actor_id));
                 if pass_enabled {
                     GUEST_PASS.with(|p| {
@@ -5806,9 +5990,71 @@ impl GuestSetupInner {
     pub(crate) fn spawn_group<S: StateKind + Codec>(
         &mut self,
         slot: StateSlot<S>,
-        members: Vec<ErasedGroupMember<S>>,
+        members: Vec<ErasedGroupMember<GroupState<S>, bool>>,
         extra_send_targets: Vec<(u64, u32)>,
         _group_local_reset: Option<Box<dyn Fn() + Send + Sync>>,
+        errors: &mut Vec<SetupError>,
+    ) -> ActorRef {
+        if slot.raw == 0 {
+            return ActorRef { id: 0, pass_node: None };
+        }
+        let host = SingleGuestHost::<S> {
+            handle: slot.raw,
+            _t: PhantomData,
+        };
+        let state_slots = vec![(S::NAME, slot.raw)];
+        self.spawn_group_common(
+            format!("group<{}>", S::NAME),
+            host,
+            &state_slots,
+            members,
+            extra_send_targets,
+            errors,
+        )
+    }
+
+    pub(crate) fn spawn_pair_group<A: StateKind + Codec, B: StateKind + Codec>(
+        &mut self,
+        (slot_a, slot_b): (StateSlot<A>, StateSlot<B>),
+        members: Vec<ErasedGroupMember<PairGroupState<A, B>, (bool, bool)>>,
+        extra_send_targets: Vec<(u64, u32)>,
+        _group_local_reset: Option<Box<dyn Fn() + Send + Sync>>,
+        errors: &mut Vec<SetupError>,
+    ) -> ActorRef {
+        if slot_a.raw == 0 || slot_b.raw == 0 {
+            return ActorRef { id: 0, pass_node: None };
+        }
+        if unpack_raw(slot_a.raw).0 == unpack_raw(slot_b.raw).0 {
+            errors.push(SetupError::new(
+                A::NAME,
+                "a group cannot own the same state slot twice",
+                "pass two distinct state slots to `s.group((a, b))`, or use `s.group(a)` for one state",
+            ));
+            return ActorRef { id: 0, pass_node: None };
+        }
+        let host = PairGuestHost::<A, B> {
+            handle_a: slot_a.raw,
+            handle_b: slot_b.raw,
+            _t: PhantomData,
+        };
+        let state_slots = vec![(A::NAME, slot_a.raw), (B::NAME, slot_b.raw)];
+        self.spawn_group_common(
+            format!("group<{}, {}>", A::NAME, B::NAME),
+            host,
+            &state_slots,
+            members,
+            extra_send_targets,
+            errors,
+        )
+    }
+
+    fn spawn_group_common<H: GuestGroupHost>(
+        &mut self,
+        group_name: String,
+        host: H,
+        state_slots: &[(&'static str, u64)],
+        members: Vec<ErasedGroupMember<H::Working, H::Looks>>,
+        extra_send_targets: Vec<(u64, u32)>,
         errors: &mut Vec<SetupError>,
     ) -> ActorRef {
         for m in &members {
@@ -5838,9 +6084,6 @@ impl GuestSetupInner {
                 return ActorRef { id: 0, pass_node: None };
             }
         }
-        if slot.raw == 0 {
-            return ActorRef { id: 0, pass_node: None };
-        }
 
         let mut deps = Vec::new();
         let mut triggers = Vec::new();
@@ -5857,12 +6100,15 @@ impl GuestSetupInner {
         }
         let mut writable_fams = Vec::new();
         let mut slot_watch_links = Vec::new();
-        let mut outs = vec![OutSpecV2 {
-            kind: S::NAME.to_string(),
-            shape: "state".into(),
-            handle: unpack_raw(slot.raw).0,
-            produces: true,
-        }];
+        let mut outs: Vec<OutSpecV2> = state_slots
+            .iter()
+            .map(|&(name, raw)| OutSpecV2 {
+                kind: name.to_string(),
+                shape: "state".into(),
+                handle: unpack_raw(raw).0,
+                produces: true,
+            })
+            .collect();
         let mut dep_map = Vec::new();
         let has_async = members.iter().any(|m| m.is_async);
 
@@ -6038,9 +6284,24 @@ impl GuestSetupInner {
         }
 
         let next_aid_preview = NEXT_ACTOR_ID.with(Cell::get);
-        if let Err(err) = Self::claim_out_slot_local(slot.raw, next_aid_preview, S::NAME) {
-            errors.push(err);
-            return ActorRef { id: 0, pass_node: None };
+        let mut claimed_slots = Vec::with_capacity(state_slots.len());
+        for &(name, raw) in state_slots {
+            if let Err(err) = Self::claim_out_slot_local(raw, next_aid_preview, name) {
+                for prev in claimed_slots {
+                    let (wid, _) = unpack_raw(prev);
+                    SLOTS.with(|s| {
+                        if let Some(cell) = s.borrow_mut().get_mut(wid as usize)
+                            && let Some(e) = cell.entry.as_mut()
+                        {
+                            e.producer_claimed = false;
+                            e.owner_actor = 0;
+                        }
+                    });
+                }
+                errors.push(err);
+                return ActorRef { id: 0, pass_node: None };
+            }
+            claimed_slots.push(raw);
         }
         for &(fh, fkind) in &writable_fams {
             if let Err(err) = Self::claim_family_writer_local(fh, next_aid_preview, fkind) {
@@ -6050,7 +6311,7 @@ impl GuestSetupInner {
         }
 
         let spec = SpawnSpecV2 {
-            name: format!("group<{}>", S::NAME),
+            name: group_name,
             is_async: has_async,
             mode: SPAWN_MODE_GROUP,
             triggers,
@@ -6089,7 +6350,11 @@ impl GuestSetupInner {
             let nid = GUEST_PASS.with(|p| {
                 let mut p = p.borrow_mut();
                 let nid = p.alloc_node_id();
-                p.add_producer_only(nid, slot.raw);
+                match state_slots {
+                    [(_, a)] => p.add_producer_only(nid, *a),
+                    [(_, a), (_, b)] => p.add_producer_only_pair(nid, *a, *b),
+                    _ => {}
+                }
                 nid
             });
             Some(nid)
@@ -6099,7 +6364,7 @@ impl GuestSetupInner {
 
         let member_state_ver = vec![0; members.len()];
         let runner = Box::new(GroupGuestRunner {
-            state_handle: slot.raw,
+            host,
             pass_enabled: self.pass_mode == PassMode::Enabled,
             members,
             member_state_ver,

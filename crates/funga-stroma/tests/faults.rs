@@ -464,3 +464,93 @@ fn fault_sweep_shrinking_preserves_the_second_opportunity() {
     .unwrap_err();
     assert_eq!(failure.replay(), "0:0:2.2");
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "fault/PairA@1", key = ())]
+struct PairA(u64);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "fault/PairB@1", key = ())]
+struct PairB(u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "fault/PairSet@1", key = (), reply = (u64, u64, u32))]
+struct PairSet(u64, u64);
+
+struct PairPlugin(To<Line>);
+impl Plugin for PairPlugin {
+    type Face = (To<PairSet>, Read<PairA>, Read<PairB>);
+    fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+        let a = s.state_with((), PairA(10));
+        let b = s.state_with((), PairB(20));
+        let set = s.message::<PairSet>(());
+        s.group((a, b)).local_default::<u32>().on_with(
+            set,
+            |m: In<PairSet>,
+             a: &mut PairA,
+             b: &mut PairB,
+             mut n: funga_stroma::Local<u32>,
+             out: To<Line>|
+             -> Result<funga_stroma::Reply<(u64, u64, u32)>, CallError> {
+                *n += 1;
+                a.0 = m.0;
+                b.0 = m.1;
+                out.try_send(Line(m.0))?;
+                Ok(funga_stroma::Reply((a.0, b.0, *n)))
+            },
+            self.0,
+        );
+        Ok((set, a.read_only(), b.read_only()))
+    }
+}
+
+#[test]
+fn fault_sweep_panic_rolls_back_and_keeps_committed_state() {
+    const PAIR_SET: &str = "fault/PairSet@1";
+    sweep(
+        seeds(),
+        [Plan::default()
+            .nth(LINE, Fault::Panic, 2)
+            .nth(PAIR_SET, Fault::Panic, 2)],
+        |rt| {
+            let (_, out) = rt.add(Sink, ()).unwrap();
+            let (_, pair) = rt.add(PairPlugin(out.0), ()).unwrap();
+
+            // First call on Sink commits [1]; second panics before commit; third commits [1, 3].
+            rt.block_on(out.0.ask(Line(1))).unwrap().unwrap();
+            assert!(matches!(
+                rt.block_on(out.0.ask(Line(2))).unwrap(),
+                Err(CallError::Crashed(_))
+            ));
+            assert_eq!(seen(out.1), [1]);
+            rt.block_on(out.0.ask(Line(3))).unwrap().unwrap();
+            assert_eq!(seen(out.1), [1, 3]);
+
+            // Pair group: first commits (11, 22) and sends Line(11) with local=1.
+            assert_eq!(rt.block_on(pair.0.ask(PairSet(11, 22))).unwrap(), Ok((11, 22, 1)));
+            settle(rt);
+            assert_eq!(pair.1.get().unwrap(), Some(PairA(11)));
+            assert_eq!(pair.2.get().unwrap(), Some(PairB(22)));
+            assert_eq!(seen(out.1), [1, 3, 11]);
+
+            // Second panics before commit: both states stay (11, 22), Line(99) never sent, Local resets.
+            assert!(matches!(
+                rt.block_on(pair.0.ask(PairSet(99, 88))).unwrap(),
+                Err(CallError::Crashed(_))
+            ));
+            settle(rt);
+            assert_eq!(pair.1.get().unwrap(), Some(PairA(11)));
+            assert_eq!(pair.2.get().unwrap(), Some(PairB(22)));
+            assert_eq!(seen(out.1), [1, 3, 11]);
+
+            // Third call succeeds cleanly with fresh Local (count back to 1).
+            assert_eq!(rt.block_on(pair.0.ask(PairSet(33, 44))).unwrap(), Ok((33, 44, 1)));
+            settle(rt);
+            assert_eq!(pair.1.get().unwrap(), Some(PairA(33)));
+            assert_eq!(pair.2.get().unwrap(), Some(PairB(44)));
+            assert_eq!(seen(out.1), [1, 3, 11, 33]);
+            Ok(())
+        },
+    )
+    .unwrap();
+}

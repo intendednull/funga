@@ -34,6 +34,8 @@ members = [
     "test-group-borrow",
     "test-group-caller",
     "test-group-local-bad",
+    "test-group-pair",
+    "test-group-pair-dup",
     "test-group-service",
     "test-group-types",
     "test-hand-on",
