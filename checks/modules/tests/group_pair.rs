@@ -218,7 +218,7 @@ fn guest_two_state_group_matches_native_behavior() {
     // 4. Mutate BOTH in one turn (sync and async): combined watcher sees each pair atomically once.
     let before_both = f.both_wakes.get().unwrap().unwrap().0.len();
     assert_eq!(ask!(rt, f.set_both, GuestSetBoth(3, 30)).unwrap(), (3, 30));
-    wait_until(|| f.both_wakes.get().unwrap().unwrap().0.len() >= before_both + 1);
+    wait_until(|| f.both_wakes.get().unwrap().unwrap().0.len() > before_both);
     std::thread::sleep(Duration::from_millis(20));
     let seen = f.both_wakes.get().unwrap().unwrap().0;
     assert_eq!(seen.len(), before_both + 1);
