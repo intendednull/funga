@@ -6,6 +6,8 @@
 - Breaking (0.2.0): Family sends and asks report `Gone` for absent keys instead of creating a mailbox. For a starting member, immediate admission reports `Full`. Native tasks can wait for the server with `send`, `start_ask` or `ask`. Removing the pending row ends the wait. For early sends, replace `s.for_each_in(rows, build)` with `s.for_each_serving(rows, &[&pings], build)`. Without this declaration a missing server is absent.
 - Native tasks can wait for a server without sending via `ToFamily::wait_for_member`. Armillaria waits for the outbound mailbox before delivering the first frame or reporting `Opened`.
 - Use `.declines_on(&to)` in place of `.declines_on::<M>(&to)`. Native handlers can use `.declines_on(&family)` and `send_or_decline` to retry when a member becomes available. In Wasm, use `try_send_dynamic` or `ask` for dynamic keys. A guest's `target()` is lazy and reports admission errors on the awaited operation.
+- Armillaria now commits live connection IDs and counts together, retries rolled-back end notices and closes the connection if a last-look callback panics.
+- Mycena isolates display, clipboard and action callbacks. View flushes, fragment retries and picture decoding recover after a handler crash or rollback. Pixel store updates wait for commit.
 
 # 0.1.2
 

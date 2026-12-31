@@ -79,6 +79,8 @@ fonts = ["dep:skrifa"]
 painter = ["host", "fonts", "dep:tiny-skia", "dep:png", "dep:funga-mycena-pictures"]
 window = ["painter", "dep:winit", "dep:softbuffer", "dep:arboard", "dep:xkbcommon-dl"]
 internals = []
+# For Funga's own tests only; not for external use and may change at any time.
+faults = ["funga-stroma/faults"]
 
 [dependencies]
 funga-stroma.workspace = true

@@ -480,7 +480,17 @@ where
                 M::NAME
             )));
         }
-        to.try_send(map(carried))
+        let mapped = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| map(carried))) {
+            Ok(msg) => msg,
+            Err(_) => {
+                funga_stroma::log(&format!("mycena: action mapper for `{}` panicked", M::NAME));
+                return Err(funga_stroma::CallError::Failed(format!(
+                    "action mapper for `{}` panicked",
+                    M::NAME
+                )));
+            }
+        };
+        to.try_send(mapped)
     });
     (address, send)
 }
@@ -685,6 +695,7 @@ struct SharedRegistry {
 }
 
 /// Cloneable, thread-safe handle to an [`ActionRegistry`].
+// outside the runtime: MycenaHost and mounted components share this typed dispatch table and mount inbox
 #[derive(Clone, Default)]
 pub struct ActionRegistryHandle(Arc<SharedRegistry>);
 

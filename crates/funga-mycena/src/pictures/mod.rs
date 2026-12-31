@@ -106,6 +106,7 @@ struct Shared {
 }
 
 /// The decoded pictures, for those who paint. Clones are the same one.
+// outside the runtime: Pictures stores decoded RGBA buffers here so painters read them without copying through State
 #[derive(Clone, Default)]
 pub struct PictureStore(Arc<Shared>);
 

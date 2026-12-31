@@ -773,8 +773,10 @@ impl MycenaHost {
 
     /// Something was copied here.
     pub fn copy(&mut self, text: String) {
-        if let Some(to) = &self.copies {
-            to.copied(&text);
+        if let Some(to) = &self.copies
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| to.copied(&text))).is_err()
+        {
+            funga_stroma::log("mycena: copy sink panicked in copied()");
         }
         self.clipboard = text;
     }
@@ -796,7 +798,9 @@ impl MycenaHost {
         };
         // That nothing is selected any more takes nothing away.
         if !now.is_empty() && now != self.selected {
-            to.selected(&now);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| to.selected(&now))).is_err() {
+                funga_stroma::log("mycena: copy sink panicked in selected()");
+            }
             self.selected = now;
         }
     }

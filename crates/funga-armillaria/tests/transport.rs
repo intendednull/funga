@@ -2067,3 +2067,153 @@ fn fault_sweep_first_frame_is_not_lost_if_admission_races_the_room_check() {
     })
     .unwrap();
 }
+
+#[test]
+fn last_look_panic_closes_connection_and_clears_buffer() {
+    use funga_armillaria::{ConnBuffers, LastLook};
+    let rt = Runtime::stepped(77);
+    let net = MemoryNet::new();
+    let buffers = ConnBuffers::new();
+    let mut config = TransportConfig::new(Listen::Memory(net.clone()), Who::Everybody);
+    config.last_look = Some(LastLook::new(|_conn, frame| {
+        if matches!(&frame, Frame::Text(t) if t == "boom") {
+            panic!("user last_look panicked");
+        }
+        Some(frame)
+    }));
+    struct ServerWithBuffers {
+        config: TransportConfig,
+        buffers: ConnBuffers,
+    }
+    impl Plugin for ServerWithBuffers {
+        type Face = TransportFace;
+        fn build(self, key: Key, s: &mut Setup) -> Result<TransportFace, SetupError> {
+            let scope = key.child("inbound");
+            let deliver = s.to_family_in::<Inbound>(scope.clone());
+            let transport = s.add(
+                Transport {
+                    config: self.config,
+                    deliver,
+                }
+                .with_buffers(self.buffers),
+                "ws",
+            )?;
+            s.for_each_serving(transport.connections, &[&deliver], move |conn, _m, sub| {
+                let frames = sub.message_in::<Inbound>(scope.clone(), conn);
+                sub.actor(|_: In<Inbound>| (), frames);
+                Ok(())
+            });
+            Ok(transport)
+        }
+    }
+    let (_h, face) = rt
+        .add(
+            ServerWithBuffers {
+                config,
+                buffers: buffers.clone(),
+            },
+            "srv",
+        )
+        .expect("server");
+
+    let mut client = connect(&rt, &net, "/ws");
+    let _ = rt.run_until_settled(100_000);
+    let conn = 1u64;
+    assert_eq!(face.facts.get().unwrap().unwrap().open, 1);
+
+    face.send
+        .try_send(conn, Outbound::Frame(Frame::Text("boom".into())))
+        .unwrap();
+    face.send
+        .try_send(conn, Outbound::Frame(Frame::Text("after".into())))
+        .unwrap();
+    let _ = rt.run_until_settled(100_000);
+
+    // The connection must be closed with WriterFailed, buffer cleared, and drained_to unblocked.
+    assert_eq!(buffers.buffered_bytes(conn), None);
+    let f = face.facts.get().unwrap().unwrap();
+    assert_eq!(f.open, 0, "connection stayed open after last_look panic: {f:?}");
+    assert_eq!(f.writer_failures, 1, "expected writer_failures == 1: {f:?}");
+    let buf_wait = buffers.clone();
+    run(&rt, async move { buf_wait.drained_to(conn, 0).await });
+    let closed = run(&rt, async move { client.next().await });
+    assert!(
+        matches!(closed, None | Some(Err(_)))
+            || matches!(
+                closed,
+                Some(Ok(Message::Close(Some(ref cf)))) if u16::from(cf.code) == CLOSE_WRITER_FAILED
+            ),
+        "expected close 1011 or EOF after last_look panic, got {closed:?}"
+    );
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn rejected_open_keeps_the_first_connection_usable() {
+    use funga_stroma::faults::{Fault, Plan};
+    for fault in [Fault::Panic, Fault::Fail] {
+        let rt = Runtime::stepped(81);
+        let (net, face) = memory_server(&rt, funga_armillaria::DEFAULT_HIGH_WATER);
+        let plan = Plan::default().nth("transport/Opened@1", fault, 2);
+        let report = rt
+            .fault_case(plan, || {
+                let first = connect(&rt, &net, "/c1");
+                rt.run_until_settled(100_000);
+                assert_eq!(facts(&face).open, 1);
+                // A rejected registration can close the socket before the client reads the handshake.
+                let stream = net.connect();
+                let _second = run(&rt, async move {
+                    async_tungstenite::client_async("ws://memory/c2", stream).await
+                });
+                rt.run_until_settled(100_000);
+                assert_eq!(facts(&face).open, 1);
+                assert_eq!(facts(&face).accepted, 1);
+                assert_eq!(facts(&face).io_errors, 0);
+                assert!(rt.family_get(face.connections, 1u64).is_some());
+                assert!(rt.family_get(face.connections, 2u64).is_none());
+                let mut client = echo_ok(&rt, first, "still live");
+                run(&rt, async move { client.close(None).await.unwrap() });
+                rt.run_until_settled(100_000);
+                assert_eq!(facts(&face).open, 0);
+                assert_eq!(facts(&face).closed_by_peer, 1);
+                assert!(rt.family_get(face.connections, 1u64).is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(report.hits.len(), 1);
+    }
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn failed_end_is_retried_without_closing_the_next_connection() {
+    use funga_stroma::faults::{Fault, Plan};
+    for fault in [Fault::Panic, Fault::Fail] {
+        let rt = Runtime::stepped(83);
+        let (net, face) = memory_server(&rt, funga_armillaria::DEFAULT_HIGH_WATER);
+        let mut first = connect(&rt, &net, "/same");
+        rt.run_until_settled(100_000);
+        let plan = Plan::default().once("transport/Ended@1", fault).expect(
+            funga_stroma::faults::Issue::Unanswered,
+            "transport/Ended@1",
+            1,
+        );
+        let report = rt
+            .fault_case(plan, || {
+                run(&rt, async move { first.close(None).await.unwrap() });
+                let mut second = connect(&rt, &net, "/same");
+                rt.advance_by(Duration::from_secs(1), 100_000);
+                assert_eq!(facts(&face).open, 1);
+                assert_eq!(facts(&face).closed_by_peer, 1);
+                assert!(rt.family_get(face.connections, 1u64).is_none());
+                assert!(rt.family_get(face.connections, 2u64).is_some());
+                run(&rt, async move { second.close(None).await.unwrap() });
+                rt.run_until_settled(100_000);
+                assert_eq!(facts(&face).open, 0);
+                assert_eq!(facts(&face).closed_by_peer, 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(report.hits.len(), 1);
+    }
+}

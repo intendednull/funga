@@ -35,7 +35,7 @@ struct Record {
 }
 
 /// What the host has not heard of a mount yet.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Change {
     pub(crate) id: MountId,
     pub(crate) key: String,
