@@ -850,8 +850,22 @@ async fn supervise(
         spec.argv.extend(escort.arguments.iter().cloned());
         spec.env.extend(escort.env.iter().cloned());
     }
+    let Ok(command) = std::panic::catch_unwind(|| command(&spec, inherits)) else {
+        tree.over();
+        drop(escort);
+        spawn_failed(
+            deliver,
+            ended,
+            name,
+            run_id,
+            "environment selection failed".into(),
+            receiver_limit,
+        )
+        .await;
+        return;
+    };
     let pid = match tree.start(
-        command(&spec, inherits),
+        command,
         if stdin_rx.is_some() {
             Stdio::piped()
         } else {

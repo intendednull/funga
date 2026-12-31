@@ -47,8 +47,8 @@ use crate::runs::{
 use async_channel::{Receiver, Sender};
 use async_io::Async;
 use funga_stroma::{
-    CallError, Codec, Config, Dep, Face, FamilyRead, FamilySlot, HandedOn, HandlerErr, In, Key, Message, Plugin, Post,
-    Queue, Read, Reply, Setup, SetupError, State, To, ToFamily, Watch,
+    CallError, Codec, Config, Face, FamilyRead, FamilySlot, HandedOn, HandlerErr, In, Key, Message, Plugin, Post,
+    Queue, RangeWatch, Read, Reply, Setup, SetupError, State, To, ToFamily,
 };
 use futures_lite::{FutureExt, future::or};
 use std::collections::BTreeMap;
@@ -254,6 +254,8 @@ pub struct Kill {
 /// in [`PtyFacts::killed_before_start`] (up to [`KILLED_EARLY_KEPT`]) so a racing [`Spawn`] of the
 /// same name is refused once. Up to 64 unobserved completed kills are retained.
 /// A waiter already routed to a run keeps its answer even if that history fills.
+/// Removing the plugin can interrupt the request with a call error. In that
+/// case cleanup may still be running and there is no confirmed outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "pty/KillWait@1", key = (), reply = KillWaitOutcome)]
 pub struct KillWait {
@@ -320,6 +322,7 @@ pub struct PtyFacts {
 
 #[derive(Debug, Clone, PartialEq, Eq, Codec)]
 struct ActivePty {
+    closing: bool,
     run_id: u64,
     spec: PtySpec,
 }
@@ -410,7 +413,6 @@ struct PtyRun {
 #[state(name = "pty/RunIo@1", key = ())]
 struct RunIoState {
     admitted: usize,
-    last_resize: Option<PtySize>,
 }
 
 /// Per-run write message handed on from [`on_write`] to the child scope's I/O group.
@@ -438,6 +440,9 @@ enum RunNotice {
     RemoveRun {
         run_id: u64,
     },
+    Closing {
+        run_id: u64,
+    },
     Abandoned {
         run_id: u64,
     },
@@ -451,16 +456,6 @@ struct RunIoCtrl {
     // Only the native writer advances this counter. A failed group turn
     // can reread it without losing credit for bytes already written.
     written: Arc<AtomicUsize>,
-    resize_tx: Sender<PtySize>,
-    kill_tx: Sender<()>,
-}
-
-impl RunIoCtrl {
-    fn close_and_kill(&self) {
-        self.write_tx.close();
-        self.resize_tx.close();
-        self.kill_tx.close();
-    }
 }
 
 /// One-shot kill outcome shared between a single run's `supervise` task and its `on_run_wait_kill` actor.
@@ -489,9 +484,13 @@ impl KillDone {
         self.done_tx.close();
     }
 
-    async fn wait(&self) -> Vec<u32> {
+    async fn wait(&self) -> Result<Vec<u32>, CallError> {
         let _ = self.done_rx.recv().await;
-        self.result.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+        self.result
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or(CallError::Stopped)
     }
 }
 
@@ -864,36 +863,36 @@ impl Plugin for Ptys {
                 let io_ctrl = RunIoCtrl {
                     write_tx,
                     written: written.clone(),
-                    resize_tx,
-                    kill_tx,
                 };
                 let io_state = sub.private_state_with((), RunIoState::default());
                 let run_write = sub.message_in::<RunWrite>(&write_scope, run_id);
 
                 sub.group(io_state)
-                    .on_with(
-                        run_write,
-                        on_run_write,
-                        (member, io_ctrl.clone(), run_notice, max_write_queue),
-                    )
-                    .on_with(member, on_run_watch, io_ctrl);
+                    .on_with(run_write, on_run_write, (io_ctrl, run_notice, max_write_queue));
 
                 let task = format!("pty:{name}:{run_id}");
+                let changes = runs
+                    .watch_range(run_id..=run_id)
+                    .map_err(|e| SetupError::new(&task, e.to_string(), "watch the live PTY run"))?;
                 sub.native_tasks()
                     .spawn(
                         &task,
-                        supervise(
-                            drop_guard,
-                            name,
-                            spec,
-                            IoChannels {
-                                write_rx,
-                                written,
-                                resize_rx,
-                                kill_rx,
-                            },
-                            deliver,
-                            cfg.clone(),
+                        or(
+                            follow_run(changes, member, resize_tx, kill_tx),
+                            supervise(
+                                drop_guard,
+                                name,
+                                spec,
+                                IoChannels {
+                                    row: member,
+                                    write_rx,
+                                    written,
+                                    resize_rx,
+                                    kill_rx,
+                                },
+                                deliver,
+                                cfg.clone(),
+                            ),
                         ),
                     )
                     .map_err(|e| SetupError::new(&task, format!("{e:?}"), "give the runtime native workers"))
@@ -980,7 +979,14 @@ fn on_spawn(
         }
     }
     book.finished.retain(|fin| fin.name != name);
-    book.active.insert(name, ActivePty { run_id, spec });
+    book.active.insert(
+        name,
+        ActivePty {
+            run_id,
+            spec,
+            closing: false,
+        },
+    );
     Ok(Reply(Ok(())))
 }
 
@@ -1016,7 +1022,7 @@ fn on_resize(
     if let Err(why) = size.validate(&name) {
         return Ok(Reply(Err(why)));
     }
-    let Some(active) = book.active.get(&name) else {
+    let Some(active) = book.active.get(&name).filter(|a| !a.closing) else {
         return Ok(Reply(Err(format!(
             "pty {name} is not running; spawn it before resizing"
         ))));
@@ -1106,13 +1112,13 @@ fn on_kill_wait(
                 superseded: false,
             },
         );
-        return run_wait_kills.hand_on(active.run_id, RunWaitKill, asker.if_gone(|| KillWaitOutcome::Gone));
+        return run_wait_kills.hand_on(active.run_id, RunWaitKill, asker);
     }
     if let Some(run_id) = book.killing_for_name(&name) {
         if let Some(k) = book.killing.get_mut(&run_id) {
             k.observed = true;
         }
-        return run_wait_kills.hand_on(run_id, RunWaitKill, asker.if_gone(|| KillWaitOutcome::Gone));
+        return run_wait_kills.hand_on(run_id, RunWaitKill, asker);
     }
     if let Some(still_alive) = book.take_finished(&name) {
         return Ok(HandedOn::answer(outcome_of(still_alive)));
@@ -1134,6 +1140,12 @@ fn on_run_notice(
             kind,
             still_alive,
         } => (run_id, kind, still_alive, false),
+        RunNotice::Closing { run_id } => {
+            if let Some(active) = book.active.values_mut().find(|entry| entry.run_id == run_id) {
+                active.closing = true;
+            }
+            return Ok(());
+        }
         RunNotice::Abandoned { run_id } => (run_id, EndKind::Killed, Vec::new(), true),
         RunNotice::RemoveRun { run_id } => return runs.remove(run_id),
         RunNotice::WriteRefusedFull => {
@@ -1156,6 +1168,8 @@ fn on_run_notice(
             EndKind::Exited(_) => &mut f.exited_failed,
         };
         *count = count.saturating_add(1);
+    } else if abandoned {
+        book.killing.remove(&run_id);
     } else {
         book.finish_killing(run_id, still_alive);
     }
@@ -1170,7 +1184,6 @@ fn on_run_notice(
 async fn on_run_write(
     m: In<RunWrite>,
     st: &mut RunIoState,
-    row: Dep<PtyRun>,
     io: Config<RunIoCtrl>,
     run_notice: To<RunNotice>,
     max_write_queue: Config<usize>,
@@ -1193,8 +1206,6 @@ async fn on_run_write(
     }
     // Both counters wrap together. Their distance is bounded by max_write_queue.
     st.admitted = st.admitted.wrapping_add(attempted);
-    // A write can reach the group before the watch of an earlier resize.
-    stage_resize(st, &io, row.spec.size)?;
     let tx = io.write_tx.clone();
     funga_stroma::at_commit(move || {
         // may be lost: the run closed after admission. It cannot take another write.
@@ -1203,28 +1214,28 @@ async fn on_run_write(
     Ok(Reply(Ok(())))
 }
 
-fn stage_resize(st: &mut RunIoState, io: &RunIoCtrl, size: PtySize) -> Result<(), CallError> {
-    if st.last_resize == Some(size) {
-        return Ok(());
+// Follow the committed row from the native supervisor. A group consuming a
+// Watch can lose the only notification if the handler rolls back. Subscribe
+// before reading and always re-read the current level, even after a missed update.
+async fn follow_run(mut changes: RangeWatch<PtyRun>, row: Read<PtyRun>, resize: Sender<PtySize>, kill: Sender<()>) {
+    while let Ok(Some((killing, size))) = row.read(|run| (run.killing, run.spec.size)) {
+        if killing {
+            break;
+        }
+        // Only the newest size matters. After I/O closes we still need to
+        // interrupt a terminal event waiting for space at its owner.
+        let _ = resize.force_send(size);
+        changes.next().await;
     }
-    st.last_resize = Some(size);
-    let tx = io.resize_tx.clone();
-    funga_stroma::at_commit(move || {
-        // Only the latest requested size matters. A closed receiver has ended.
-        let _ = tx.force_send(size);
-    })
+    kill.close();
+    std::future::pending().await
 }
 
-fn on_run_watch(w: Watch<PtyRun>, st: &mut RunIoState, io: Config<RunIoCtrl>) -> Result<(), CallError> {
-    if w.killing {
-        funga_stroma::at_commit(move || io.close_and_kill())
-    } else {
-        stage_resize(st, &io, w.spec.size)
-    }
-}
-
-async fn on_run_wait_kill(_: In<RunWaitKill>, kill_done: Config<Arc<KillDone>>) -> Reply<KillWaitOutcome> {
-    Reply(outcome_of(kill_done.wait().await))
+async fn on_run_wait_kill(
+    _: In<RunWaitKill>,
+    kill_done: Config<Arc<KillDone>>,
+) -> Result<Reply<KillWaitOutcome>, CallError> {
+    Ok(Reply(outcome_of(kill_done.wait().await?)))
 }
 
 // Task
@@ -1436,6 +1447,14 @@ struct RunDropGuard {
 }
 
 impl RunDropGuard {
+    // Keep the name reserved while the terminal event is pending, but
+    // refuse resizes before the owner can observe that event.
+    async fn closing(&self) {
+        if let Err(err) = confirm(self.run_notice, RunNotice::Closing { run_id: self.run_id }).await {
+            funga_stroma::log(&format!("pty run {}: closing failed ({err})", self.run_id));
+        }
+    }
+
     async fn finish(mut self, kind: EndKind, still_alive: Vec<u32>) {
         let run_id = self.run_id;
         let ended = RunNotice::Ended {
@@ -1463,7 +1482,8 @@ impl RunDropGuard {
 impl Drop for RunDropGuard {
     fn drop(&mut self) {
         if let Some(post) = self.fallback.take() {
-            self.kill_done.complete(Vec::new());
+            // Cancellation is not confirmation that the child is gone.
+            self.kill_done.done_tx.close();
             if let Err(err) = post.send(RunNotice::Abandoned { run_id: self.run_id }) {
                 funga_stroma::log(&format!("pty run {}: cleanup post failed ({err})", self.run_id));
             }
@@ -1472,6 +1492,7 @@ impl Drop for RunDropGuard {
 }
 
 struct IoChannels {
+    row: Read<PtyRun>,
     write_rx: Receiver<Vec<u8>>,
     written: Arc<AtomicUsize>,
     resize_rx: Receiver<PtySize>,
@@ -1558,6 +1579,7 @@ async fn supervise(
             close_io();
             let prog = spec.argv.first().map_or("", String::as_str);
             seq = seq.saturating_add(1);
+            run_guard.closing().await;
             deliver_pty_spawn_failed(
                 deliver,
                 &name,
@@ -1583,6 +1605,7 @@ async fn supervise(
             close_io();
             let report = session_guard.end_now().await;
             seq = seq.saturating_add(1);
+            run_guard.closing().await;
             deliver_pty_spawn_failed(
                 deliver,
                 &name,
@@ -1650,6 +1673,7 @@ async fn supervise(
                 session_guard.refused = true;
                 let report = session_guard.end_now().await;
                 seq = seq.saturating_add(1);
+                run_guard.closing().await;
                 deliver_pty_spawn_failed(deliver, &name, seq, why, &io.kill_rx).await;
                 let still_alive = report.still_alive;
                 run_guard.finish(EndKind::SpawnFailed, still_alive).await;
@@ -1801,7 +1825,7 @@ async fn supervise(
         };
 
         let io_task = async {
-            io_loop(&io_controller, &io.write_rx, &io.written, &io.resize_rx, &name).await;
+            io_loop(&io_controller, &io, &name).await;
             std::future::pending::<RunOutcome>().await
         };
 
@@ -1819,6 +1843,7 @@ async fn supervise(
         RunOutcome::NaturalExit(exit) => {
             session_guard.disarm();
             seq = seq.saturating_add(1);
+            run_guard.closing().await;
             let terminal = PtyEvent {
                 name: name.clone(),
                 seq,
@@ -1865,13 +1890,15 @@ async fn read_pty_once(controller: &Async<File>, buf: &mut [u8]) -> io::Result<u
     controller.read_with(|mut f| f.read(buf)).await
 }
 
-fn apply_resize_logged(controller: &Async<File>, size: PtySize, name: &str) {
+fn apply_resize_logged(controller: &Async<File>, size: PtySize, name: &str) -> bool {
     if let Err(e) = apply_winsize(controller, size) {
         funga_stroma::log(&format!(
             "pty {name}: failed to apply resize {}x{}: {e}",
             size.rows, size.cols
         ));
+        return false;
     }
+    true
 }
 
 /// Pumps queued input writes and window resizes on one task.
@@ -1879,19 +1906,27 @@ fn apply_resize_logged(controller: &Async<File>, size: PtySize, name: &str) {
 /// Resizes are drained before every write chunk (so a `Resize` followed by a `Write` always runs
 /// `TIOCSWINSZ` first) and also raced against blocked writes (so a stalled reader never delays a
 /// resize).
-async fn io_loop(
-    controller: &Async<File>,
-    write_rx: &Receiver<Vec<u8>>,
-    written: &AtomicUsize,
-    resize_rx: &Receiver<PtySize>,
-    name: &str,
-) {
+async fn io_loop(controller: &Async<File>, io: &IoChannels, name: &str) {
+    let IoChannels {
+        write_rx,
+        written,
+        resize_rx,
+        ..
+    } = io;
+    // An older notification may still be queued when a write arrives.
+    // Sample the committed size on either edge and skip redundant ioctls.
+    let mut applied = None;
+    let mut sync_size = || {
+        if let Ok(Some(size)) = io.row.read(|run| run.spec.size)
+            && applied != Some(size)
+            && apply_resize_logged(controller, size, name)
+        {
+            applied = Some(size);
+        }
+    };
     let mut write_open = true;
     let mut resize_open = true;
     while write_open || resize_open {
-        if let Some(sz) = drain_latest_resize(resize_rx) {
-            apply_resize_logged(controller, sz, name);
-        }
         let next = match (write_open, resize_open) {
             (true, true) => {
                 or(async { IoEvent::Resize(resize_rx.recv().await) }, async {
@@ -1904,16 +1939,11 @@ async fn io_loop(
             (false, false) => break,
         };
         match next {
-            IoEvent::Resize(Ok(sz)) => {
-                let latest = drain_latest_resize(resize_rx).unwrap_or(sz);
-                apply_resize_logged(controller, latest, name);
-            }
+            IoEvent::Resize(Ok(_)) => sync_size(),
             IoEvent::Resize(Err(_)) => resize_open = false,
             IoEvent::Write(Err(_)) => write_open = false,
             IoEvent::Write(Ok(chunk)) => {
-                if let Some(sz) = drain_latest_resize(resize_rx) {
-                    apply_resize_logged(controller, sz, name);
-                }
+                sync_size();
                 let mut offset = 0usize;
                 while offset < chunk.len() {
                     let slice = chunk.get(offset..).unwrap_or(&[]);
@@ -1926,10 +1956,7 @@ async fn io_loop(
                         WriteOrResize::Wrote(controller.write_with(|mut f| f.write(slice)).await)
                     };
                     match step {
-                        WriteOrResize::Resize(Ok(sz)) => {
-                            let latest = drain_latest_resize(resize_rx).unwrap_or(sz);
-                            apply_resize_logged(controller, latest, name);
-                        }
+                        WriteOrResize::Resize(Ok(_)) => sync_size(),
                         WriteOrResize::Resize(Err(_)) => resize_open = false,
                         WriteOrResize::Wrote(Ok(0)) | WriteOrResize::Wrote(Err(_)) => {
                             write_rx.close();

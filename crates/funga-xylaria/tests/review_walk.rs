@@ -27,6 +27,7 @@ struct Harness {
     kill_grace: Duration,
     max_write_queue: usize,
     panic_on_output: Arc<AtomicBool>,
+    panic_inherits: bool,
 }
 
 impl Default for Harness {
@@ -38,6 +39,7 @@ impl Default for Harness {
             kill_grace: Duration::from_millis(10),
             max_write_queue: t::DEFAULT_WRITE_QUEUE_BYTES,
             panic_on_output: Arc::new(AtomicBool::new(false)),
+            panic_inherits: false,
         }
     }
 }
@@ -82,7 +84,11 @@ impl Plugin for Harness {
             p::Processes {
                 deliver: output,
                 companion: None,
-                inherits: |k| k == "PATH",
+                inherits: if self.panic_inherits {
+                    |_| panic!("inherits")
+                } else {
+                    |k| k == "PATH"
+                },
             },
             "pipes",
         )?;
@@ -1629,5 +1635,120 @@ fn long_names_fit_the_completion_path() {
         ),
         (0, 0)
     );
+    rt.remove(handle);
+}
+
+#[test]
+fn run_guard_handles_panicking_inheritance() {
+    let rt = Runtime::stepped(66);
+    let h = Harness {
+        panic_inherits: true,
+        ..Default::default()
+    };
+    let (_, (p, _)) = rt.add(h.clone(), ()).unwrap();
+    for expected in 1..=2 {
+        ask!(rt, p.spawn, proc_cmd("again", "exit 0")).unwrap().unwrap();
+        rt.run_until_settled(10000);
+        let facts = p.facts.get().unwrap().unwrap();
+        assert_eq!(facts.running, 0);
+        assert_eq!(facts.spawn_failed, expected);
+        assert!(rt.family_keys(p.children).is_empty());
+        assert!(matches!(
+            h.log.lock().unwrap().last().unwrap().what,
+            p::Output::SpawnFailed(_)
+        ));
+    }
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn run_guard_kills_even_if_a_row_handler_fails() {
+    use funga_stroma::faults::{Fault, Plan};
+    let rt = Runtime::stepped(45);
+    let h = Harness::default();
+    let (handle, (_, t)) = rt.add(h.clone(), ()).unwrap();
+    ask!(rt, t.spawn, term_cmd("a", "echo ready; exec sleep 8"))
+        .unwrap()
+        .unwrap();
+    drive(&rt, || pty_text(&h.terminals).contains("ready"));
+    rt.fault_case(Plan::default().once("pty/Run@1", Fault::Panic), || {
+        let result = answer(
+            &rt,
+            t.kill_wait
+                .ask_timeout(t::KillWait { name: "a".into() }, Duration::from_secs(1)),
+        );
+        rt.remove(handle);
+        assert_eq!(result, Ok(t::KillWaitOutcome::Gone));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn run_guard_cancellation_is_not_evidence_of_exit() {
+    let rt = Runtime::stepped(46);
+    let h = Harness {
+        kill_grace: Duration::from_millis(600),
+        ..Default::default()
+    };
+    let (handle, (_, t)) = rt.add(h.clone(), ()).unwrap();
+    ask!(rt, t.spawn, term_cmd("a", r#"trap "" HUP; echo ready; exec sleep 8"#))
+        .unwrap()
+        .unwrap();
+    drive(&rt, || pty_text(&h.terminals).contains("ready"));
+    let pid = h
+        .terminals
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e.what {
+            t::PtyOutput::Started { pid } => Some(pid),
+            _ => None,
+        })
+        .unwrap();
+    let wait = t.kill_wait.ask(t::KillWait { name: "a".into() });
+    rt.run_until_settled(2000);
+    assert!(rt.family_keys(t.ptys).is_empty());
+    rt.remove(handle);
+    let answer = answer(&rt, wait);
+    let alive = !alive_in_sessions(&BTreeSet::from([pid])).is_empty();
+    drive(&rt, || alive_in_sessions(&BTreeSet::from([pid])).is_empty());
+    assert!(!alive || answer.is_err(), "child still alive after {answer:?}");
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn run_guard_refuses_resize_before_exit_is_retired() {
+    use funga_stroma::faults::{Fault, Plan};
+    let rt = Runtime::stepped(47);
+    let h = Harness::default();
+    let (handle, (_, t)) = rt.add(h.clone(), ()).unwrap();
+    rt.fault_case(
+        Plan::default().nth("pty/RunNotice@1", Fault::Wait(Duration::from_secs(10)), 2),
+        || {
+            ask!(rt, t.spawn, term_cmd("e", "exit 0")).unwrap().unwrap();
+            drive(&rt, || {
+                h.terminals
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e.what, t::PtyOutput::Exited(_)))
+            });
+            assert_eq!(t.facts.get().unwrap().unwrap().running, 1);
+            let result = ask!(
+                rt,
+                t.resize,
+                t::Resize {
+                    name: "e".into(),
+                    size: t::PtySize { rows: 32, cols: 92 }
+                }
+            );
+            assert!(matches!(result, Ok(Err(_))), "{result:?}");
+            let _ = rt.advance_by(Duration::from_secs(10), 2000);
+            drive(&rt, || t.facts.get().unwrap().unwrap().running == 0);
+            Ok(())
+        },
+    )
+    .unwrap();
     rt.remove(handle);
 }

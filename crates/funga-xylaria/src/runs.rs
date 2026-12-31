@@ -1,10 +1,10 @@
 //! A registry commits the public facts and the name-to-run index in a single
-//! group. Each row in the private runs family mounts a child with a fresh ID.
+//! group. Each row in the runs family mounts a child with a fresh ID.
 //! A late completion can retire only that ID, even after a name is reused.
 //!
 //! The child owns the OS task and its cleanup guard. Input, PTY writes and
 //! kill waits follow the selected run with `hand_on`. Resizes commit the
-//! public size and the desired size in the private run row together.
+//! public size and the desired size in the run row together.
 
 use crate::{Exit, KILLED_EARLY_KEPT};
 use funga_stroma::{Codec, RequestKind, To};
@@ -91,7 +91,7 @@ where
     loop {
         let result = match to.start_ask(message.clone()).await {
             Ok(answer) => answer.await,
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         };
         match result {
             Err(CallError::Crashed(_) | CallError::Failed(_) | CallError::Full) => {

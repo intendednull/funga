@@ -2614,7 +2614,7 @@ fn resize_race_during_start_on(make: impl Fn() -> Runtime, rounds: usize) {
                     name: n1,
                     spec: PtySpec {
                         size: size_a,
-                        ..sh_spec("stty -echo; read _go; stty size; exit 0")
+                        ..sh_spec(r#"stty -echo; until [ "$(stty size)" = "50 120" ]; do sleep 0.01; done; echo attached; read _go; stty size"#)
                     },
                 })
                 .await
@@ -2625,17 +2625,16 @@ fn resize_race_during_start_on(make: impl Fn() -> Runtime, rounds: usize) {
             assert_eq!(r1.await, Ok(Ok(())));
             assert_eq!(r2.await, Ok(Ok(())));
         });
-        // Wait for `Started`, by which time startup attachment has applied `size_c` and published
-        // it to `ptys`, then verify state and release the child to print `stty size`.
-        rig.until("resize started", Duration::from_secs(6), || rig.pid_of(&name).is_some());
+        // The child must see the final size before any write can help apply it.
+        rig.until("resize attached", Duration::from_secs(6), || {
+            rig.text(&name).contains("attached")
+        });
         let pty_state = {
             let fam = rig.face.ptys;
             let n = name.clone();
             rig.ask(async move { fam.get(n).await })
         };
-        if let Some(p) = pty_state {
-            assert_eq!(p.size, size_c, "round {round}: state size != C");
-        }
+        assert_eq!(pty_state.unwrap().size, size_c, "round {round}: state size != C");
         rig.ask(async move {
             assert_eq!(
                 write
