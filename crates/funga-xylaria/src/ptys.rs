@@ -1463,6 +1463,11 @@ impl RunDropGuard {
             still_alive: still_alive.clone(),
         };
         let recorded = confirm(self.run_notice, ended).await;
+        // Once the registry has committed Ended, neither plugin cancellation
+        // during the drain nor removing our own scope means abandonment.
+        if recorded.is_ok() {
+            self.fallback = None;
+        }
         self.kill_done.complete(still_alive);
         if let Err(err) = recorded {
             funga_stroma::log(&format!("pty run {run_id}: completion failed ({err})"));
@@ -1471,10 +1476,9 @@ impl RunDropGuard {
         // This request queues behind the selected waiters. A full queue must drain.
         if let Err(err) = confirm(self.run_wait_kill, RunWaitKill).await {
             funga_stroma::log(&format!("pty run {run_id}: waiter drain failed ({err})"));
-            return;
         }
-        if confirm(self.run_notice, RunNotice::RemoveRun { run_id }).await.is_ok() {
-            self.fallback = None;
+        if let Err(err) = confirm(self.run_notice, RunNotice::RemoveRun { run_id }).await {
+            funga_stroma::log(&format!("pty run {run_id}: removal failed ({err})"));
         }
     }
 }

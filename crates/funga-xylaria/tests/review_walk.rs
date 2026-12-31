@@ -1675,14 +1675,28 @@ fn run_guard_kills_even_if_a_row_handler_fails() {
         .unwrap()
         .unwrap();
     drive(&rt, || pty_text(&h.terminals).contains("ready"));
-    rt.fault_case(Plan::default().once("pty/Run@1", Fault::Panic), || {
+    // Hold the drain acknowledgement after the caller has its report. Removing
+    // the plugin here must not post a second, abandoned outcome for this run.
+    let plan = Plan::default().once("pty/Run@1", Fault::Panic).nth(
+        "pty/RunWaitKill@1",
+        Fault::Answer(Duration::from_secs(10)),
+        2,
+    );
+    rt.fault_case(plan, || {
         let result = answer(
             &rt,
             t.kill_wait
                 .ask_timeout(t::KillWait { name: "a".into() }, Duration::from_secs(1)),
         );
-        rt.remove(handle);
         assert_eq!(result, Ok(t::KillWaitOutcome::Gone));
+        rt.run_until_settled(2_000);
+        assert!(
+            rt.fault_report()
+                .hits
+                .iter()
+                .any(|hit| hit.target == "pty/RunWaitKill@1")
+        );
+        rt.remove(handle);
         Ok(())
     })
     .unwrap();
