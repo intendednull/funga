@@ -1557,31 +1557,35 @@ fn a_failed_run_completion_does_not_leave_an_exited_child_live() {
     let (handle, (p, t)) = rt.add(h.clone(), ()).unwrap();
     let plan = Plan::default()
         .once("process/Ended@2", Fault::Panic)
-        .once("pty/RunNotice@1", Fault::Panic);
-    rt.fault_case(plan, || {
-        ask!(rt, p.spawn, proc_cmd("x", "exit 0")).unwrap().unwrap();
-        ask!(rt, t.spawn, term_cmd("y", "exit 0")).unwrap().unwrap();
-        drive(&rt, || {
-            h.log
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(e.what, p::Output::Exited(_)))
-                && h.terminals
+        // Closing and Ended both fail once. Their retries are calls 2 and 4.
+        .once("pty/RunNotice@1", Fault::Panic)
+        .nth("pty/RunNotice@1", Fault::Panic, 3);
+    let report = rt
+        .fault_case(plan, || {
+            ask!(rt, p.spawn, proc_cmd("x", "exit 0")).unwrap().unwrap();
+            ask!(rt, t.spawn, term_cmd("y", "exit 0")).unwrap().unwrap();
+            drive(&rt, || {
+                h.log
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|e| matches!(e.what, t::PtyOutput::Exited(_)))
-        });
-        let done = drive_for(&rt, Duration::from_secs(2), || {
-            p.facts.get().unwrap().unwrap().running == 0 && t.facts.get().unwrap().unwrap().running == 0
-        });
-        assert!(done, "processes: {:?}, ptys: {:?}", p.facts.get(), t.facts.get());
-        assert!(rt.family_keys(p.children).is_empty());
-        assert!(rt.family_keys(t.ptys).is_empty());
-        Ok(())
-    })
-    .unwrap();
+                    .any(|e| matches!(e.what, p::Output::Exited(_)))
+                    && h.terminals
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|e| matches!(e.what, t::PtyOutput::Exited(_)))
+            });
+            let done = drive_for(&rt, Duration::from_secs(2), || {
+                p.facts.get().unwrap().unwrap().running == 0 && t.facts.get().unwrap().unwrap().running == 0
+            });
+            assert!(done, "processes: {:?}, ptys: {:?}", p.facts.get(), t.facts.get());
+            assert!(rt.family_keys(p.children).is_empty());
+            assert!(rt.family_keys(t.ptys).is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(report.hits.len(), 3);
     rt.remove(handle);
 }
 
