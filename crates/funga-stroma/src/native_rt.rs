@@ -3119,7 +3119,7 @@ impl NativePassEngine {
         origin_stage: OutStageArcRef<'_>,
         mut txn: funga_stroma_core::WriteTxn,
     ) {
-        let mut committed_slots = vec![origin_slot];
+        let mut ran = Vec::new();
         let one_pass = self.one_pass.lock();
         {
             let mut g = self.inner.lock();
@@ -3137,11 +3137,11 @@ impl NativePassEngine {
                     by_slot: HashMap::new(),
                 };
                 staged.by_slot.insert(origin_slot, origin_arc);
-                self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut committed_slots);
+                self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut ran);
             }
         }
         let after = self.sys.commit_writes(txn);
-        self.mark_seen(committed_slots);
+        self.mark_seen(ran);
         drop(one_pass);
         self.sys.after_commit(after);
     }
@@ -3149,7 +3149,7 @@ impl NativePassEngine {
     /// Both candidates are already in the same transaction. A combined watcher
     /// runs once, with both new values, if either state changed.
     fn commit_group(&self, writes: GroupWrites<'_>, mut txn: WriteTxn) {
-        let mut committed_slots = writes.iter().flatten().map(|w| w.slot).collect();
+        let mut ran = Vec::new();
         let one_pass = self.one_pass.lock();
         {
             let mut g = self.inner.lock();
@@ -3164,32 +3164,25 @@ impl NativePassEngine {
                     let mut staged = StagedMap {
                         by_slot: writes.into_iter().flatten().map(|w| (w.slot, w.value)).collect(),
                     };
-                    self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut committed_slots);
+                    self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut ran);
                 }
             }
         }
         let after = self.sys.commit_writes(txn);
-        self.mark_seen(committed_slots);
+        self.mark_seen(ran);
         drop(one_pass);
         self.sys.after_commit(after);
     }
 
-    /// Who watches these has run with them.
-    fn mark_seen(&self, committed_slots: Vec<u64>) {
-        let mut g = self.inner.lock();
-        let g = &mut *g;
-        for slot in committed_slots {
-            for node_id in g.order.watchers(slot) {
-                let Some(w) = g.ext_watches.get_mut(&(node_id, slot)) else {
-                    continue;
-                };
-                let v_opt = {
-                    let _sg = funga_stroma_core::seam::enter_sys(self.sys.sys_key());
-                    let _ag = funga_stroma_core::seam::enter_actor(w.actor_id);
-                    (w.version_fn)()
-                };
-                if let Some(v) = v_opt {
-                    w.seen_ver = v;
+    /// A watcher that joined during the commit still needs its initial pass.
+    fn mark_seen(&self, ran: Vec<WatchKey>) {
+        let mut graph = self.inner.lock();
+        for key in ran {
+            if let Some(watch) = graph.ext_watches.get_mut(&key) {
+                let _sys = funga_stroma_core::seam::enter_sys(self.sys.sys_key());
+                let _actor = funga_stroma_core::seam::enter_actor(watch.actor_id);
+                if let Some(version) = (watch.version_fn)() {
+                    watch.seen_ver = version;
                 }
             }
         }
@@ -3231,7 +3224,7 @@ impl NativePassEngine {
             return;
         }
         let mut txn = funga_stroma_core::WriteTxn::new(0);
-        let mut committed_slots = Vec::new();
+        let mut ran = Vec::new();
         let one_pass = self.one_pass.lock();
         {
             let mut g = self.inner.lock();
@@ -3242,11 +3235,11 @@ impl NativePassEngine {
                 by_slot: HashMap::new(),
             };
             let mut dirty: BTreeSet<Place> = dirty_nodes.iter().filter_map(|&n| g.order.place(n)).collect();
-            self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut committed_slots);
+            self.drain_dirty_locked(&mut g, &mut dirty, &mut staged, &mut txn, &mut ran);
         }
         let after = (!txn.is_empty()).then(|| self.sys.commit_writes(txn));
-        if !committed_slots.is_empty() {
-            self.mark_seen(committed_slots);
+        if !ran.is_empty() {
+            self.mark_seen(ran);
         }
         drop(one_pass);
         if let Some(after) = after {
@@ -3260,7 +3253,7 @@ impl NativePassEngine {
         dirty: &mut BTreeSet<Place>,
         staged: &mut StagedMap,
         parent_txn: &mut funga_stroma_core::WriteTxn,
-        committed_slots: &mut Vec<u64>,
+        ran: &mut Vec<WatchKey>,
     ) {
         while let Some(place) = dirty.pop_first() {
             let Some(runner) = g.runners.get_mut(&place.node) else {
@@ -3274,6 +3267,14 @@ impl NativePassEngine {
             if !ready {
                 continue;
             }
+            // A change to B can run a watcher of both A and B while a watcher
+            // of A alone stays idle. Record the internal inputs of the node that
+            // ran. The driver tracks publications from outside this graph.
+            ran.extend(
+                g.ext_watches
+                    .range((place.node, 0)..=(place.node, u64::MAX))
+                    .filter_map(|(&key, _)| g.order.is_produced(key.1).then_some(key)),
+            );
             let mut input = RunInput {
                 msg_bytes: Vec::new(),
                 msg_any: None,
@@ -3326,7 +3327,6 @@ impl NativePassEngine {
                                     (runner.out.stage_arc)(&self.sys, parent_txn, arc.clone());
                                 }
                                 staged.by_slot.insert(sid, arc);
-                                committed_slots.push(sid);
                                 g.order.add_watchers(sid, Some(place), dirty);
                             }
                         }
@@ -10409,6 +10409,76 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_pair_marks_only_the_watchers_that_ran() {
+        use crate::{In, Message, Reply, To};
+
+        #[derive(Debug, Clone, Message)]
+        #[message(name = "pair/SetSecond@1", key = (), reply = ())]
+        struct SetSecond(u32);
+
+        struct Pair {
+            first: Arc<Mutex<Vec<u32>>>,
+            both: Arc<Mutex<Vec<(u32, u32)>>>,
+        }
+        impl Plugin for Pair {
+            type Face = To<SetSecond>;
+            fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+                let a = s.state_with("a", Own(7));
+                let b = s.state_with("b", Own(0));
+                let set = s.message::<SetSecond>(());
+                s.group((a, b)).on(set, |m: In<SetSecond>, _: &mut Own, b: &mut Own| {
+                    b.0 = m.0;
+                    Reply(())
+                });
+                let copy = s.state::<Own>("copy");
+                let sum = s.state::<Own>("sum");
+                s.actor_to(
+                    move |a: Watch<Own>| {
+                        self.first.lock().unwrap().push(a.value().0);
+                        Out(Own(a.value().0))
+                    },
+                    (a,),
+                    copy,
+                );
+                s.actor_to(
+                    move |a: Watch<Own>, b: Watch<Own>| {
+                        self.both.lock().unwrap().push((a.value().0, b.value().0));
+                        Out(Own(a.value().0 + b.value().0))
+                    },
+                    (a, b),
+                    sum,
+                );
+                Ok(set)
+            }
+        }
+
+        let rt = Runtime::stepped(1);
+        let first = Arc::new(Mutex::new(Vec::new()));
+        let both = Arc::new(Mutex::new(Vec::new()));
+        let (handle, set) = rt
+            .add(
+                Pair {
+                    first: first.clone(),
+                    both: both.clone(),
+                },
+                "pair",
+            )
+            .unwrap();
+        rt.run_until_settled(1000);
+        let pass = &handle.inner.pass;
+        // Both watchers have registered but their initial pass is still pending.
+        first.lock().unwrap().clear();
+        both.lock().unwrap().clear();
+        pass.inner.lock().ext_watches.values_mut().for_each(|w| w.seen_ver = 0);
+        rt.block_on(set.ask(SetSecond(9))).unwrap().unwrap();
+        assert!(first.lock().unwrap().is_empty());
+        assert_eq!(*both.lock().unwrap(), [(7, 9)]);
+        pass.run_initial_pass_sync();
+        assert_eq!(*first.lock().unwrap(), [7]);
+        assert_eq!(*both.lock().unwrap(), [(7, 9)]);
     }
 
     #[test]
