@@ -49,6 +49,8 @@ Read `crates/funga-stroma/src/guide.rs` (`cargo doc -p funga-stroma --no-deps --
 - **A run is not its name:** `for_each_in` watches key presence, not row content. Key reusable runs by a monotonic run ID; to drain a per-run mailbox before teardown, stop admitting new work and send one final drain message behind the queued work instead of counting waiters by hand.
 - **Check before review:** list every second copy of state and test it under a 1-slot queue, tiny byte budget, `Gone`, stop, replacement under the same name and late reply. Re-check unchanged callers when an interface changes. Every fix needs a test that is red before it; a state fixed a third time belongs in one place with a random-walk test.
 
+If GitHub cannot assign a hosted macOS runner, inspect the failed scheduled run with `python3 checks/retry_nightly.py RUN_ID`. Add `--retry` to rerun just that job once with `gh`. The helper requires all other jobs to have passed and refuses runs where a macOS step started.
+
 ## Commits and landing
 
 Configure a GitHub no-reply email in every clone — never commit with a personal or work address:

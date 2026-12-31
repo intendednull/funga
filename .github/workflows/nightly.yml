@@ -3,7 +3,7 @@ name: Nightly
 # What takes long or waits for rare machines. It reports; no pull request waits for it.
 on:
   schedule:
-    - cron: "23 9 * * *"
+    - cron: "37 1 * * *"
   workflow_dispatch:
     inputs:
       only_others:

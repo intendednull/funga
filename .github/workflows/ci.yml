@@ -29,6 +29,7 @@ jobs:
       - run: checks/private.sh
       - run: checks/layers.sh
       - run: checks/shared-state.sh --self-test
+      - run: python3 -B checks/test_retry_nightly.py
       - name: Shared state and discarded sends (warning only for now; does not fail CI)
         run: checks/shared-state.sh --warn
       - run: node crates/funga-mycena/browser/verify-browsers.mjs --unit
