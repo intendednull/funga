@@ -723,7 +723,7 @@ fn build_transport(
     let send = s.to_family_in::<Outbound>(&out_scope);
     let opened = s.private_message::<Opened>(key.clone());
     let ended = s.private_message::<Ended>(key.clone());
-    let ends = s.post(&ended, pump::MAX_TOLD)?;
+    let ends = EndPost::new(s, ended, pump::MAX_TOLD)?;
     let table_for_reg = table.clone();
     s.group((facts, live))
         .local_with(move || RegistryLocal::new(table_for_reg.clone(), None))
@@ -841,7 +841,7 @@ fn build_ws_client(plugin: WsClient, table: conn::Table, key: Key, s: &mut Setup
     let send = s.to_family_in::<Outbound>(&out_scope);
     let opened = s.private_message::<Opened>(key.clone());
     let ended = s.private_message::<Ended>(key.clone());
-    let ends = s.post(&ended, pump::MAX_TOLD)?;
+    let ends = EndPost::new(s, ended, pump::MAX_TOLD)?;
     let connect = s.message::<Connect>(key.child("connect"));
     let table_for_reg = table.clone();
 
@@ -924,11 +924,21 @@ fn on_connect(
         return Reply(Err("connection id space exhausted".into()));
     };
     let sh = Arc::clone(&shared);
-    if let Err(e) = shared.tasks.spawn(
-        &format!("ws-client-{id}"),
-        pump::connect_conn(id, resolved, req.uri, sh),
-    ) {
+    // outside the runtime: the dial task can start immediately, but may
+    // touch the network only after the registry has committed its reply.
+    let (start, gate) = async_channel::bounded(1);
+    if let Err(e) = shared.tasks.spawn(&format!("ws-client-{id}"), async move {
+        if gate.recv().await.is_ok() {
+            pump::connect_conn(id, resolved, req.uri, sh).await;
+        }
+    }) {
         return Reply(Err(format!("cannot spawn client connection task: {e:?}")));
+    }
+    if let Err(err) = funga_stroma::at_commit(move || {
+        // may be lost: the plugin has already cancelled the dial task
+        let _ = start.try_send(());
+    }) {
+        return Reply(Err(err.to_string()));
     }
     Reply(Ok(id))
 }
@@ -952,10 +962,46 @@ fn on_opened(
     Ok(())
 }
 
+#[derive(Clone)]
+struct EndPost {
+    post: funga_stroma::Post<Ended>,
+    target: To<Ended>,
+    tasks: funga_stroma::NativeTasks,
+}
+
+impl EndPost {
+    fn new(s: &mut Setup, target: To<Ended>, limit: usize) -> Result<Self, SetupError> {
+        Ok(Self {
+            post: s.post(&target, limit)?,
+            target,
+            tasks: s.native_tasks(),
+        })
+    }
+
+    fn send(&self, notice: Ended) -> Result<(), funga_stroma::CallError> {
+        match self.post.send(notice.clone()) {
+            Err(funga_stroma::CallError::Failed(_)) => {
+                // The bounded post is saturated. Keep the last obligation of
+                // this connection alive until the registry admits it. Order
+                // across IDs is immaterial and each ID has just one end.
+                let target = self.target;
+                self.tasks.spawn("transport end", async move {
+                    if let Err(err) = target.send(notice).await
+                        && !matches!(err, funga_stroma::CallError::Gone(_) | funga_stroma::CallError::Stopped)
+                    {
+                        funga_stroma::log(&format!("transport: end delivery failed: {err}"));
+                    }
+                })
+            }
+            other => other,
+        }
+    }
+}
+
 // The socket is already closed. A rolled-back one-way turn has no caller
 // to retry it, so return its notice to the same post on rollback.
 struct PendingEnd {
-    ends: funga_stroma::Post<Ended>,
+    ends: EndPost,
     notice: Option<Ended>,
 }
 
@@ -981,7 +1027,7 @@ fn on_ended(
     f: &mut TransportFacts,
     live: &mut LiveConns,
     conns: FamilySlot<Connection>,
-    ends: funga_stroma::Config<funga_stroma::Post<Ended>>,
+    ends: funga_stroma::Config<EndPost>,
 ) -> Result<(), funga_stroma::CallError> {
     let notice = m.into_inner();
     let pending = PendingEnd {
@@ -1009,4 +1055,43 @@ fn on_ended(
     };
     *count = count.saturating_add(1);
     Ok(())
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+    use funga_stroma::Runtime;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_saturated_post_keeps_the_rolled_back_end() {
+        struct Sink(Arc<AtomicUsize>);
+        impl Plugin for Sink {
+            type Face = EndPost;
+            fn build(self, key: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+                let target = s.private_message::<Ended>(key);
+                s.actor(
+                    move |_: In<Ended>| {
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                    },
+                    target,
+                );
+                EndPost::new(s, target, 1)
+            }
+        }
+        let rt = Runtime::stepped(72);
+        let count = Arc::new(AtomicUsize::new(0));
+        let (_, ends) = rt.add(Sink(count.clone()), "sink").unwrap();
+        let notice = |conn| Ended {
+            conn,
+            why: EndReason::WriterFailed,
+        };
+        ends.send(notice(1)).unwrap();
+        drop(PendingEnd {
+            ends,
+            notice: Some(notice(2)),
+        });
+        rt.run_until_settled(10000);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
 }

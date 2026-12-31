@@ -265,19 +265,20 @@ pub(crate) fn wire(s: &mut Setup, scope: Key, id: ConnId, io: Arc<ConnIo>) -> Re
     let out = s.message_in::<Outbound>(scope, id);
     let flush = s.private_message::<Flush>(());
     io.set_flush(flush);
-    s.actor(on_outbound, (out, flush, local(io.clone())));
+    s.actor(on_outbound, (out, local(io.clone())));
     s.actor(write_out, (flush, local(io)));
     Ok(())
 }
 
 /// Never waits on the socket: queues the request, terminates immediately, or ends at the mark.
-fn on_outbound(m: In<Outbound>, flush: To<Flush>, io: Local<Arc<ConnIo>>) {
-    if let Pushed::Wake = io.push(m.into_inner())
-        && flush.try_send(Flush).is_err()
-    {
-        // The writer cannot be told (it is going away with the connection); let the next send try.
-        io.flush_pending.store(false, Ordering::SeqCst);
-    }
+fn on_outbound(m: In<Outbound>, io: Local<Arc<ConnIo>>) -> Result<(), funga_stroma::CallError> {
+    let io = Arc::clone(&io);
+    let item = m.into_inner();
+    funga_stroma::at_commit(move || {
+        if let Pushed::Wake = io.push(item) {
+            io.send_flush();
+        }
+    })
 }
 
 /// Writes what is queued, in order. A failure in the middle of a frame leaves the stream with a

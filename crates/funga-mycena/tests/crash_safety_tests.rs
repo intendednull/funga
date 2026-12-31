@@ -297,20 +297,25 @@ fn bind_fragment_view_recovers_after_retry_failure() {
     }
 
     impl Plugin for BoundFrag {
-        type Face = To<PublishFrag>;
-        fn build(self, _: Key, s: &mut Setup) -> Result<To<PublishFrag>, SetupError> {
+        type Face = (To<PublishFrag>, To<PublishFrag>);
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
             let view_slot = s.state_with(Key::from("frag"), text("v1"));
             let publish = s.message::<PublishFrag>(());
             s.group(view_slot)
                 .on(publish, |m: In<PublishFrag>, v: &mut View| *v = text(m.into_inner().0));
             let _ = bind_fragment_view(s, self.set_view, "root", view_slot.read_only());
-            Ok(publish)
+            let other = s.state_with(Key::from("other"), text("v1"));
+            let second = s.private_message::<PublishFrag>(());
+            s.group(other)
+                .on(second, |m: In<PublishFrag>, v: &mut View| *v = text(m.into_inner().0));
+            bind_fragment_view(s, self.set_view, "second", other.read_only());
+            Ok((publish, second))
         }
     }
 
     let rt = Runtime::stepped(4);
     let (_ui_h, face) = rt.add(MycenaPlugin::headless(320.0, 200.0), "ui").unwrap();
-    let (_frag_h, publish) = rt
+    let (_frag_h, (publish, second)) = rt
         .add(
             BoundFrag {
                 set_view: face.set_view,
@@ -331,7 +336,10 @@ fn bind_fragment_view_recovers_after_retry_failure() {
     let report = rt
         .fault_case(plan, || {
             publish.try_send(PublishFrag("v2".into())).map_err(|e| e.to_string())?;
+            rt.run_until_settled(10_000);
+            second.try_send(PublishFrag("other".into())).unwrap();
             rt.advance_by(Duration::from_millis(50), 10_000);
+            assert_eq!(rt.family_get(face.views, Key::from("second")), Some(text("other")));
             Ok(())
         })
         .unwrap();
@@ -755,4 +763,135 @@ fn rejected_picture_replacement_is_not_decoded_by_an_unrelated_step() {
         Ok(())
     })
     .unwrap();
+}
+
+#[cfg(all(feature = "faults", feature = "painter"))]
+#[test]
+fn decoder_cannot_reuse_a_rejected_buffer_after_crash() {
+    use funga_stroma::faults::{Fault, Issue, Plan};
+    let rt = Runtime::stepped(94);
+    let store = PictureStore::default();
+    let cfg = MycenaConfig::headless(64.0, 64.0).with_pictures(store.clone());
+    let (_, face) = rt.add(MycenaPlugin::new(cfg), "ui").unwrap();
+    let (_, ()) = rt.add(PicOwner("p"), "own").unwrap();
+    let plan = Plan::default()
+        .once("mycena/PictureStep@1", Fault::Panic)
+        .nth("mycena/PictureCmd@1", Fault::Fail, 2)
+        .expect(Issue::Unanswered, "mycena/PictureStep@1", 1)
+        .expect(Issue::Unanswered, "mycena/PictureCmd@1", 1);
+    rt.fault_case(plan, || {
+        let put = |bytes| {
+            face.picture_cmd
+                .try_send(PictureCmd::Put {
+                    owner: "p".into(),
+                    key: "p/a".into(),
+                    bytes,
+                })
+                .unwrap()
+        };
+        put(vec![0]);
+        rt.advance_by(Duration::from_millis(3), 20_000);
+        put(tiny_png());
+        rt.advance_by(Duration::from_millis(150), 20_000);
+        assert!(store.get("p/a").is_none());
+        assert!(matches!(
+            rt.family_get(face.pictures, "p/a".to_string()).unwrap().0,
+            Outcome::Refused { .. }
+        ));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(all(feature = "faults", feature = "painter"))]
+#[test]
+fn two_failed_steps_cannot_leave_a_decoder_stranded() {
+    use funga_stroma::faults::{Fault, Issue, Plan};
+    let rt = Runtime::stepped(95);
+    let (_, face) = rt.add(MycenaPlugin::headless(64.0, 64.0), "ui").unwrap();
+    let (_, ()) = rt.add(PicOwner("p"), "own").unwrap();
+    let plan = Plan::default()
+        .one_in("mycena/PictureStep@1", Fault::Fail, 1, 2)
+        .expect(Issue::Unanswered, "mycena/PictureStep@1", 2);
+    rt.fault_case(plan, || {
+        face.picture_cmd
+            .try_send(PictureCmd::Put {
+                owner: "p".into(),
+                key: "p/a".into(),
+                bytes: tiny_png(),
+            })
+            .unwrap();
+        rt.advance_by(Duration::from_millis(200), 20_000);
+        assert_ne!(
+            rt.family_get(face.pictures, "p/a".to_string()).unwrap().0,
+            Outcome::Decoding
+        );
+        assert_eq!(rt.pending_oneshot_timers(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(all(feature = "faults", feature = "painter"))]
+#[test]
+fn delayed_missing_owner_cannot_remove_the_replacement_picture() {
+    use funga_stroma::faults::{Fault, Plan};
+    let rt = Runtime::stepped(96);
+    let (_, face) = rt.add(MycenaPlugin::headless(64.0, 64.0), "ui").unwrap();
+    let put = || {
+        face.picture_cmd
+            .try_send(PictureCmd::Put {
+                owner: "p".into(),
+                key: "p/a".into(),
+                bytes: tiny_png(),
+            })
+            .unwrap()
+    };
+    let plan = Plan::default().once("mycena/PictureLook@1", Fault::Commit(Duration::from_millis(40)));
+    let report = rt
+        .fault_case(plan, || {
+            put();
+            rt.run_until_settled(10_000);
+            let (owner, ()) = rt.add(PicOwner("p"), "own").unwrap();
+            put();
+            rt.advance_by(Duration::from_millis(150), 20_000);
+            assert!(matches!(
+                rt.family_get(face.pictures, "p/a".to_string()).map(|p| p.0),
+                Some(Outcome::Ready { .. })
+            ));
+            rt.remove(owner);
+            rt.advance_by(Duration::from_millis(150), 20_000);
+            assert!(rt.family_get(face.pictures, "p/a".to_string()).is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(report.hits.len(), 1);
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn removal_before_the_first_replay_clears_layout_and_row() {
+    use funga_stroma::faults::{Fault, Issue, Plan};
+    let rt = Runtime::stepped(97);
+    let actions = ActionRegistry::new().into_shared();
+    let cfg = MycenaConfig::headless(320.0, 200.0).with_actions(actions.clone());
+    let (_, face) = rt.add(MycenaPlugin::new(cfg), "ui").unwrap();
+    let (_, theme) = rt.add(FixedTheme, "theme").unwrap();
+    rt.run_until_settled(10_000);
+    let plan = Plan::default()
+        .once("mycena/FlushViews@1", Fault::Fail)
+        .nth("mycena/FlushViews@1", Fault::Queued(Duration::from_millis(30)), 2)
+        .expect(Issue::Unanswered, "mycena/FlushViews@1", 1);
+    let report = rt
+        .fault_case(plan, || {
+            let (first, _) = rt.add(MountRootLabel { face, actions, theme }, "root").unwrap();
+            rt.run_until_settled(10_000);
+            rt.remove(first);
+            rt.advance_by(Duration::from_millis(100), 20_000);
+            assert_eq!(rt.family_get(face.views, Key::from("root")), None);
+            assert!(!dl_contains(&face.display_list.get().unwrap().unwrap(), "v1"));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(report.hits.len(), 2);
 }

@@ -52,7 +52,7 @@ pub(crate) struct Shared {
     pub(crate) events: Option<Post<ConnEvent>>,
     pub(crate) memory: Option<MemoryNet>,
     pub(crate) opened: To<Opened>,
-    pub(crate) ended: Post<Ended>,
+    pub(crate) ended: crate::EndPost,
     pub(crate) table: Table,
     pub(crate) tasks: NativeTasks,
 }
@@ -1096,7 +1096,7 @@ mod tests {
     }
 
     /// What a [`Shared`] needs of a plugin's setup.
-    type OfSetup = (NativeTasks, Post<Ended>);
+    type OfSetup = (NativeTasks, crate::EndPost);
     struct TaskSpawner {
         ended: To<Ended>,
         tasks: Arc<Mutex<Option<OfSetup>>>,
@@ -1105,7 +1105,7 @@ mod tests {
     impl Plugin for TaskSpawner {
         type Face = ();
         fn build(self, _key: Key, s: &mut Setup) -> Result<(), SetupError> {
-            *self.tasks.lock() = Some((s.native_tasks(), s.post(&self.ended, MAX_TOLD)?));
+            *self.tasks.lock() = Some((s.native_tasks(), crate::EndPost::new(s, self.ended, MAX_TOLD)?));
             Ok(())
         }
     }

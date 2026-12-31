@@ -56,14 +56,14 @@ pub(crate) struct PictureChanged {
 /// owners when one came or went. The answer is read when it is asked for, so no order of the two can be wrong.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "mycena/PictureLook@1", reply = ())]
-struct Look(String);
+struct Look(String, u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "mycena/PictureOwners@1", reply = ())]
 enum Owners {
     /// One came or went.
     Changed,
-    Gone(String),
+    Gone(String, u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
@@ -76,7 +76,9 @@ struct Step;
 #[state(name = "mycena/PictureDesk@1")]
 struct Known {
     /// Keys with a row, and their owners.
-    owners: BTreeMap<String, String>,
+    owners: BTreeMap<String, (String, u64)>,
+    /// Last admitted Put. Retained across a decoder crash.
+    revision: u64,
     /// Keys currently published as `Outcome::Decoding`.
     decoding: BTreeMap<String, u64>,
     /// The last step committed its pixels. Publish the outcome in the next
@@ -90,10 +92,31 @@ struct Known {
 
 #[derive(Default)]
 struct Desk {
-    // Only distinguishes buffers in this Desk. A crash drops them all.
-    next_buffer: u64,
     waiting: VecDeque<(String, u64, Vec<u8>)>,
     now: Option<Now>,
+}
+
+// A step can itself be the recovery timer. Replace the wake on rollback
+// so a second failure cannot exhaust the only remaining continuation.
+struct StepRetry(Option<To<Step>>);
+
+impl StepRetry {
+    fn committed(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StepRetry {
+    fn drop(&mut self) {
+        if let Some(step) = self.0.take() {
+            log_err(funga_stroma::after(
+                RECOVER,
+                Duration::from_millis(RECOVER_DELAY_MS),
+                step,
+                Step,
+            ));
+        }
+    }
 }
 
 struct Now {
@@ -123,9 +146,9 @@ impl Plugin for Pictures {
         let about = s.private_message::<Owners>(key.child("owners"));
         s.actor(
             |m: In<Look>, owners: FamilyRead<PictureOwner>, about: To<Owners>| async move {
-                let Look(owner) = m.into_inner();
+                let Look(owner, revision) = m.into_inner();
                 if let Ok(None) = owners.try_get(owner.clone()).await {
-                    about.send_or_decline(Owners::Gone(owner))?;
+                    about.send_or_decline(Owners::Gone(owner, revision))?;
                 }
                 Ok::<(), funga_stroma::HandlerErr>(())
             },
@@ -162,6 +185,8 @@ impl Plugin for Pictures {
             .on_with(
                 step,
                 move |_: In<Step>, known: &mut Known, mut desk: Local<Desk>, w: Ways| {
+                    let retry = StepRetry(Some(w.step));
+                    log_err(funga_stroma::at_commit(move || retry.committed()));
                     desk.reconcile_decoding(known, &s2, &w);
                     desk.step(known, &s2, &w);
                     desk.go_on(known, &w);
@@ -173,12 +198,12 @@ impl Plugin for Pictures {
                 move |m: In<Owners>, known: &mut Known, mut desk: Local<Desk>, w: Ways| {
                     desk.reconcile_decoding(known, &s3, &w);
                     match m.into_inner() {
-                        Owners::Changed => known.look.extend(known.owners.values().cloned()),
-                        Owners::Gone(owner) => {
+                        Owners::Changed => known.look.extend(known.owners.values().map(|(owner, _)| owner.clone())),
+                        Owners::Gone(owner, revision) => {
                             let its: Vec<String> = known
                                 .owners
                                 .iter()
-                                .filter(|(_, o)| **o == owner)
+                                .filter(|(_, (o, put))| *o == owner && *put <= revision)
                                 .map(|(k, _)| k.clone())
                                 .collect();
                             its.iter().for_each(|key| desk.forget_all(key, known, &s3, &w));
@@ -240,7 +265,8 @@ impl Desk {
         known.look.insert(owner.clone());
         // The one before is shown until this is ready; what was made of it so far is for nothing.
         self.forget(&key);
-        known.owners.insert(key.clone(), owner);
+        known.revision = known.revision.saturating_add(1);
+        known.owners.insert(key.clone(), (owner, known.revision));
         let waiting: usize = self.waiting.iter().map(|(_, _, b)| b.len()).sum();
         if bytes.len() > MAX_FILE {
             return self.refuse(
@@ -255,9 +281,8 @@ impl Desk {
             return self.refuse(key, "Too many pictures at once".to_owned(), known, store, w);
         }
         log_err(w.rows.put(key.clone(), Picture(Outcome::Decoding)));
-        self.next_buffer = self.next_buffer.wrapping_add(1);
-        known.decoding.insert(key.clone(), self.next_buffer);
-        self.waiting.push_back((key, self.next_buffer, bytes));
+        known.decoding.insert(key.clone(), known.revision);
+        self.waiting.push_back((key, known.revision, bytes));
     }
 
     /// Whatever is being made of it, not what is shown.
@@ -358,7 +383,7 @@ impl Desk {
         }
         known.tell.drain(..sent);
         while let Some(owner) = known.look.pop_first() {
-            match w.look.try_send(Look(owner.clone())) {
+            match w.look.try_send(Look(owner.clone(), known.revision)) {
                 Err(CallError::Full) => {
                     known.look.insert(owner);
                     break;

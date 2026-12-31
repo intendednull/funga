@@ -153,7 +153,6 @@ impl FragmentOutbox {
     }
 }
 
-const FRAG_RETRY_TIMER_KEY: &str = "mycena-frag-retry";
 const FRAG_RETRY_DELAY_MS: u64 = 10;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, State)]
@@ -169,17 +168,19 @@ fn send_or_schedule_fragment(
     to_set: To<SetView>,
     to_retry: To<FragmentRetry>,
 ) {
+    // Timers share a plugin scope, including sibling bindings.
+    let timer = format!("mycena-frag-retry-{}", to_retry.slot_id());
     match to_set.try_send(SetView::new(key.to_owned(), view)) {
         Ok(()) => {
             st.dirty = false;
-            let _ = funga_stroma::cancel_timer(FRAG_RETRY_TIMER_KEY);
+            let _ = funga_stroma::cancel_timer(&timer);
         }
         Err(funga_stroma::CallError::Full) => {
             st.dirty = true;
             // may be lost: the named timer below retries if the retry mailbox is full
             let _ = to_retry.try_send(FragmentRetry);
             let _ = funga_stroma::after(
-                FRAG_RETRY_TIMER_KEY,
+                &timer,
                 Duration::from_millis(FRAG_RETRY_DELAY_MS),
                 to_retry,
                 FragmentRetry,
@@ -350,6 +351,7 @@ fn flush_pending_views(cell: &HostCell, inner: &mut HostCellInner, h: &PluginHan
     // A newer view or removal supersedes a retry for the same mount only.
     // A replacement under the same key still has a distinct ID.
     let mut changes = std::mem::take(&mut inner.retry_mounts);
+    let replaying = !changes.is_empty();
     for change in inner.host.take_changed_mounts() {
         changes.insert(change.id, change);
     }
@@ -363,7 +365,9 @@ fn flush_pending_views(cell: &HostCell, inner: &mut HostCellInner, h: &PluginHan
         let shown = inner.shown_mounts.get(&key).copied();
         if ended {
             // Under this key there may be a newer one by now.
-            if shown == Some(id) {
+            // A failed first flush may already have staged this mount in
+            // the layout engine, without publishing a shown ID.
+            if shown == Some(id) || (replaying && shown.is_none()) {
                 prev_shown.push((key.clone(), shown));
                 inner.shown_mounts.remove(&key);
                 over.push(key);

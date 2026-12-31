@@ -2217,3 +2217,52 @@ fn failed_end_is_retried_without_closing_the_next_connection() {
         assert_eq!(report.hits.len(), 1);
     }
 }
+
+#[cfg(feature = "faults")]
+#[test]
+fn rolled_back_connect_never_dials() {
+    use funga_stroma::faults::{Fault, Plan};
+    let rt = Runtime::stepped(84);
+    let (net, face) = memory_server(&rt, funga_armillaria::DEFAULT_HIGH_WATER);
+    let (client, _events) = add_recording_client(&rt, ClientConfig::new(), Some(net));
+    let plan = Plan::default().once("transport/Connect@1", Fault::Fail);
+    rt.fault_case(plan, || {
+        assert!(
+            run(
+                &rt,
+                client.connect.ask(Connect {
+                    target: DialTarget::Memory,
+                    uri: "ws://memory/c".into()
+                })
+            )
+            .is_err()
+        );
+        rt.run_until_settled(100_000);
+        assert_eq!(facts(&face).accepted, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn rolled_back_outbound_does_not_take_the_next_wake() {
+    use funga_stroma::faults::{Fault, Plan};
+    let rt = Runtime::stepped(85);
+    let (net, face) = memory_server(&rt, funga_armillaria::DEFAULT_HIGH_WATER);
+    let mut client = connect(&rt, &net, "/out");
+    rt.run_until_settled(100_000);
+    let plan = Plan::default().once("transport/Outbound@3", Fault::Fail);
+    rt.fault_case(plan, || {
+        let send = |s: &str| run(&rt, face.send.ask(1u64, Outbound::Frame(Frame::Text(s.into()))));
+        assert!(send("rejected").is_err());
+        send("kept").unwrap();
+        rt.run_until_settled(100_000);
+        assert_eq!(
+            run(&rt, async move { next_data(&mut client).await }),
+            Some(Message::text("kept"))
+        );
+        Ok(())
+    })
+    .unwrap();
+}
