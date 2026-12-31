@@ -10,10 +10,18 @@ publish = false
 chat-proto = { path = "../proto" }
 chat-relay = { path = "../relay" }
 chat-wire = { path = "../wire" }
+funga-armillaria.workspace = true
 funga-stroma.workspace = true
-parking_lot.workspace = true
 serde_json.workspace = true
-socket2 = "0.6"
+
+[dev-dependencies]
+async-io.workspace = true
+async-tungstenite.workspace = true
+futures-lite.workspace = true
+futures-util.workspace = true
+
+[features]
+faults = ["funga-stroma/faults", "chat-relay/faults", "funga-armillaria/faults"]
 
 [lints]
 workspace = true

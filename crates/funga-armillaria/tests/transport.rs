@@ -2266,3 +2266,192 @@ fn rolled_back_outbound_does_not_take_the_next_wake() {
     })
     .unwrap();
 }
+
+#[test]
+fn failed_write_does_not_wake_drained_to_as_open() {
+    use funga_armillaria::ConnBuffers;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ProbeWaker {
+        buffers: ConnBuffers,
+        conn: ConnId,
+        observed: parking_lot::Mutex<Vec<Option<usize>>>,
+    }
+    impl Wake for ProbeWaker {
+        fn wake(self: Arc<Self>) {
+            self.observed.lock().push(self.buffers.buffered_bytes(self.conn));
+        }
+    }
+
+    struct BufferedServer {
+        config: TransportConfig,
+        buffers: ConnBuffers,
+    }
+    impl Plugin for BufferedServer {
+        type Face = TransportFace;
+        fn build(self, key: Key, s: &mut Setup) -> Result<TransportFace, SetupError> {
+            let scope = key.child("in");
+            let deliver = s.to_family_in::<Inbound>(scope.clone());
+            let face = s.add(
+                Transport {
+                    config: self.config,
+                    deliver,
+                }
+                .with_buffers(self.buffers),
+                "ws",
+            )?;
+            s.for_each_serving(face.connections, &[&deliver], move |conn, _, sub| {
+                let frames = sub.message_in::<Inbound>(scope.clone(), conn);
+                sub.actor(|_: In<Inbound>| {}, frames);
+                Ok(())
+            });
+            Ok(face)
+        }
+    }
+
+    for seed in 1..=16u64 {
+        let rt = Runtime::stepped(seed);
+        let net = MemoryNet::new();
+        let buffers = ConnBuffers::new();
+        let (_h, face) = rt
+            .add(
+                BufferedServer {
+                    config: TransportConfig::new(Listen::Memory(net.clone()), Who::Everybody),
+                    buffers: buffers.clone(),
+                },
+                "srv",
+            )
+            .expect("server");
+        let client = connect(&rt, &net, "/ws");
+        rt.run_until_settled(10_000);
+        let conn = rt.family_keys(face.connections)[0];
+        let b_open = buffers.clone();
+        assert!(
+            rt.block_on(async move { b_open.drained_to(conn, 0).await })
+                .expect("open conn"),
+            "seed {seed}: drained_to must return true when open connection is drained"
+        );
+
+        // Send a frame larger than MemoryNet's 64 KiB PIPE_CAPACITY so `sink.send` stalls mid-write.
+        let big = vec![0xAB; funga_armillaria::PIPE_CAPACITY * 2];
+        rt.block_on(face.send.ask(conn, Outbound::Frame(Frame::Binary(big))))
+            .expect("block_on")
+            .expect("send");
+        rt.run_until_settled(10_000);
+        assert!(
+            buffers.buffered_bytes(conn).is_some_and(|n| n > 0),
+            "write must be stalled in flight"
+        );
+
+        // Register a waker on `drained_to(conn, 0)` that snapshots `buffered_bytes(conn)` at wakeup.
+        let probe = Arc::new(ProbeWaker {
+            buffers: buffers.clone(),
+            conn,
+            observed: parking_lot::Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut drained = std::pin::pin!(buffers.drained_to(conn, 0));
+        assert!(matches!(drained.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Abruptly drop the peer so `sink.send` fails with Io error instead of succeeding.
+        drop(client);
+        rt.run_until_settled(10_000);
+
+        let seen = probe.observed.lock().clone();
+        assert!(
+            !seen.is_empty(),
+            "seed {seed}: drained_to waker must fire on write error"
+        );
+        assert_eq!(
+            seen,
+            vec![None],
+            "seed {seed}: failed write must mark connection ended before waking drained_to, never Some(0)"
+        );
+        assert_eq!(
+            drained.as_mut().poll(&mut cx),
+            Poll::Ready(false),
+            "seed {seed}: drained_to must resolve to false when connection ended on write error"
+        );
+        let b_unknown = buffers.clone();
+        assert!(
+            !rt.block_on(async move { b_unknown.drained_to(999_999, 0).await })
+                .expect("unknown conn"),
+            "seed {seed}: drained_to must return false for unknown connection"
+        );
+    }
+}
+
+#[test]
+fn transport_with_events_reports_opened_and_ended() {
+    use funga_armillaria::ConnBuffers;
+
+    struct EventedServer {
+        config: TransportConfig,
+        with_buffers: bool,
+        log: Arc<parking_lot::Mutex<Vec<ConnEvent>>>,
+    }
+    impl Plugin for EventedServer {
+        type Face = TransportFace;
+        fn build(self, key: Key, s: &mut Setup) -> Result<TransportFace, SetupError> {
+            let scope = key.child("in");
+            let deliver = s.to_family_in::<Inbound>(scope.clone());
+            let events = s.private_message::<ConnEvent>(key.child("events"));
+            let log = self.log;
+            s.actor(
+                move |m: In<ConnEvent>| {
+                    log.lock().push(m.into_inner());
+                },
+                events,
+            );
+            let t = Transport {
+                config: self.config,
+                deliver,
+            };
+            let face = if self.with_buffers {
+                s.add(t.with_buffers(ConnBuffers::new()).with_events(events), "ws")?
+            } else {
+                s.add(t.with_events(events), "ws")?
+            };
+            s.for_each_serving(face.connections, &[&deliver], move |conn, _, sub| {
+                let frames = sub.message_in::<Inbound>(scope.clone(), conn);
+                sub.actor(|_: In<Inbound>| {}, frames);
+                Ok(())
+            });
+            Ok(face)
+        }
+    }
+
+    for with_buffers in [false, true] {
+        let rt = Runtime::stepped(7);
+        let net = MemoryNet::new();
+        let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (_h, face) = rt
+            .add(
+                EventedServer {
+                    config: TransportConfig::new(Listen::Memory(net.clone()), Who::Everybody),
+                    with_buffers,
+                    log: log.clone(),
+                },
+                "srv",
+            )
+            .expect("server");
+        let client = connect(&rt, &net, "/ws");
+        rt.run_until_settled(10_000);
+        let conn = rt.family_keys(face.connections)[0];
+        assert!(
+            log.lock()
+                .iter()
+                .any(|e| matches!(e, ConnEvent::Opened { conn: c } if *c == conn)),
+            "with_buffers={with_buffers}: missing Opened"
+        );
+        drop(client);
+        rt.run_until_settled(10_000);
+        assert!(
+            log.lock()
+                .iter()
+                .any(|e| matches!(e, ConnEvent::Ended { conn: c, .. } if *c == conn)),
+            "with_buffers={with_buffers}: missing Ended"
+        );
+    }
+}

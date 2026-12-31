@@ -12,6 +12,8 @@
 - Use `.declines_on(&to)` in place of `.declines_on::<M>(&to)`. Native handlers can use `.declines_on(&family)` and `send_or_decline` to retry when a member becomes available. In Wasm, use `try_send_dynamic` or `ask` for dynamic keys. A guest's `target()` is lazy and reports admission errors on the awaited operation.
 - Armillaria now commits live connection IDs and counts together, retries rolled-back end notices and closes the connection if a last-look callback panics.
 - Mycena isolates display, clipboard and action callbacks. View flushes, fragment retries and picture decoding recover after a handler crash or rollback. Pixel store updates wait for commit.
+- Breaking (0.2.0). Armillaria's `ConnBuffers::drained_to` returns `true` at the requested threshold while the connection is open. Stop writing on `false`, which means the connection ended or was missing. A failed write marks the connection closed before waking waiters. Use `Transport::with_events` for lifecycle notifications.
+- The chat relay uses Armillaria WebSockets and chooses the next frame by priority after each live drain. Migrate length-prefixed TCP clients and remove `--sndbuf` as described in the [chat guide](apps/chat/README.md#relay-transport-in-02).
 
 # 0.1.2
 

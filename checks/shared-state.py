@@ -2,8 +2,7 @@
 """Check apps, modules, examples, and doc code blocks for unlabelled shared state or lost sends.
 
 Scans whole Rust tokens across lines (ignoring comments and string/char literals) in:
-- apps/**/*.rs (excluding apps/chat/relay and apps/chat/relay-server until the relay-server
-  rebuild lands on main)
+- apps/**/*.rs
 - modules/**/*.rs
 - crates/*/examples/**/*.rs
 - Rust fenced code blocks inside `///` and `//!` doc comments across crates, apps, modules,
@@ -42,11 +41,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import Sequence
 
-# Excluded while the relay server is being rebuilt on another branch; remove once that lands on main.
-EXCLUDED_PREFIXES = (
-    "apps/chat/relay-server/",
-    "apps/chat/relay/",
-)
+EXCLUDED_PREFIXES: tuple[str, ...] = ()
 # Internal test fixtures (modules/test-*) and integration test suites (*/tests/*) are excluded,
 # matching crates/*/tests/ and checks/.
 TEST_FIXTURE_PREFIXES = ("modules/test-",)

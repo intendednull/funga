@@ -15,17 +15,35 @@ been audited. Do not rely on it to protect real messages.
 | [`proto`](proto) | shared types: events, room state, wire envelopes, storage records, and BLAKE3 proofs |
 | [`wire`](wire) | framing between a client and the relay server |
 | [`crypto-core`](crypto-core) | RFC 9180 HPKE, Ed25519, ChaCha20-Poly1305, BLAKE3, and deterministic CBOR wire encoding (native and wasm32) |
-| [`relay`](relay) | headless relay plugin on Stroma: routes frames by room and peer without reading bodies |
-| [`relay-server`](relay-server) | TCP and WebSocket server hosting `relay` (`cargo run -p chat-relay-server -- --listen 127.0.0.1:0`) |
+| [`relay`](relay) | headless relay plugin on Stroma: routes frames by room and peer to per-connection mailboxes without reading bodies |
+| [`relay-server`](relay-server) | WebSocket relay server hosting `relay` over Armillaria (`cargo run -p chat-relay-server -- --listen 127.0.0.1:0`) |
 | [`modules/`](modules) | WebAssembly modules: `room` (log, membership, attachments, presence), `crypto` (keys and sealing), plus `recorder` and `snoop` for tests |
 | [`harness`](harness) | shared client assembly, stepped and multi-threaded test clusters, hostile-peer and await-point crash sweeps, and `chat-driver` |
 
 Each client runs one `crypto` module beside one `room` module per room, backed by Trametes
 storage. The relay sees only outer routing headers and sealed payloads.
 
-**Don't take `relay-server` as a model.** It is older than Armillaria, our crate for WebSockets, and still keeps its
-connections, queues and counters behind threads, locks and atomics of its own. With Stroma they belong in states and
-handlers, as in `relay` and the modules. It is going to be rebuilt that way.
+## Relay transport in 0.2
+
+Connect with a WebSocket client. Send one encoded `WireMsg` per binary message,
+starting with `Hello` (up to 4 KiB), then `Frame`. Clients using the old TCP
+length prefix should remove it and use `WireMsg::to_bytes` and
+`WireMsg::from_bytes` with Stroma's `Codec` trait. The raw TCP listener and
+the `chat_wire` helpers `read_msg` and `write_msg` have been removed.
+
+The CLI prints the listening address and accepts `stats`, `drop_conn` and
+`quit` over JSON lines on stdin. Remove `--sndbuf` from old invocations. Use
+`--qr`, `--qd` and `--qb` for the three queue capacities or `--queue-frames`
+to set all three. The `stats` response reports `accepted` for bindings in
+place of separate `tcp_accepted` and `ws_accepted` fields.
+
+Armillaria owns the sockets. The server uses `Setup::for_each_serving` to
+mount a session, outbound queue and writer for each connection. After the
+current frame drains, the writer takes the oldest frame from the highest
+priority nonempty queue. Reliable frames go first, then display updates,
+then bulk transfers. A full display queue evicts its oldest entry. The other
+queues refuse new frames when full. A live drain means the local writer
+finished, with no guarantee of receipt by the peer.
 
 ## Not here yet
 

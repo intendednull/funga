@@ -665,25 +665,63 @@ impl ConnBuffers {
         }
     }
 
-    /// Wait until no more than `bytes` of `conn` are unsent. At once if it is unknown or has ended. For who wants to decide late what to send.
-    pub async fn drained_to(&self, conn: ConnId, bytes: usize) {
-        if let Some(io) = self.0.get(conn) {
-            io.drained_to(bytes).await;
+    /// Wait until no more than `bytes` of `conn` are unsent. Returns `true` if `conn` drained
+    /// while still open, or `false` if `conn` is unknown or has ended. For who wants to decide
+    /// late what to send.
+    pub async fn drained_to(&self, conn: ConnId, bytes: usize) -> bool {
+        match self.0.get(conn) {
+            Some(io) => io.drained_to(bytes).await,
+            None => false,
         }
     }
 }
 
-/// [`Transport`] wrapped to publish live outbound queue depths through a [`ConnBuffers`] handle.
+/// [`Transport`] wrapped to publish live outbound queue depths through a [`ConnBuffers`] handle
+/// (and optionally deliver [`ConnEvent`] notifications).
 pub struct TransportWithBuffers {
     inner: Transport,
     buffers: ConnBuffers,
+    events: Option<To<ConnEvent>>,
+}
+
+impl TransportWithBuffers {
+    /// Also deliver connection lifecycle events (`Opened`, `Ping`, `Pong`, `Ended`) to `events`.
+    pub fn with_events(mut self, events: To<ConnEvent>) -> Self {
+        self.events = Some(events);
+        self
+    }
 }
 
 impl Plugin for TransportWithBuffers {
     type Face = TransportFace;
 
     fn build(self, key: Key, s: &mut Setup) -> Result<TransportFace, SetupError> {
-        build_transport(self.inner, self.buffers.0, key, s)
+        build_transport(self.inner, self.buffers.0, self.events, key, s)
+    }
+}
+
+/// [`Transport`] wrapped to deliver [`ConnEvent`] lifecycle notifications.
+pub struct TransportWithEvents {
+    inner: Transport,
+    events: To<ConnEvent>,
+}
+
+impl TransportWithEvents {
+    /// Also attach a [`ConnBuffers`] reader so callers can inspect live queued outbound bytes.
+    pub fn with_buffers(self, buffers: ConnBuffers) -> TransportWithBuffers {
+        TransportWithBuffers {
+            inner: self.inner,
+            buffers,
+            events: Some(self.events),
+        }
+    }
+}
+
+impl Plugin for TransportWithEvents {
+    type Face = TransportFace;
+
+    fn build(self, key: Key, s: &mut Setup) -> Result<TransportFace, SetupError> {
+        build_transport(self.inner, conn::Table::default(), Some(self.events), key, s)
     }
 }
 
@@ -691,7 +729,17 @@ impl Transport {
     /// Attach a [`ConnBuffers`] reader so callers can inspect live queued outbound bytes per
     /// connection without altering [`TransportConfig`] or [`TransportFace`].
     pub fn with_buffers(self, buffers: ConnBuffers) -> TransportWithBuffers {
-        TransportWithBuffers { inner: self, buffers }
+        TransportWithBuffers {
+            inner: self,
+            buffers,
+            events: None,
+        }
+    }
+
+    /// Deliver connection lifecycle events (`Opened`, `Ping`, `Pong`, `Ended`) to `events`,
+    /// matching [`WsClient::events`], without altering [`Transport`] or [`TransportFace`].
+    pub fn with_events(self, events: To<ConnEvent>) -> TransportWithEvents {
+        TransportWithEvents { inner: self, events }
     }
 }
 
@@ -699,13 +747,14 @@ impl Plugin for Transport {
     type Face = TransportFace;
 
     fn build(self, key: Key, s: &mut Setup) -> Result<TransportFace, SetupError> {
-        build_transport(self, conn::Table::default(), key, s)
+        build_transport(self, conn::Table::default(), None, key, s)
     }
 }
 
 fn build_transport(
     plugin: Transport,
     table: conn::Table,
+    events: Option<To<ConnEvent>>,
     key: Key,
     s: &mut Setup,
 ) -> Result<TransportFace, SetupError> {
@@ -755,7 +804,7 @@ fn build_transport(
         id_allocator: plugin.config.id_allocator,
         deliver: plugin.deliver,
         send,
-        events: None,
+        events: events.map(|to| s.post(&to, pump::MAX_TOLD)).transpose()?,
         memory: None,
         opened,
         ended: ends.clone(),
