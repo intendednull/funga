@@ -2158,3 +2158,666 @@ fn ptys_on_the_real_runtime() {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     all_on(|| Runtime::builder().native_workers(2).build());
 }
+
+/// A tight receiver queue must deliver all bytes without silent `TooLarge`
+/// drops, and an unrecoverable delivery failure (receiver removed / `Gone`, or impossibly small
+/// queue) must end the session before `Ended` frees the PTY name and decrements `running`.
+fn pty_undeliverable_events_on(make: impl Fn() -> Runtime) {
+    // Part A: tight 1 KiB per-message queue — 8 KiB output arrives whole, contiguous seq, clean exit.
+    {
+        struct BoundedPtyOwner {
+            log: Log,
+            queue: funga_stroma::Queue,
+        }
+        impl Plugin for BoundedPtyOwner {
+            type Face = PtysFace;
+            fn build(self, _key: Key, s: &mut Setup) -> Result<PtysFace, SetupError> {
+                let deliver = s.private_message_with::<PtyEvent>((), self.queue);
+                let face = s.add(Ptys::new(deliver).with_kill_grace(Duration::from_millis(100)), "ptys")?;
+                s.actor(keep, (deliver, self.log));
+                Ok(face)
+            }
+        }
+
+        let rt = make();
+        let log = Log::default();
+        let (_h, face) = rt
+            .add(
+                BoundedPtyOwner {
+                    log: log.clone(),
+                    queue: funga_stroma::Queue {
+                        places: 64,
+                        bytes: 64 * 1024,
+                    },
+                },
+                "bounded-pty",
+            )
+            .expect("bounded pty owner");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        rig.spawn("tight", sh_spec("stty -echo; printf '%08192d' 7; exit 0"));
+        rig.until("tight exit", Duration::from_secs(6), || rig.exited("tight").is_some());
+        let text = rig.text("tight");
+        let zeros = text.bytes().filter(|&b| b == b'0').count();
+        let sevens = text.bytes().filter(|&b| b == b'7').count();
+        assert_eq!(
+            (zeros, sevens),
+            (8191, 1),
+            "tight receiver queue dropped PTY bytes: got len {}",
+            text.len()
+        );
+        rig.members_become(&[]);
+        assert_eq!(rig.facts().running, 0);
+    }
+
+    // Part B: receiver removed mid-stream (`Gone`) — session must be killed and reaped before
+    // the registry clears the name and decrements `running`.
+    {
+        struct PtyRecvOnly(Log);
+        impl Plugin for PtyRecvOnly {
+            type Face = funga_stroma::To<PtyEvent>;
+            fn build(self, _key: Key, s: &mut Setup) -> Result<funga_stroma::To<PtyEvent>, SetupError> {
+                let deliver = s.message::<PtyEvent>(());
+                s.actor(keep, (deliver, self.0));
+                Ok(deliver)
+            }
+        }
+
+        let rt = make();
+        let log = Log::default();
+        let (recv_h, deliver) = rt.add(PtyRecvOnly(log.clone()), "pty-recv").expect("recv");
+        let (_ptys_h, face) = rt
+            .add(Ptys::new(deliver).with_kill_grace(Duration::from_millis(100)), "ptys")
+            .expect("ptys");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        rig.spawn("gone-pty", sh_spec("echo UP; while :; do echo tick; sleep 0.01; done"));
+        rig.until("gone-pty UP", Duration::from_secs(6), || {
+            rig.text("gone-pty").contains("UP")
+        });
+        let pid = rig
+            .of("gone-pty")
+            .into_iter()
+            .find_map(|o| match o {
+                PtyOutput::Started { pid } => Some(pid),
+                _ => None,
+            })
+            .expect("pid");
+        assert!(alive(pid));
+
+        rig.rt.remove(recv_h);
+
+        let start = Instant::now();
+        while !rig.members().is_empty() || rig.facts().running != 0 {
+            if rig.rt.is_stepped() {
+                let _ = rig.rt.run_until_settled(100_000);
+            }
+            if start.elapsed() >= Duration::from_secs(4) {
+                let _ = rig.kill("gone-pty");
+                wait_reaped(&rig.rt, pid);
+                panic!(
+                    "pty wedged when receiver went Gone; members: {:?}, facts: {:?}",
+                    rig.members(),
+                    rig.facts()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!alive(pid), "pty pid {pid} still alive after registry cleared its name");
+        assert_eq!(rig.facts().running, 0);
+    }
+
+    // Part C: receiver queue too small for control events is refused at setup (8 bytes/msg) or at
+    // `Spawn` when the PTY's name pushes control events over the budget; no child runs.
+    {
+        struct TinyPtyOwner {
+            log: Log,
+            queue: funga_stroma::Queue,
+        }
+        impl Plugin for TinyPtyOwner {
+            type Face = PtysFace;
+            fn build(self, _key: Key, s: &mut Setup) -> Result<PtysFace, SetupError> {
+                let deliver = s.private_message_with::<PtyEvent>((), self.queue);
+                let face = s.add(Ptys::new(deliver).with_kill_grace(Duration::from_millis(100)), "ptys")?;
+                s.actor(keep, (deliver, self.log));
+                Ok(face)
+            }
+        }
+
+        let rt = make();
+        let err = rt
+            .add(
+                TinyPtyOwner {
+                    log: Log::default(),
+                    queue: funga_stroma::Queue {
+                        places: 64,
+                        bytes: 64 * 8,
+                    },
+                },
+                "tiny-pty",
+            )
+            .err()
+            .expect("8-byte PTY receiver budget must be refused at setup");
+        assert!(
+            err.to_string().contains("control event"),
+            "unexpected setup error: {err}"
+        );
+
+        let rt = make();
+        let log = Log::default();
+        let (_h, face) = rt
+            .add(
+                TinyPtyOwner {
+                    log: log.clone(),
+                    queue: funga_stroma::Queue { places: 1, bytes: 48 },
+                },
+                "tight-pty-name",
+            )
+            .expect("48-byte queue fits short names");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        let err = rig
+            .try_spawn(&"p".repeat(40), sh_spec("echo should_never_run"))
+            .expect_err("over-budget PTY name must be refused at Spawn");
+        assert!(err.contains("control events"), "unexpected spawn error: {err}");
+        assert!(rig.members().is_empty());
+        assert_eq!(rig.facts().running, 0);
+        assert_eq!(rig.facts().spawned, 0);
+    }
+}
+
+#[test]
+fn pty_undeliverable_events_stepped() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for seed in 1..=3u64 {
+        pty_undeliverable_events_on(|| Runtime::stepped(seed));
+    }
+}
+
+#[test]
+fn pty_undeliverable_events_real() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    pty_undeliverable_events_on(|| Runtime::builder().native_workers(2).build());
+}
+
+/// Fault 5: `Ptys::scoped` with a slow owner that declares only 1 queue place (and with a small
+/// byte budget) must deliver every byte in order with contiguous `seq` and zero loss; and if the
+/// owner goes away while `Ptys::scoped` is waiting for admission, nothing may hang or stay behind.
+fn scoped_pty_one_place_mailbox_on(make: impl Fn() -> Runtime) {
+    struct SlowScopedOwner {
+        log: Log,
+        queue: funga_stroma::Queue,
+        delay: Duration,
+    }
+
+    impl Plugin for SlowScopedOwner {
+        type Face = PtysFace;
+        fn build(self, _key: Key, s: &mut Setup) -> Result<PtysFace, SetupError> {
+            let deliver = s.private_message_with::<PtyEvent>((), self.queue);
+            let face = s.add(
+                Ptys::scoped(deliver).with_kill_grace(Duration::from_millis(100)),
+                "ptys",
+            )?;
+            let delay = self.delay;
+            s.actor(
+                move |m: In<PtyEvent>, log: Config<Log>| {
+                    let ev = m.into_inner();
+                    if !delay.is_zero() && matches!(ev.what, PtyOutput::Output(_)) {
+                        std::thread::sleep(delay);
+                    }
+                    log.lock().unwrap().push(ev);
+                },
+                (deliver, self.log),
+            );
+            Ok(face)
+        }
+    }
+
+    // Part A: slow owner with 1 queue place and 8 KiB budget receives > 96 KiB (> 16 chunks,
+    // crossing both PACED_SYNC_BYTES and PACED_SYNC_CHUNKS) without losing a single byte.
+    {
+        let rt = make();
+        let log = Log::default();
+        let (_h, face) = rt
+            .add(
+                SlowScopedOwner {
+                    log: log.clone(),
+                    queue: funga_stroma::Queue {
+                        places: 1,
+                        bytes: 8 * 1024,
+                    },
+                    delay: Duration::from_millis(2),
+                },
+                "slow-1place",
+            )
+            .expect("slow scoped owner");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        // 24 x 4096 = 98,304 bytes of 'A', followed by 'Z'.
+        rig.spawn(
+            "oneplace",
+            sh_spec("stty -echo; dd if=/dev/zero bs=4096 count=24 2>/dev/null | tr '\\0' 'A'; printf Z; exit 0"),
+        );
+        rig.until("oneplace exit", Duration::from_secs(15), || {
+            rig.exited("oneplace").is_some()
+        });
+        let text = rig.text("oneplace");
+        let a_count = text.bytes().filter(|&b| b == b'A').count();
+        let z_count = text.bytes().filter(|&b| b == b'Z').count();
+        assert_eq!(
+            (a_count, z_count),
+            (24 * 4096, 1),
+            "1-place scoped mailbox lost bytes: got {a_count} A's and {z_count} Z's"
+        );
+        rig.members_become(&[]);
+        assert_eq!(rig.facts().running, 0);
+    }
+
+    // Part B: 1 queue place with a small 1 KiB byte budget receives 20 KiB intact in order.
+    {
+        let rt = make();
+        let log = Log::default();
+        let (_h, face) = rt
+            .add(
+                SlowScopedOwner {
+                    log: log.clone(),
+                    queue: funga_stroma::Queue { places: 1, bytes: 1024 },
+                    delay: Duration::from_millis(1),
+                },
+                "small-1place",
+            )
+            .expect("small scoped owner");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        rig.spawn(
+            "small1",
+            sh_spec("stty -echo; dd if=/dev/zero bs=1024 count=20 2>/dev/null | tr '\\0' 'B'; printf E; exit 0"),
+        );
+        rig.until("small1 exit", Duration::from_secs(15), || {
+            rig.exited("small1").is_some()
+        });
+        let text = rig.text("small1");
+        let b_count = text.bytes().filter(|&b| b == b'B').count();
+        let e_count = text.bytes().filter(|&b| b == b'E').count();
+        assert_eq!(
+            (b_count, e_count),
+            (20 * 1024, 1),
+            "1-place 1 KiB scoped mailbox lost bytes: got {b_count} B's and {e_count} E's"
+        );
+        rig.members_become(&[]);
+        assert_eq!(rig.facts().running, 0);
+    }
+
+    // Part C: owner plugin is removed while `Ptys::scoped` is waiting for admission on a 1-place
+    // mailbox; nothing may hang or leave processes behind.
+    {
+        struct BlockingScopedRecv {
+            log: Log,
+            gate: Arc<async_channel::Receiver<()>>,
+        }
+        impl Plugin for BlockingScopedRecv {
+            type Face = funga_stroma::To<PtyEvent>;
+            fn build(self, _key: Key, s: &mut Setup) -> Result<funga_stroma::To<PtyEvent>, SetupError> {
+                let deliver = s.message_with::<PtyEvent>(
+                    (),
+                    funga_stroma::Queue {
+                        places: 1,
+                        bytes: 2 * 1024,
+                    },
+                );
+                let gate = self.gate;
+                s.actor(
+                    move |m: In<PtyEvent>, log: Config<Log>| {
+                        let gate = gate.clone();
+                        let log = log.clone();
+                        async move {
+                            let ev = m.into_inner();
+                            let is_out = matches!(ev.what, PtyOutput::Output(_));
+                            log.lock().unwrap().push(ev);
+                            if is_out {
+                                // Hold this single slot occupied until the test removes us.
+                                let _ = gate.recv().await;
+                            }
+                        }
+                    },
+                    (deliver, self.log),
+                );
+                Ok(deliver)
+            }
+        }
+
+        let rt = make();
+        let log = Log::default();
+        let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
+        let (recv_h, deliver) = rt
+            .add(
+                BlockingScopedRecv {
+                    log: log.clone(),
+                    gate: Arc::new(gate_rx),
+                },
+                "blocking-recv",
+            )
+            .expect("blocking recv");
+        let (_ptys_h, face) = rt
+            .add(
+                Ptys::scoped(deliver).with_kill_grace(Duration::from_millis(100)),
+                "scoped-ptys",
+            )
+            .expect("scoped ptys");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        rig.spawn(
+            "gone-wait",
+            sh_spec("stty -echo; while :; do dd if=/dev/zero bs=2048 count=1 2>/dev/null | tr '\\0' 'X'; done"),
+        );
+        rig.until("first output held in 1-place recv", Duration::from_secs(6), || {
+            rig.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "gone-wait" && matches!(e.what, PtyOutput::Output(_)))
+        });
+        let pid = rig
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| (e.name == "gone-wait").then_some(&e.what))
+            .and_then(|w| match w {
+                PtyOutput::Started { pid } => Some(*pid),
+                _ => None,
+            })
+            .expect("pid");
+        assert!(alive(pid));
+
+        // Give the pacer a moment to queue behind the single occupied place, then remove the owner.
+        std::thread::sleep(Duration::from_millis(20));
+        drop(gate_tx);
+        rig.rt.remove(recv_h);
+
+        let start = Instant::now();
+        while !rig.members().is_empty() || rig.facts().running != 0 {
+            if rig.rt.is_stepped() {
+                let _ = rig.rt.run_until_settled(100_000);
+            }
+            if start.elapsed() >= Duration::from_secs(5) {
+                let _ = rig.kill("gone-wait");
+                wait_reaped(&rig.rt, pid);
+                panic!(
+                    "scoped pty hung when 1-place owner went Gone; members: {:?}, facts: {:?}",
+                    rig.members(),
+                    rig.facts()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!alive(pid), "pty pid {pid} still alive after owner went Gone");
+        assert_eq!(rig.facts().running, 0);
+    }
+}
+
+#[test]
+fn scoped_pty_one_place_mailbox_stepped() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for seed in 1..=3u64 {
+        scoped_pty_one_place_mailbox_on(|| Runtime::stepped(seed));
+    }
+}
+
+#[test]
+fn scoped_pty_one_place_mailbox_real() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    scoped_pty_one_place_mailbox_on(|| Runtime::builder().native_workers(2).build());
+}
+
+/// Rapid `Resize(B)` and `Resize(C)` right behind `Spawn(A)` must always
+/// leave both the kernel terminal (`stty size`) and `ptys` family state at `C`.
+fn resize_race_during_start_on(make: impl Fn() -> Runtime, rounds: usize) {
+    let size_a = PtySize { rows: 24, cols: 80 };
+    let size_b = PtySize { rows: 30, cols: 100 };
+    let size_c = PtySize { rows: 50, cols: 120 };
+    let rig = Rig::new(make());
+    for round in 0..rounds {
+        let name = format!("rsz-{round}");
+        let (spawn, resize, write) = (rig.face.spawn, rig.face.resize, rig.face.write);
+        let n1 = name.clone();
+        let n2 = name.clone();
+        let n3 = name.clone();
+        let n4 = name.clone();
+        rig.ask(async move {
+            let s = spawn
+                .start_ask(Spawn {
+                    name: n1,
+                    spec: PtySpec {
+                        size: size_a,
+                        ..sh_spec("stty -echo; read _go; stty size; exit 0")
+                    },
+                })
+                .await
+                .unwrap();
+            let r1 = resize.start_ask(Resize { name: n2, size: size_b }).await.unwrap();
+            let r2 = resize.start_ask(Resize { name: n3, size: size_c }).await.unwrap();
+            assert_eq!(s.await, Ok(Ok(())));
+            assert_eq!(r1.await, Ok(Ok(())));
+            assert_eq!(r2.await, Ok(Ok(())));
+        });
+        // Wait for `Started`, by which time startup attachment has applied `size_c` and published
+        // it to `ptys`, then verify state and release the child to print `stty size`.
+        rig.until("resize started", Duration::from_secs(6), || rig.pid_of(&name).is_some());
+        let pty_state = {
+            let fam = rig.face.ptys;
+            let n = name.clone();
+            rig.ask(async move { fam.get(n).await })
+        };
+        if let Some(p) = pty_state {
+            assert_eq!(p.size, size_c, "round {round}: state size != C");
+        }
+        rig.ask(async move {
+            assert_eq!(
+                write
+                    .ask(Write {
+                        name: n4,
+                        bytes: b"go\n".to_vec(),
+                    })
+                    .await,
+                Ok(Ok(()))
+            );
+        });
+        rig.until("resize exit", Duration::from_secs(6), || rig.exited(&name).is_some());
+        let text = rig.text(&name);
+        assert!(
+            text.contains("50 120"),
+            "round {round}: expected kernel terminal size '50 120', got {text:?}"
+        );
+        rig.members_become(&[]);
+    }
+}
+
+#[test]
+fn resize_race_during_start_stepped() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for seed in 1..=3u64 {
+        resize_race_during_start_on(|| Runtime::stepped(seed), 3);
+    }
+}
+
+#[test]
+fn resize_race_during_start_real() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    resize_race_during_start_on(|| Runtime::builder().native_workers(2).build(), 15);
+}
+
+/// Duplicate early `Kill` or `KillWait` for the same PTY name must only refuse the next
+/// `Spawn` once, not stack tombstones in `killed_before_start`.
+#[test]
+fn duplicate_early_kill_leaves_one_tombstone() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for rt in [
+        Runtime::stepped(51),
+        Runtime::stepped(52),
+        Runtime::builder().native_workers(2).build(),
+    ] {
+        let rig = Rig::new(rt);
+        assert!(!rig.kill("dup_k"));
+        assert!(!rig.kill("dup_k"));
+        assert!(rig.try_spawn("dup_k", sh_spec("echo nope")).is_err());
+        rig.spawn("dup_k", sh_spec("printf 'OK_K\\n'; exit 0"));
+        rig.until("dup_k exit", Duration::from_secs(6), || rig.exited("dup_k").is_some());
+        assert!(rig.text("dup_k").contains("OK_K"));
+        rig.members_become(&[]);
+
+        let kw = rig.face.kill_wait;
+        assert_eq!(
+            rig.ask(async move { kw.ask(KillWait { name: "dup_kw".into() }).await }),
+            Ok(KillWaitOutcome::NotFound)
+        );
+        let kw = rig.face.kill_wait;
+        assert_eq!(
+            rig.ask(async move { kw.ask(KillWait { name: "dup_kw".into() }).await }),
+            Ok(KillWaitOutcome::NotFound)
+        );
+        assert!(rig.try_spawn("dup_kw", sh_spec("echo nope")).is_err());
+        rig.spawn("dup_kw", sh_spec("printf 'OK_KW\\n'; exit 0"));
+        rig.until("dup_kw exit", Duration::from_secs(6), || rig.exited("dup_kw").is_some());
+        assert!(rig.text("dup_kw").contains("OK_KW"));
+        rig.members_become(&[]);
+    }
+}
+
+#[test]
+fn terminal_delivery_cannot_hold_kill_wait_and_a_failed_register_releases_the_run() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Probe {
+        fail: bool,
+        ended: Arc<AtomicUsize>,
+        gate: async_channel::Receiver<()>,
+    }
+    impl Register for Probe {
+        fn begun(&self, _: &Begun) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+            let fail = self.fail;
+            Box::pin(async move {
+                assert!(!fail, "injected registration panic");
+                Ok(())
+            })
+        }
+        fn ended(&self, _: &Begun, _: &[u32]) {
+            self.ended.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl Plugin for Probe {
+        type Face = PtysFace;
+        fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+            let deliver = s.private_message_with::<PtyEvent>((), funga_stroma::Queue { places: 1, bytes: 4096 });
+            let gate = self.gate.clone();
+            s.actor(
+                move |_: In<PtyEvent>| {
+                    let gate = gate.clone();
+                    async move {
+                        let _ = gate.recv().await;
+                    }
+                },
+                deliver,
+            );
+            s.add(Ptys::scoped(deliver).with_register(Arc::new(self)), "ptys")
+        }
+    }
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for fail in [true, false] {
+        let rt = Runtime::stepped(21);
+        let ended = Arc::new(AtomicUsize::new(0));
+        let (release, gate) = async_channel::bounded(1);
+        let (_, face) = rt
+            .add(
+                Probe {
+                    fail,
+                    ended: ended.clone(),
+                    gate,
+                },
+                (),
+            )
+            .unwrap();
+        let child = Spawn {
+            name: "x".into(),
+            spec: sh_spec("printf x"),
+        };
+        rt.block_on(face.spawn.ask(child)).unwrap().unwrap().unwrap();
+        let start = Instant::now();
+        while ended.load(Ordering::SeqCst) == 0 {
+            rt.run_until_settled(10000);
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        rt.run_until_settled(10000);
+        if fail {
+            assert_eq!(face.facts.get().unwrap().unwrap().spawn_failed, 1);
+        } else {
+            // Started holds the owner and Output fills the only remaining place.
+            let answer = face
+                .kill_wait
+                .ask_timeout(KillWait { name: "x".into() }, Duration::from_secs(1));
+            rt.advance_by(Duration::from_secs(2), 10000);
+            assert_eq!(rt.block_on(answer).unwrap(), Ok(KillWaitOutcome::Gone));
+        }
+        drop(release);
+        rt.run_until_settled(10000);
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert_eq!(face.facts.get().unwrap().unwrap().running, 0);
+        assert!(rt.family_keys(face.ptys).is_empty());
+    }
+}
+
+/// A selected answer must stay attached to its caller after the retained
+/// history fills. The oldest unselected result is then gone, the newest stays.
+#[test]
+fn selected_kill_wait_outlives_report_eviction() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let rig = Rig::new(Runtime::stepped(77));
+    let finish = |name: &str| {
+        let spawn = rig.face.spawn.ask(Spawn {
+            name: name.into(),
+            spec: sh_spec("exec sleep 1"),
+        });
+        let kill = rig.face.kill.ask(Kill { name: name.into() });
+        assert_eq!(rig.ask(spawn), Ok(Ok(())));
+        assert_eq!(rig.ask(kill), Ok(true));
+        rig.until("run released", Duration::from_secs(4), || {
+            !rig.rt.slot_facts().iter().any(|slot| slot.kind == "pty/Run@1")
+        });
+    };
+    let wait = |name: &str| rig.face.kill_wait.ask(KillWait { name: name.into() });
+    finish("selected");
+    let selected = wait("selected");
+    rig.rt.run_until_settled(10_000);
+    for n in 0..65 {
+        finish(&format!("run-{n}"));
+    }
+    assert_eq!(rig.ask(wait("run-0")), Ok(KillWaitOutcome::NotFound));
+    assert_eq!(rig.ask(wait("run-64")), Ok(KillWaitOutcome::Gone));
+    assert_eq!(rig.ask(selected), Ok(KillWaitOutcome::Gone));
+    assert_eq!(rig.facts().killed, 66);
+}

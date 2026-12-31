@@ -7,8 +7,8 @@
 
 use funga_stroma::{Config, In, Key, Plugin, Runtime, Setup, SetupError};
 use funga_xylaria::{
-    Base64File, Coming, Companion, Escort, Exit, INPUT_LINES, Input, Kill, Line, Output, Piece, ProcessEvent,
-    Processes, ProcessesFace, Spawn, Spec, StopAll,
+    Base64File, Coming, Companion, Escort, Exit, INPUT_LINES, Input, Kill, Line, LineLimit, Output, Piece,
+    ProcessEvent, Processes, ProcessesFace, Spawn, Spec, StopAll,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -465,8 +465,14 @@ fn closed_stdout_and_long_lines(rig: &Rig) {
     let too_long: Vec<_> = outs
         .iter()
         .filter_map(|o| {
-            if let Output::LineTooLong { stderr, head, limit } = o {
-                Some((*stderr, head.clone(), *limit))
+            if let Output::LineTooLong {
+                stderr,
+                head,
+                limit,
+                why,
+            } = o
+            {
+                Some((*stderr, head.clone(), *limit, *why))
             } else {
                 None
             }
@@ -475,7 +481,10 @@ fn closed_stdout_and_long_lines(rig: &Rig) {
     assert_eq!(stdout(&outs), ["short", "after"], "{outs:?}");
     assert_eq!(
         too_long,
-        vec![(false, "0".repeat(64), 32), (false, "0".repeat(64), 32)],
+        vec![
+            (false, "0".repeat(64), 32, LineLimit::Spec),
+            (false, "0".repeat(64), 32, LineLimit::Spec),
+        ],
         "{outs:?}"
     );
 }
@@ -1034,7 +1043,7 @@ fn a_child_that_does_not_read_refuses_the_next_line() {
 #[test]
 fn fault_sweep_a_slow_owner_gets_all_output_before_exit() {
     use funga_stroma::faults::{Fault, Plan, sweep};
-    let plan = Plan::default().one_in("process/Event@2", Fault::Wait(Duration::from_millis(5)), 1, 3);
+    let plan = Plan::default().one_in("process/Event@3", Fault::Wait(Duration::from_millis(5)), 1, 3);
     sweep(
         0..std::env::var("STROMA_SEEDS").map_or(4, |s| s.parse().unwrap()),
         [plan],
@@ -1053,4 +1062,665 @@ fn fault_sweep_a_slow_owner_gets_all_output_before_exit() {
         },
     )
     .unwrap();
+}
+
+/// After `StopAll`, `Input` to a previously running child must be refused (both lines and
+/// EOF) and must not queue lines nobody will ever read.
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_all_forgets_inputs_and_refuses_later_input() {
+    // Deterministic stepped runs across several seeds.
+    for seed in 1..=6u64 {
+        let rig = Rig::new(Runtime::stepped(seed));
+        rig.spawn(
+            "a",
+            Spec {
+                input: true,
+                ..sh("echo up; cat")
+            },
+        );
+        rig.until("a up", || stdout(&rig.of("a")) == ["up"]);
+        let pid = pid_of(&rig.of("a"));
+        let (input, stop) = (rig.face.input, rig.face.stop_all);
+        stop.try_send(StopAll { within_ms: 10_000 }).unwrap();
+        rig.until("host stopped", || rig.facts().stopped && rig.members().is_empty());
+        wait_dead(&rig.rt, pid);
+        let (line_res, eof_res) = rig.ask(async move {
+            let r1 = input
+                .ask(Input {
+                    name: "a".into(),
+                    line: Some("after stop".into()),
+                })
+                .await
+                .unwrap();
+            let r2 = input
+                .ask(Input {
+                    name: "a".into(),
+                    line: None,
+                })
+                .await
+                .unwrap();
+            (r1, r2)
+        });
+        assert!(
+            line_res.is_err(),
+            "seed {seed}: line after StopAll must be refused: {line_res:?}"
+        );
+        assert!(
+            eof_res.is_err(),
+            "seed {seed}: EOF after StopAll must be refused: {eof_res:?}"
+        );
+        assert_eq!(rig.facts().running, 0);
+        assert!(rig.members().is_empty());
+    }
+
+    // Real multi-threaded runtime with a genuinely running child reading stdin.
+    let rig = Rig::new(Runtime::builder().native_workers(2).build());
+    rig.spawn(
+        "live",
+        Spec {
+            input: true,
+            ..sh("echo ready; cat")
+        },
+    );
+    rig.until("live ready", || stdout(&rig.of("live")).len() == 1);
+    let pid = pid_of(&rig.of("live"));
+    let (stop, input) = (rig.face.stop_all, rig.face.input);
+    let (left, line_res, eof_res) = rig.ask(async move {
+        let left = stop.ask(StopAll { within_ms: 10_000 }).await;
+        let r1 = input
+            .ask(Input {
+                name: "live".into(),
+                line: Some("ghost".into()),
+            })
+            .await
+            .unwrap();
+        let r2 = input
+            .ask(Input {
+                name: "live".into(),
+                line: None,
+            })
+            .await
+            .unwrap();
+        (left, r1, r2)
+    });
+    assert_eq!(left, Ok(0));
+    assert!(!alive(pid), "stopped process {pid} still alive");
+    assert!(line_res.is_err(), "line after StopAll must be refused: {line_res:?}");
+    assert!(eof_res.is_err(), "EOF after StopAll must be refused: {eof_res:?}");
+    assert_eq!(rig.facts().running, 0);
+    assert!(rig.members().is_empty());
+}
+
+/// Rapid `Kill` + `Spawn` of the same name before the child mounts must tear down the
+/// old task, start the new task with its own input channel, ignore any stale `Ended` from the old
+/// run, and keep `killed_before_start` free of duplicate tombstones.
+#[cfg(target_os = "linux")]
+fn rapid_kill_and_respawn_same_name_on(make: impl Fn() -> Runtime) {
+    let rig = Rig::new(make());
+
+    // Sub-case A: Kill then immediately Spawn the same name with `input: true`, plus send Input.
+    rig.spawn(
+        "reuse",
+        Spec {
+            input: true,
+            ..sh("echo GEN1_UP; sleep 8")
+        },
+    );
+    rig.until("gen1 started", || {
+        rig.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "reuse" && matches!(&e.what, Output::Stdout(s) if s == "GEN1_UP"))
+    });
+    let pid1 = rig
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| (e.name == "reuse").then_some(&e.what))
+        .and_then(|w| match w {
+            Output::Started { pid } => Some(*pid),
+            _ => None,
+        })
+        .expect("gen1 pid");
+
+    let (kill, spawn, input) = (rig.face.kill, rig.face.spawn, rig.face.input);
+    // Queue `Kill` and `Spawn` back-to-back with `start_ask` before awaiting either so `on_kill`
+    // and `on_spawn` execute consecutively without letting `for_each_in` observe the gap in between.
+    rig.ask(async move {
+        let k = kill.start_ask(Kill { name: "reuse".into() }).await.unwrap();
+        let s = spawn
+            .start_ask(Spawn {
+                name: "reuse".into(),
+                spec: Spec {
+                    input: true,
+                    ..sh("IFS= read -r l && echo \"GEN2:$l\" || echo GEN2_EOF; exit 0")
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(k.await, Ok(true));
+        assert_eq!(s.await, Ok(Ok(())));
+        assert_eq!(
+            input
+                .ask(Input {
+                    name: "reuse".into(),
+                    line: Some("fresh".into()),
+                })
+                .await,
+            Ok(Ok(()))
+        );
+    });
+
+    // Wait up to 4 s so a broken build fails promptly instead of hanging 20 s.
+    let start = Instant::now();
+    let mut gen2_ok = false;
+    while start.elapsed() < Duration::from_secs(4) {
+        if rig.rt.is_stepped() {
+            let _ = rig.rt.run_until_settled(100_000);
+        }
+        let log = rig.log.lock().unwrap();
+        let saw_gen2 = log
+            .iter()
+            .any(|e| e.name == "reuse" && matches!(&e.what, Output::Stdout(s) if s == "GEN2:fresh"));
+        let saw_exit0 = log.iter().any(|e| {
+            e.name == "reuse"
+                && matches!(
+                    e.what,
+                    Output::Exited(Exit {
+                        code: Some(0),
+                        signal: None
+                    })
+                )
+        });
+        drop(log);
+        if saw_gen2 && saw_exit0 && rig.members().is_empty() {
+            gen2_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !gen2_ok {
+        let members = rig.members();
+        let facts = rig.facts();
+        let log = rig.events_tail();
+        let kill = rig.face.kill;
+        let _ = rig.ask(async move { kill.ask(Kill { name: "reuse".into() }).await });
+        wait_dead(&rig.rt, pid1);
+        panic!(
+            "gen2 did not start/complete after rapid Kill+Spawn; log: {log:?}, members: {members:?}, facts: {facts:?}"
+        );
+    }
+    wait_dead(&rig.rt, pid1);
+    assert_eq!(rig.facts().running, 0);
+
+    // Sub-case B: gen1 is still alive when `Input` releases it to exit, followed immediately by
+    // `Kill` + `Spawn` of long-lived gen2; stale gen1 `Ended` must NOT remove gen2.
+    rig.spawn(
+        "fast",
+        Spec {
+            input: true,
+            ..sh("echo FAST1; IFS= read -r _; exit 0")
+        },
+    );
+    rig.until("fast1 started", || {
+        rig.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "fast" && matches!(&e.what, Output::Stdout(s) if s == "FAST1"))
+    });
+    let is_stepped = rig.rt.is_stepped();
+    let (input, kill, spawn) = (rig.face.input, rig.face.kill, rig.face.spawn);
+    rig.ask(async move {
+        // Deliver `Input` to gen1's per-run feed actor first so gen1 is released to exit, then
+        // pipeline `Kill` + `Spawn` of gen2 immediately so stale gen1 `Ended` races gen2.
+        assert_eq!(
+            input
+                .ask(Input {
+                    name: "fast".into(),
+                    line: Some("go".into()),
+                })
+                .await,
+            Ok(Ok(()))
+        );
+        let k = kill.start_ask(Kill { name: "fast".into() }).await.unwrap();
+        let s = spawn
+            .start_ask(Spawn {
+                name: "fast".into(),
+                spec: sh("echo FAST2_UP; sleep 8"),
+            })
+            .await
+            .unwrap();
+        let killed = k.await.unwrap();
+        let spawned = s.await.unwrap();
+        if is_stepped {
+            assert!(killed, "stepped mode must kill gen1 before its Ended arrives");
+            assert_eq!(spawned, Ok(()));
+        } else if killed {
+            assert_eq!(spawned, Ok(()));
+        } else {
+            // Under load on real workers, gen1 may exit and run `on_ended` between `Input` and
+            // `Kill`; `Kill` then marks `killed_before_start` once, refusing the first `Spawn` and
+            // allowing the next one.
+            assert!(
+                matches!(spawned, Err(ref m) if m.contains("killed before it started")),
+                "{spawned:?}"
+            );
+            assert_eq!(
+                spawn
+                    .ask(Spawn {
+                        name: "fast".into(),
+                        spec: sh("echo FAST2_UP; sleep 8"),
+                    })
+                    .await,
+                Ok(Ok(()))
+            );
+        }
+    });
+    rig.until("fast2 started", || {
+        rig.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "fast" && matches!(&e.what, Output::Stdout(s) if s == "FAST2_UP"))
+    });
+    // Let any late gen1 events/Ended drain, then confirm gen2 is still registered.
+    std::thread::sleep(Duration::from_millis(50));
+    if rig.rt.is_stepped() {
+        let _ = rig.rt.run_until_settled(100_000);
+    }
+    assert_eq!(rig.members(), vec!["fast"]);
+    assert_eq!(rig.facts().running, 1);
+    let pids_fast: Vec<u32> = rig
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.name == "fast")
+        .filter_map(|e| match e.what {
+            Output::Started { pid } => Some(pid),
+            _ => None,
+        })
+        .collect();
+    let kill = rig.face.kill;
+    assert_eq!(
+        rig.ask(async move { kill.ask(Kill { name: "fast".into() }).await }),
+        Ok(true)
+    );
+    rig.members_become(&[]);
+    for p in pids_fast {
+        wait_dead(&rig.rt, p);
+    }
+
+    // Sub-case C: duplicate early kills for the same name must not leave a second tombstone.
+    let (kill, spawn) = (rig.face.kill, rig.face.spawn);
+    rig.ask(async move {
+        assert_eq!(
+            kill.ask(Kill {
+                name: "dup_early".into()
+            })
+            .await,
+            Ok(false)
+        );
+        assert_eq!(
+            kill.ask(Kill {
+                name: "dup_early".into()
+            })
+            .await,
+            Ok(false)
+        );
+        let first = spawn
+            .ask(Spawn {
+                name: "dup_early".into(),
+                spec: sh("echo nope"),
+            })
+            .await
+            .unwrap();
+        assert!(first.is_err(), "first spawn after early kill must be refused");
+        let second = spawn
+            .ask(Spawn {
+                name: "dup_early".into(),
+                spec: sh("echo ok_after_one_refusal"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(second, Ok(()), "second spawn must not be killed by duplicate tombstone");
+    });
+    rig.until("dup_early second run exit", || rig.exited("dup_early").is_some());
+    assert_eq!(stdout(&rig.of("dup_early")), ["ok_after_one_refusal"]);
+    rig.members_become(&[]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rapid_kill_and_respawn_same_name_stepped() {
+    for seed in 1..=6u64 {
+        rapid_kill_and_respawn_same_name_on(|| Runtime::stepped(seed));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rapid_kill_and_respawn_same_name_real() {
+    rapid_kill_and_respawn_same_name_on(|| Runtime::builder().native_workers(2).build());
+}
+
+/// An output line larger than the receiver's `ProcessEvent` byte budget must not wedge the
+/// registry; it is reported as `Output::LineTooLong`, the child keeps running, and when delivery is
+/// impossible (impossibly small queue or removed receiver) the child is truly ended before `Ended`
+/// frees its name and decrements `running`.
+#[cfg(target_os = "linux")]
+struct BoundedOwner {
+    log: Log,
+    queue: funga_stroma::Queue,
+}
+
+#[cfg(target_os = "linux")]
+impl Plugin for BoundedOwner {
+    type Face = ProcessesFace;
+    fn build(self, _key: Key, s: &mut Setup) -> Result<ProcessesFace, SetupError> {
+        let deliver = s.private_message_with::<ProcessEvent>((), self.queue);
+        let face = s.add(
+            Processes {
+                deliver,
+                companion: None,
+                inherits: |_| true,
+            },
+            "processes",
+        )?;
+        s.actor(keep, (deliver, self.log));
+        Ok(face)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn undeliverable_line_and_gone_receiver_on(make: impl Fn() -> Runtime) {
+    // Part A: 1 KiB per-message receiver budget with default `Spec::max_line` (64 MiB).
+    // Child prints one line far over 1024 bytes (2000 B) and one right on the encoded byte
+    // boundary (1010 B raw -> >1024 B encoded, guaranteed to trigger `TooLarge` on `deliver.send`),
+    // bracketed by normal lines. Both must become `Output::LineTooLong` with `limit == 1024`,
+    // `seq` stays contiguous, child finishes normally, and `running` returns to 0.
+    {
+        let rt = make();
+        let log = Log::default();
+        let (_h, face) = rt
+            .add(
+                BoundedOwner {
+                    log: log.clone(),
+                    queue: funga_stroma::Queue {
+                        places: 64,
+                        bytes: 64 * 1024,
+                    },
+                },
+                "bounded",
+            )
+            .expect("bounded owner");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        rig.spawn(
+            "big",
+            sh("echo before; printf '%02000d\\n' 1; printf '%01010d\\n' 2; echo after; exit 0"),
+        );
+        let start = Instant::now();
+        while rig.exited("big").is_none() || !rig.members().is_empty() {
+            if rig.rt.is_stepped() {
+                let _ = rig.rt.run_until_settled(100_000);
+            }
+            if start.elapsed() >= Duration::from_secs(4) {
+                let members = rig.members();
+                let facts = rig.facts();
+                let log = rig.events_tail();
+                let kill = rig.face.kill;
+                let _ = rig.ask(async move { kill.ask(Kill { name: "big".into() }).await });
+                panic!("child wedged after over-budget line; log: {log:?}, members: {members:?}, facts: {facts:?}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let outs = rig.of("big");
+        assert_eq!(stdout(&outs), ["before", "after"], "{outs:?}");
+        let too_long: Vec<_> = outs
+            .iter()
+            .filter_map(|o| match o {
+                Output::LineTooLong {
+                    stderr,
+                    head,
+                    limit,
+                    why,
+                } => Some((*stderr, head.clone(), *limit, *why)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            too_long,
+            vec![
+                (false, "0".repeat(64), 1024, LineLimit::ReceiverQueue),
+                (false, "0".repeat(64), 1024, LineLimit::ReceiverQueue),
+            ],
+            "{outs:?}"
+        );
+        assert_eq!(
+            rig.exited("big"),
+            Some(Exit {
+                code: Some(0),
+                signal: None
+            })
+        );
+        let f = rig.facts();
+        assert_eq!((f.running, f.exited_ok), (0, 1), "{f:?}");
+        // Name is free again.
+        rig.spawn("big", sh("echo again"));
+        rig.until("big reused", || {
+            rig.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "big" && matches!(&e.what, Output::Stdout(s) if s == "again"))
+        });
+        rig.members_become(&[]);
+    }
+
+    // Part B: receiver queue too small for control events is refused at setup (8 bytes/msg) or at
+    // `Spawn` when the child's name pushes control events over the receiver budget; no child runs.
+    {
+        let rt = make();
+        let log = Log::default();
+        let err = rt
+            .add(
+                BoundedOwner {
+                    log,
+                    queue: funga_stroma::Queue {
+                        places: 64,
+                        bytes: 64 * 8,
+                    },
+                },
+                "tiny",
+            )
+            .err()
+            .expect("8-byte receiver budget must be refused at setup");
+        assert!(
+            err.to_string().contains("control events"),
+            "unexpected setup error: {err}"
+        );
+
+        let rt = make();
+        let log = Log::default();
+        let (_h, face) = rt
+            .add(
+                BoundedOwner {
+                    log: log.clone(),
+                    queue: funga_stroma::Queue { places: 1, bytes: 48 },
+                },
+                "tight-name",
+            )
+            .expect("48-byte queue fits short names");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        let spawn = rig.face.spawn;
+        let refused = rig
+            .ask(async move {
+                spawn
+                    .ask(Spawn {
+                        name: "n".repeat(40),
+                        spec: sh("echo should_never_run"),
+                    })
+                    .await
+            })
+            .expect("ask");
+        assert!(
+            matches!(refused, Err(ref why) if why.contains("too small")),
+            "over-budget child name must be refused at Spawn: {refused:?}"
+        );
+        assert!(rig.members().is_empty());
+        assert_eq!(rig.facts().running, 0);
+        assert_eq!(rig.facts().spawned, 0);
+    }
+
+    // Part C: receiver plugin removed mid-stream (`deliver` returns `Gone`).
+    // Child must be ended and reaped BEFORE the registry removes it, freeing its name.
+    {
+        struct RecvOnly(Log);
+        impl Plugin for RecvOnly {
+            type Face = funga_stroma::To<ProcessEvent>;
+            fn build(self, _key: Key, s: &mut Setup) -> Result<funga_stroma::To<ProcessEvent>, SetupError> {
+                let deliver = s.message::<ProcessEvent>(());
+                s.actor(keep, (deliver, self.0));
+                Ok(deliver)
+            }
+        }
+
+        let rt = make();
+        let log = Log::default();
+        let (recv_handle, deliver) = rt.add(RecvOnly(log.clone()), "recv").expect("recv");
+        let (_proc_handle, face) = rt
+            .add(
+                Processes {
+                    deliver,
+                    companion: None,
+                    inherits: |_| true,
+                },
+                "procs",
+            )
+            .expect("procs");
+        let rig = Rig {
+            rt,
+            face,
+            log,
+            handle: None,
+        };
+        rig.spawn(
+            "gone",
+            sh("trap 'exit' TERM; echo up; while :; do echo tick; sleep 0.01; done"),
+        );
+        rig.until("gone started", || stdout(&rig.of("gone")).iter().any(|s| s == "up"));
+        let pid = pid_of(&rig.of("gone"));
+        assert!(alive(pid));
+
+        // Remove the receiver so the next `deliver.send` returns `CallError::Gone`.
+        rig.rt.remove(recv_handle);
+
+        let start = Instant::now();
+        while !rig.members().is_empty() || rig.facts().running != 0 {
+            if rig.rt.is_stepped() {
+                let _ = rig.rt.run_until_settled(100_000);
+            }
+            if start.elapsed() >= Duration::from_secs(4) {
+                let kill = rig.face.kill;
+                let _ = rig.ask(async move { kill.ask(Kill { name: "gone".into() }).await });
+                wait_dead(&rig.rt, pid);
+                panic!(
+                    "child wedged when receiver went Gone; members: {:?}, facts: {:?}",
+                    rig.members(),
+                    rig.facts()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !alive(pid),
+            "process {pid} was still alive when registry removed its name"
+        );
+        assert_eq!(rig.facts().running, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn undeliverable_events_stepped() {
+    for seed in 1..=4u64 {
+        undeliverable_line_and_gone_receiver_on(|| Runtime::stepped(seed));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn undeliverable_events_real() {
+    undeliverable_line_and_gone_receiver_on(|| Runtime::builder().native_workers(2).build());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_both_output_pipes_does_not_end_input() {
+    let rig = Rig::new(Runtime::stepped(55));
+    let mut spec = sh("exec 1>&- 2>&-; IFS= read -r line || exit 42; test \"$line\" = hello");
+    spec.input = true;
+    rig.spawn("reader", spec);
+    rig.until("reader started", || !rig.of("reader").is_empty());
+    for _ in 0..20 {
+        rig.rt.run_until_settled(1000);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let result = rig.ask(rig.face.input.ask(Input {
+        name: "reader".into(),
+        line: Some("hello".into()),
+    }));
+    rig.until("reader exited", || rig.exited("reader").is_some());
+    assert_eq!(rig.exited("reader").unwrap().code, Some(0), "input: {result:?}");
+    assert_eq!(result, Ok(Ok(())));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nine_mib_line_is_replaced_by_a_notice_and_the_next_line_survives() {
+    let rig = Rig::new(Runtime::stepped(56));
+    rig.spawn("line", sh("head -c 9437184 /dev/zero | tr '\\000' x; echo; echo after"));
+    rig.until("after the long line", || rig.exited("line").is_some());
+    rig.members_become(&[]);
+    let out = rig.of("line");
+    assert!(matches!(out.as_slice(), [Output::Started {..}, Output::LineTooLong {
+        why: LineLimit::ReceiverQueue, head, ..}, Output::Stdout(next), Output::Exited(exit)]
+        if head == &"x".repeat(64) && next == "after" && exit.success()));
+    assert_eq!(rig.facts().exited_ok, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_panicking_companion_does_not_strand_the_name() {
+    struct Broken;
+    impl Companion for Broken {
+        fn come(&self, _: String, _: String) -> Coming {
+            Box::pin(async { panic!("companion failed") })
+        }
+    }
+    let rig = Rig::with(Runtime::stepped(57), Some(Arc::new(Broken)));
+    let mut spec = sh("exit 0");
+    spec.companion = Some("test".into());
+    rig.spawn("again", spec);
+    rig.rt.run_until_settled(10_000);
+    assert_eq!(rig.facts().running, 0);
+    assert_eq!(rig.facts().spawn_failed, 1);
+    assert!(matches!(rig.of("again").as_slice(), [Output::SpawnFailed(_)]));
+    rig.spawn("again", sh("exit 0"));
+    rig.members_become(&[]);
+    assert_eq!(rig.facts().exited_ok, 1);
 }

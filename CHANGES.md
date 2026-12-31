@@ -1,5 +1,9 @@
 # Unreleased
 
+- Xylaria gives each process and PTY run its own scope. Reusing a name no longer lets a late completion remove the new run. A registry crash preserves the committed index and counts. After `StopAll`, both input and EOF are refused.
+- Breaking change for `ProcessEvent` (`process/Event@3`). Match the new `why` field of `Output::LineTooLong` to distinguish `LineLimit::Spec` from `LineLimit::ReceiverQueue`. Previews fit the receiver budget. PTY output is split to fit even a one-place queue. A receiver too small for control events is refused.
+- A PTY resize updates the selected run and its public size together. `KillWait` reports survivors as `Left`. If the leader exited on its own, `Gone` leaves any background jobs it started alone.
+
 - A handler group can now own two state slots at once: `s.group((a, b))`, natively and in WebAssembly modules. Each handler borrows the two states right after its trigger in any of the four `&`/`&mut` combinations. Both states commit together on `Ok`, roll back together on `Err`, and keep their last committed values on a crash. A turn that changes only one state does not wake watchers of the other, and a downstream handler watching both sees both new values in one pass. Passing the same slot twice fails setup. If you wrote `s.group::<S>(slot)`, use `s.group(slot)` so the builder can infer the slot type.
 - `Asker::if_gone` lets a handler handing a request on with `hand_on` supply a fallback reply when the target is gone — whether missing at hand-off or removed before it can answer. A panic in the fallback settles the caller with `CallError::Crashed` without taking down the settling thread.
 - Under the `faults` test feature, `Fault::Panic` injects a handler crash just before commit so tests can check that committed states stay intact and uncommitted writes vanish.

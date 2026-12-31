@@ -17,6 +17,7 @@
 #![deny(unsafe_code)]
 
 pub mod ptys;
+mod runs;
 pub mod session;
 pub mod trees;
 
@@ -26,16 +27,17 @@ pub use session::{
 };
 pub use trees::{Tree, Trees};
 
+use crate::runs::{EndKind, confirm, fit_text_event, fit_utf8_prefix, receiver_per_message_limit, remember_early_kill};
 use async_channel::{Receiver, Sender};
 use async_process::{ChildStdin, Stdio};
 use funga_stroma::{
-    CallError, Codec, Config, Face, FamilyRead, FamilySlot, In, Key, Message, Plugin, Read, Reply, Setup, SetupError,
-    State, To,
+    CallError, Codec, Config, Face, FamilyRead, FamilySlot, HandedOn, HandlerErr, In, Key, Message, Plugin, Read,
+    Reply, Setup, SetupError, State, To, ToFamily,
 };
+use futures_lite::future::or;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use futures_lite::{Stream, StreamExt, stream};
-use parking_lot::Mutex;
-use std::collections::HashMap;
+use futures_lite::{FutureExt, Stream, StreamExt, stream};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -217,12 +219,29 @@ pub struct StopAll {
 struct ForgetAll;
 
 /// Something a child did. `seq` counts a child's events from 1, so a consumer can tell a gap.
+///
+/// If a stdout or stderr line exceeds [`Spec::max_line`] or the receiver's `ProcessEvent` queue
+/// byte limit, the child keeps running and [`Output::LineTooLong`] is delivered in its place,
+/// with `head` shortened to fit the receiver's encoded byte budget (at most [`LINE_HEAD`] UTF-8
+/// bytes). A receiver whose byte budget cannot hold control events (`Started`, `Exited`,
+/// `SpawnFailed`, or an empty `LineTooLong`) is refused at setup or at [`Spawn`]. If the receiver
+/// goes away mid-run (`Gone` / `Stopped` / `Refused`), the child (and everything it started) is
+/// ended and removed from the registry once cleanup finishes.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "process/Event@2", key = (), reply = ())]
+#[message(name = "process/Event@3", key = (), reply = ())]
 pub struct ProcessEvent {
     pub name: String,
     pub seq: u64,
     pub what: Output,
+}
+
+/// Which limit a line exceeded when reported as [`Output::LineTooLong`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Codec)]
+pub enum LineLimit {
+    /// The line exceeded [`Spec::max_line`].
+    Spec,
+    /// The encoded [`ProcessEvent`] exceeded the receiver's per-message byte budget.
+    ReceiverQueue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Codec)]
@@ -233,12 +252,16 @@ pub enum Output {
     /// One line of stdout, without its line ending (bytes that are not UTF-8 are replaced).
     Stdout(String),
     Stderr(String),
-    /// A line longer than [`Spec::max_line`]: its first bytes (at most [`LINE_HEAD`]), and
-    /// whether it was on stderr. The rest of it was skipped; the lines after it follow.
+    /// A line longer than [`Spec::max_line`] or larger than the receiver's [`ProcessEvent`] queue
+    /// byte budget: its first UTF-8 bytes (at most [`LINE_HEAD`], shortened further if needed to
+    /// fit the receiver's encoded byte limit), whether it was on stderr, the limit it crossed, and
+    /// which limit that was ([`LineLimit`]). The rest of the line was skipped; the child goes on
+    /// and the lines after it follow.
     LineTooLong {
         stderr: bool,
         head: String,
         limit: usize,
+        why: LineLimit,
     },
     Exited(Exit),
     /// The program could not be started; nothing else follows.
@@ -280,13 +303,87 @@ pub struct ProcessFacts {
 /// How many names killed before their start are remembered.
 pub const KILLED_EARLY_KEPT: usize = 64;
 
-/// From a child's task to the registry: the child is over and its last event delivered.
+// Internal per-run types
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Codec)]
+struct ActiveProc {
+    run_id: u64,
+    takes_input: bool,
+}
+
+/// Private companion state of the `Processes` registry group (rolled back and preserved alongside
+/// [`ProcessFacts`]).
+#[derive(Debug, Clone, PartialEq, Eq, State)]
+#[state(name = "process/Book@1", key = ())]
+struct ProcBook {
+    next_run_id: u64,
+    active: BTreeMap<String, ActiveProc>,
+}
+
+impl Default for ProcBook {
+    fn default() -> Self {
+        Self {
+            next_run_id: 1,
+            active: BTreeMap::new(),
+        }
+    }
+}
+
+/// One spawned child run, keyed by monotonic `run_id` so rapid `Kill` + `Spawn` of the same
+/// name always gets a fresh child scope in `for_each_serving`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "process/Run@1", key = u64)]
+struct ProcRun {
+    name: String,
+    spec: Spec,
+}
+
+/// Per-run stdin message handed on from [`on_input`] to the child scope's feed actor.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "process/Ended@1", key = (), reply = ())]
+#[message(name = "process/Feed@1", key = u64, reply = Result<(), String>)]
+struct Feed {
+    line: Option<Line>,
+}
+
+/// Notification from `supervise` to the registry once a child has ended and delivered its final
+/// event. The task waits for the registry to commit the completion.
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "process/Ended@2", key = (), reply = ())]
 struct Ended {
     name: String,
-    /// `None`: it never started.
-    exit: Option<Exit>,
+    run_id: u64,
+    kind: EndKind,
+}
+
+/// Minimum encoded byte budget required for all control `ProcessEvent`s (`Started`, `Exited`,
+/// empty `SpawnFailed`, and empty `LineTooLong`) for a child named `name`.
+fn min_control_event_bytes(name: &str, reported_limit: usize) -> usize {
+    let candidates = [
+        Output::Started { pid: u32::MAX },
+        Output::Exited(Exit {
+            code: Some(i32::MIN),
+            signal: Some(i32::MIN),
+        }),
+        Output::SpawnFailed(String::new()),
+        Output::LineTooLong {
+            stderr: true,
+            head: String::new(),
+            limit: reported_limit,
+            why: LineLimit::ReceiverQueue,
+        },
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|what| {
+            ProcessEvent {
+                name: name.to_owned(),
+                seq: u64::MAX,
+                what,
+            }
+            .encoded_len()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 // Plugin
@@ -317,39 +414,69 @@ impl Plugin for Processes {
     type Face = ProcessesFace;
 
     fn build(self, key: Key, s: &mut Setup) -> Result<ProcessesFace, SetupError> {
+        let deliver_limit = receiver_per_message_limit(self.deliver);
+        if let Some(limit) = deliver_limit {
+            let min = min_control_event_bytes("", limit);
+            if limit < min {
+                return Err(SetupError::new(
+                    "processes",
+                    format!(
+                        "ProcessEvent receiver queue byte limit ({limit}) is smaller than control events ({min} bytes)"
+                    ),
+                    "raise the byte limit of the ProcessEvent receiver queue",
+                ));
+            }
+        }
+
         let facts = s.state_with((), ProcessFacts::default());
+        let book = s.private_state_with((), ProcBook::default());
         let children = s.family_slot::<Child>(key.child("children"));
+        let runs = s.family_slot::<ProcRun>(key.child("runs"));
+        let feed_scope = Key::from(format!("proc-feed-{}", facts.slot_id()));
+        let feeds = s.to_family_in::<Feed>(feed_scope.clone());
         let spawn = s.message::<Spawn>(());
         let input = s.message::<Input>(());
         let kill = s.message::<Kill>(());
         let stop_all = s.message::<StopAll>(());
         let forget_all = s.private_message::<ForgetAll>(());
         let ended = s.private_message::<Ended>(());
-        let inputs = Inputs::default();
-        s.group(facts)
-            .on_with(spawn, on_spawn, (children, inputs.clone()))
-            .on_with(input, on_input, inputs.clone())
-            .on_with(kill, on_kill, (children, inputs.clone()))
-            .on_with(forget_all, on_forget_all, children)
-            .on_with(ended, on_ended, (children, inputs.clone()));
 
-        // One scope per member, holding the task that owns the process: removing the member
-        // drops the task, and dropping the task ends the process and what it started.
+        s.group((facts, book))
+            .on_with(spawn, on_spawn, (children, runs, deliver_limit))
+            .on_with(input, on_input, feeds)
+            .on_with(kill, on_kill, (children, runs))
+            .on_with(forget_all, on_forget_all, (children, runs))
+            .on_with(ended, on_ended, (children, runs));
+
         let trees = Trees::default();
         s.actor(on_stop_all, (stop_all, forget_all, trees.clone()));
+
         let (deliver, companion, inherits) = (self.deliver, self.companion, self.inherits);
-        s.for_each_in(children.read_only(), move |name, member, sub| {
-            let spec = member.get().ok().flatten().map(|c| c.spec).unwrap_or_default();
-            let task = format!("process:{name}");
+        s.for_each_serving(runs.read_only(), &[&feeds], move |run_id, member, sub| {
+            let Some(ProcRun { name, spec }) = member.get().ok().flatten() else {
+                return Ok(());
+            };
+            let stdin_rx = if spec.input {
+                let (tx, rx) = async_channel::bounded::<Line>(INPUT_LINES);
+                let feed = sub.message_in::<Feed>(&feed_scope, run_id);
+                sub.actor(on_feed, (feed, name.clone(), tx));
+                Some(rx)
+            } else {
+                None
+            };
+
+            let task = format!("process:{name}:{run_id}");
             sub.native_tasks()
                 .spawn(
                     &task,
                     supervise(
-                        name.clone(),
+                        name,
+                        run_id,
                         spec,
-                        (deliver, ended),
+                        deliver,
+                        ended,
                         trees.clone(),
-                        inputs.reader(&name),
+                        stdin_rx,
                         (companion.clone(), inherits),
                     ),
                 )
@@ -367,11 +494,15 @@ impl Plugin for Processes {
     }
 }
 
-async fn on_spawn(
+// Registry handlers
+
+fn on_spawn(
     m: In<Spawn>,
     f: &mut ProcessFacts,
+    book: &mut ProcBook,
     children: FamilySlot<Child>,
-    inputs: Config<Inputs>,
+    runs: FamilySlot<ProcRun>,
+    deliver_limit: Config<Option<usize>>,
 ) -> Result<Reply<Result<(), String>>, CallError> {
     let Spawn { name, spec } = m.into_inner();
     if spec.argv.is_empty() {
@@ -390,90 +521,136 @@ async fn on_spawn(
             "process {name} was killed before it started; it was not run"
         ))));
     }
-    if children.get(name.clone()).await.is_some() {
+    if book.active.contains_key(&name) {
         return Ok(Reply(Err(format!(
             "process {name} is already running; kill it first or choose another name"
         ))));
     }
-    if spec.input {
-        // Now, and not at the commit: that comes a moment after another worker can see the child, and one that is started in this moment would have none.
-        // If this handler fails nobody hears of the child, and the next one of its name gets a new one.
-        inputs.open(name.clone());
+    if let Some(limit) = *deliver_limit {
+        let reported_limit = spec.max_line.min(limit);
+        let min = min_control_event_bytes(&name, reported_limit);
+        if limit < min {
+            return Ok(Reply(Err(format!(
+                "process {name}: receiver ProcessEvent byte limit ({limit}) is too small for control events ({min} bytes); raise the queue byte limit or shorten the name"
+            ))));
+        }
     }
-    children.put(name, Child { spec })?;
-    f.spawned += 1;
-    f.running += 1;
+
+    let run_id = book.next_run_id;
+    let Some(next_id) = run_id.checked_add(1) else {
+        return Ok(Reply(Err("run IDs exhausted; restart the plugin".into())));
+    };
+    let takes_input = spec.input;
+    children.put(name.clone(), Child { spec: spec.clone() })?;
+    runs.put(
+        run_id,
+        ProcRun {
+            name: name.clone(),
+            spec,
+        },
+    )?;
+    f.spawned = f.spawned.saturating_add(1);
+    f.running = f.running.saturating_add(1);
+    book.next_run_id = next_id;
+    book.active.insert(name, ActiveProc { run_id, takes_input });
     Ok(Reply(Ok(())))
 }
 
-/// Only this group hands lines on, so there is still room at the commit if there was before.
 fn on_input(
     m: In<Input>,
-    _: &mut ProcessFacts,
-    inputs: Config<Inputs>,
-) -> Result<Reply<Result<(), String>>, CallError> {
-    let Input { name, line } = m.into_inner();
-    let Some(to) = inputs.writer(&name).filter(|to| !to.is_closed()) else {
-        return Ok(Reply(Err(format!("process {name}: nobody reads its input"))));
+    f: &ProcessFacts,
+    book: &ProcBook,
+    feeds: ToFamily<Feed>,
+) -> Result<HandedOn<Result<(), String>>, HandlerErr> {
+    let (Input { name, line }, asker) = m.into_parts();
+    if f.stopped {
+        return Ok(HandedOn::answer(Err(format!(
+            "process {name}: this host is stopping; nobody reads its input"
+        ))));
+    }
+    let Some(&ActiveProc {
+        run_id,
+        takes_input: true,
+    }) = book.active.get(&name)
+    else {
+        return Ok(HandedOn::answer(Err(format!("process {name}: nobody reads its input"))));
     };
+    let closed = name.clone();
+    feeds.hand_on(
+        run_id,
+        Feed { line },
+        asker.if_gone(move || Err(format!("process {closed}: nobody reads its input"))),
+    )
+}
+
+/// Only this per-run actor sends lines on its child's channel, so room checked here still holds at commit.
+fn on_feed(
+    m: In<Feed>,
+    name: Config<String>,
+    tx: Config<Sender<Line>>,
+) -> Result<Reply<Result<(), String>>, CallError> {
+    let line = m.into_inner().line;
+    if tx.is_closed() {
+        return Ok(Reply(Err(format!("process {}: nobody reads its input", *name))));
+    }
     let Some(line) = line else {
+        let tx = tx.clone();
         funga_stroma::at_commit(move || {
-            to.close();
+            tx.close();
         })?;
         return Ok(Reply(Ok(())));
     };
-    if to.is_full() {
+    if tx.is_full() {
         return Ok(Reply(Err(format!(
-            "process {name}: it has not read the last {INPUT_LINES} lines of its input"
+            "process {}: it has not read the last {INPUT_LINES} lines of its input",
+            *name
         ))));
     }
+    let tx = tx.clone();
     funga_stroma::at_commit(move || {
-        let _ = to.try_send(line);
+        // may be lost: only this actor sends, so the child closed stdin after the room check.
+        let _ = tx.try_send(line);
     })?;
     Ok(Reply(Ok(())))
 }
 
-async fn on_kill(
+fn on_kill(
     m: In<Kill>,
     f: &mut ProcessFacts,
+    book: &mut ProcBook,
     children: FamilySlot<Child>,
-    inputs: Config<Inputs>,
+    runs: FamilySlot<ProcRun>,
 ) -> Result<Reply<bool>, CallError> {
     let name = m.into_inner().name;
-    if children.get(name.clone()).await.is_none() {
-        f.killed_before_start.push(name);
-        let excess = f.killed_before_start.len().saturating_sub(KILLED_EARLY_KEPT);
-        f.killed_before_start.drain(..excess);
+    let Some(entry) = book.active.remove(&name) else {
+        remember_early_kill(&mut f.killed_before_start, name);
         return Ok(Reply(false));
-    }
-    // The member's scope goes now; its task (and the process) is dropped when the runtime next
-    // runs the removal. A process that was just starting is killed as it starts. A line already
-    // on its way may still be delivered after this reply.
-    let (inputs, gone) = (inputs.clone(), name.clone());
-    funga_stroma::at_commit(move || inputs.forget(&gone))?;
+    };
     children.remove(name)?;
+    runs.remove(entry.run_id)?;
     f.running = f.running.saturating_sub(1);
-    f.killed += 1;
+    f.killed = f.killed.saturating_add(1);
     Ok(Reply(true))
 }
 
-async fn on_forget_all(
+fn on_forget_all(
     _: In<ForgetAll>,
     f: &mut ProcessFacts,
+    book: &mut ProcBook,
     children: FamilySlot<Child>,
+    runs: FamilySlot<ProcRun>,
 ) -> Result<Reply<()>, CallError> {
     f.stopped = true;
-    let count = children.try_len().await?;
-    for name in children.try_keys_limited(.., count).await? {
+    for (name, entry) in std::mem::take(&mut book.active) {
         children.remove(name)?;
+        runs.remove(entry.run_id)?;
         f.running = f.running.saturating_sub(1);
-        f.killed += 1;
+        f.killed = f.killed.saturating_add(1);
     }
     Ok(Reply(()))
 }
 
 async fn on_stop_all(m: In<StopAll>, forget: To<ForgetAll>, trees: Config<Trees>) -> Result<Reply<u64>, CallError> {
-    trees.stop();
     forget.ask(ForgetAll).await?;
     if trees.stop() == 0 {
         return Ok(Reply(0)); // no thread needed, and a stepped runtime can wait for none
@@ -482,121 +659,192 @@ async fn on_stop_all(m: In<StopAll>, forget: To<ForgetAll>, trees: Config<Trees>
     Ok(Reply(blocking::unblock(move || trees.wait(within)).await))
 }
 
-async fn on_ended(
+fn on_ended(
     m: In<Ended>,
     f: &mut ProcessFacts,
+    book: &mut ProcBook,
     children: FamilySlot<Child>,
-    inputs: Config<Inputs>,
+    runs: FamilySlot<ProcRun>,
 ) -> Result<(), CallError> {
-    let Ended { name, exit } = m.into_inner();
-    if children.get(name.clone()).await.is_none() {
-        return Ok(()); // killed meanwhile, and counted then
+    let Ended { name, run_id, kind } = m.into_inner();
+    if book.active.get(&name).map(|e| e.run_id) != Some(run_id) {
+        return Ok(()); // killed or replaced meanwhile
     }
-    let (inputs, gone) = (inputs.clone(), name.clone());
-    funga_stroma::at_commit(move || inputs.forget(&gone))?;
+    book.active.remove(&name);
     children.remove(name)?;
+    runs.remove(run_id)?;
     f.running = f.running.saturating_sub(1);
-    let count = match exit {
-        None => &mut f.spawn_failed,
-        Some(e) if e.success() => &mut f.exited_ok,
-        Some(_) => &mut f.exited_failed,
+    let count = match kind {
+        EndKind::SpawnFailed => &mut f.spawn_failed,
+        EndKind::Killed => &mut f.killed,
+        EndKind::Exited(e) if e.success() => &mut f.exited_ok,
+        EndKind::Exited(_) => &mut f.exited_failed,
     };
-    *count += 1;
+    *count = count.saturating_add(1);
     Ok(())
 }
 
 // Task
 
-/// The way to the inputs of the children that have one, by name.
-#[derive(Clone, Default)]
-struct Inputs(Arc<Mutex<HashMap<String, Way>>>);
-
-type Way = (Sender<Line>, Receiver<Line>);
-
-impl Inputs {
-    fn open(&self, name: String) {
-        self.0.lock().insert(name, async_channel::bounded(INPUT_LINES));
-    }
-
-    fn writer(&self, name: &str) -> Option<Sender<Line>> {
-        self.0.lock().get(name).map(|(to, _)| to.clone())
-    }
-
-    fn reader(&self, name: &str) -> Option<Receiver<Line>> {
-        self.0.lock().get(name).map(|(_, from)| from.clone())
-    }
-
-    fn forget(&self, name: &str) {
-        self.0.lock().remove(name);
-    }
+fn fit_line_too_long(
+    name: &str,
+    seq: u64,
+    stderr: bool,
+    head_src: &str,
+    reported_limit: usize,
+    why: LineLimit,
+    budget: usize,
+) -> Option<ProcessEvent> {
+    fit_text_event(budget, head_src, LINE_HEAD, |head| ProcessEvent {
+        name: name.to_owned(),
+        seq,
+        what: Output::LineTooLong {
+            stderr,
+            head,
+            limit: reported_limit,
+            why,
+        },
+    })
 }
 
-/// Writes what comes to the child, and closes its input behind the last line. Never ends: the child's end is seen elsewhere.
-async fn feed(stdin: Option<ChildStdin>, from: Option<Receiver<Line>>) {
-    if let (Some(mut stdin), Some(from)) = (stdin, from) {
-        'open: while let Ok(Line(pieces)) = from.recv().await {
-            for piece in pieces.into_iter().chain([Piece::Text("\n".to_owned())]) {
-                let text = match piece {
-                    Piece::Text(text) => text,
-                    Piece::File(file) => blocking::unblock(move || file.written()).await,
-                };
-                if stdin.write_all(text.as_bytes()).await.is_err() {
-                    break 'open; // it has closed its input, or has ended
+fn fit_spawn_failed(name: &str, seq: u64, why: &str, budget: usize) -> Option<ProcessEvent> {
+    fit_text_event(budget, why, why.len(), |msg| ProcessEvent {
+        name: name.to_owned(),
+        seq,
+        what: Output::SpawnFailed(msg),
+    })
+}
+
+/// Deliver one [`ProcessEvent`]. If a stdout/stderr line, `LineTooLong` preview, or `SpawnFailed`
+/// message exceeds the receiver's queue byte limit, shorten the preview to the largest UTF-8
+/// prefix that fits within `budget` (including `name`) and deliver at the same `seq`.
+async fn deliver_output(
+    deliver: To<ProcessEvent>,
+    name: &str,
+    seq: &mut u64,
+    what: Output,
+    receiver_limit: Option<usize>,
+) -> Result<(), CallError> {
+    *seq += 1;
+    let ev = match what {
+        Output::LineTooLong {
+            stderr,
+            head,
+            limit,
+            why,
+        } => {
+            if let Some(budget) = receiver_limit {
+                if let Some(ev) = fit_line_too_long(name, *seq, stderr, &head, limit, why, budget) {
+                    ev
+                } else {
+                    return Err(CallError::TooLarge {
+                        size: ProcessEvent {
+                            name: name.to_owned(),
+                            seq: *seq,
+                            what: Output::LineTooLong {
+                                stderr,
+                                head: String::new(),
+                                limit,
+                                why,
+                            },
+                        }
+                        .encoded_len()
+                        .unwrap_or(usize::MAX),
+                        limit: budget,
+                    });
+                }
+            } else {
+                ProcessEvent {
+                    name: name.to_owned(),
+                    seq: *seq,
+                    what: Output::LineTooLong {
+                        stderr,
+                        head: fit_utf8_prefix(&head, LINE_HEAD),
+                        limit,
+                        why,
+                    },
                 }
             }
-            if stdin.flush().await.is_err() {
-                break;
+        }
+        other => {
+            let ev = ProcessEvent {
+                name: name.to_owned(),
+                seq: *seq,
+                what: other,
+            };
+            if let Some(budget) = receiver_limit
+                && let Some(size) = ev.encoded_len()
+                && size > budget
+            {
+                match &ev.what {
+                    Output::Stdout(s) => {
+                        fit_line_too_long(name, *seq, false, s, budget, LineLimit::ReceiverQueue, budget)
+                            .ok_or(CallError::TooLarge { size, limit: budget })?
+                    }
+                    Output::Stderr(s) => {
+                        fit_line_too_long(name, *seq, true, s, budget, LineLimit::ReceiverQueue, budget)
+                            .ok_or(CallError::TooLarge { size, limit: budget })?
+                    }
+                    Output::SpawnFailed(why) => {
+                        fit_spawn_failed(name, *seq, why, budget).ok_or(CallError::TooLarge { size, limit: budget })?
+                    }
+                    _ => ev,
+                }
+            } else {
+                ev
             }
         }
-        from.close();
+    };
+    deliver.send(ev).await
+}
+
+async fn pump_stdin(mut stdin: ChildStdin, stdin_rx: Receiver<Line>) {
+    'open: while let Ok(Line(pieces)) = stdin_rx.recv().await {
+        for piece in pieces.into_iter().chain([Piece::Text("\n".to_owned())]) {
+            let text = match piece {
+                Piece::Text(text) => text,
+                Piece::File(file) => blocking::unblock(move || file.written()).await,
+            };
+            if stdin.write_all(text.as_bytes()).await.is_err() {
+                break 'open;
+            }
+        }
+        if stdin.flush().await.is_err() {
+            break;
+        }
     }
-    std::future::pending().await
+    stdin_rx.close();
 }
 
 /// Run one child: start it, deliver its lines in order, then its exit, then tell the registry.
-/// If the consumer is gone the task returns, and the child is ended with what it started. What a
-/// child that ends by itself leaves running is left alone: it may have been asked to.
+/// If the consumer is gone the child is ended with what it started before telling the registry.
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
     name: String,
+    run_id: u64,
     mut spec: Spec,
-    (deliver, ended): (To<ProcessEvent>, To<Ended>),
+    deliver: To<ProcessEvent>,
+    ended: To<Ended>,
     trees: Trees,
-    input: Option<Receiver<Line>>,
+    stdin_rx: Option<Receiver<Line>>,
     (companion, inherits): (Option<Arc<dyn Companion>>, Inherits),
 ) {
     let mut seq = 0;
-    let mut say = async |what: Output| {
-        seq += 1;
-        deliver
-            .send(ProcessEvent {
-                name: name.clone(),
-                seq,
-                what,
-            })
-            .await
-    };
+    let receiver_limit = receiver_per_message_limit(deliver);
     let Some(mut tree) = trees.open::<Lines>(DEFAULT_TREE_GRACE) else {
+        notify_ended(ended, name, run_id, EndKind::Killed).await;
         return;
     };
-    if spec.input && input.is_none() {
-        // It would see the end of its input at once, and do something that nobody has asked for.
-        tree.over();
-        if say(Output::SpawnFailed("it has lost its input".to_owned()))
-            .await
-            .is_ok()
-        {
-            let _ = ended
-                .send(Ended {
-                    name: name.clone(),
-                    exit: None,
-                })
-                .await;
+    let prepare = async {
+        match (companion, spec.companion.take()) {
+            (Some(companion), Some(whom)) => companion.come(name.clone(), whom).await,
+            _ => None,
         }
+    };
+    let Ok(escort) = std::panic::AssertUnwindSafe(prepare).catch_unwind().await else {
+        tree.over();
+        spawn_failed(deliver, ended, name, run_id, "companion failed".into(), receiver_limit).await;
         return;
-    }
-    let escort = match (companion, spec.companion.take()) {
-        (Some(companion), Some(whom)) => companion.come(name.clone(), whom).await,
-        _ => None,
     };
     if let Some(escort) = &escort {
         spec.argv.extend(escort.arguments.iter().cloned());
@@ -604,69 +852,114 @@ async fn supervise(
     }
     let pid = match tree.start(
         command(&spec, inherits),
-        if input.is_some() { Stdio::piped() } else { Stdio::null() },
+        if stdin_rx.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        },
     ) {
         Ok(pid) => pid,
         Err(e) => {
             tree.over();
-            // Before anybody hears of it, here too.
             drop(escort);
             let why = format!(
                 "could not start {:?}: {e}",
                 spec.argv.first().map_or("", String::as_str)
             );
-            if say(Output::SpawnFailed(why)).await.is_ok() {
-                let _ = ended
-                    .send(Ended {
-                        name: name.clone(),
-                        exit: None,
-                    })
-                    .await;
-            }
+            spawn_failed(deliver, ended, name, run_id, why, receiver_limit).await;
             return;
         }
+    };
+    let (effective_max_line, line_why) = match receiver_limit {
+        Some(lim) if lim < spec.max_line => (lim, LineLimit::ReceiverQueue),
+        _ => (spec.max_line, LineLimit::Spec),
     };
     let (stdin, out, err) = tree.child().map_or((None, None, None), |child| {
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     });
-    let out = out.map(|o| lines(BufReader::new(o), spec.max_line, false).boxed());
-    let err = err.map(|e| lines(BufReader::new(e), spec.max_line, true).boxed());
+    let out = out.map(|o| lines(BufReader::new(o), effective_max_line, line_why, false).boxed());
+    let err = err.map(|e| lines(BufReader::new(e), effective_max_line, line_why, true).boxed());
     tree.hold(merge(out, err).boxed());
-    let run = async {
-        if say(Output::Started { pid }).await.is_err() {
-            return;
-        }
-        while let Some(both) = tree.output()
-            && let Some(line) = both.next().await
-        {
-            if say(line).await.is_err() {
-                return;
+
+    let mut exit_status = None;
+    let mut failed_delivery = false;
+    if let Err(err) = deliver_output(deliver, &name, &mut seq, Output::Started { pid }, receiver_limit).await {
+        funga_stroma::log(&format!("process {name}: event delivery failed ({err}); ending child"));
+        failed_delivery = true;
+    }
+    if !failed_delivery {
+        let output_loop = async {
+            while let Some(both) = tree.output()
+                && let Some(line) = both.next().await
+            {
+                if let Err(err) = deliver_output(deliver, &name, &mut seq, line, receiver_limit).await {
+                    funga_stroma::log(&format!("process {name}: event delivery failed ({err}); ending child"));
+                    return true;
+                }
             }
-        }
-        let exit = match tree.child() {
-            Some(child) => child.status().await.ok(),
-            None => None,
+            // Closing stdout and stderr does not close stdin. Keep its pump
+            // alive until the child exits or the owner removes this run.
+            if let Some(child) = tree.child() {
+                exit_status = child.status().await.ok();
+            }
+            false
         };
+        let stdin_loop = async {
+            if let (Some(stdin), Some(rx)) = (stdin, stdin_rx) {
+                pump_stdin(stdin, rx).await;
+            }
+            std::future::pending::<bool>().await
+        };
+        failed_delivery = or(output_loop, stdin_loop).await;
+    }
+
+    let kind = if failed_delivery {
+        let report = tree.end().await;
+        if !report.still_alive.is_empty() {
+            funga_stroma::log(&format!(
+                "process {name}: cleanup left surviving pids {:?} after SIGKILL",
+                report.still_alive
+            ));
+        }
+        drop(escort);
+        EndKind::Killed
+    } else {
         tree.over();
-        let exit = exit.map_or(
+        let exit = exit_status.map_or(
             Exit {
                 code: None,
                 signal: None,
             },
             exit_of,
         );
-        // Before anybody hears that it is over.
         drop(escort);
-        if say(Output::Exited(exit)).await.is_ok() {
-            let _ = ended
-                .send(Ended {
-                    name: name.clone(),
-                    exit: Some(exit),
-                })
-                .await;
+        if let Err(err) = deliver_output(deliver, &name, &mut seq, Output::Exited(exit), receiver_limit).await {
+            funga_stroma::log(&format!("process {name}: Exited delivery failed ({err})"));
         }
+        EndKind::Exited(exit)
     };
-    futures_lite::future::or(run, feed(stdin, input)).await;
+    notify_ended(ended, name, run_id, kind).await;
+}
+
+async fn notify_ended(ended: To<Ended>, name: String, run_id: u64, kind: EndKind) {
+    if let Err(err) = confirm(ended, Ended { name, run_id, kind }).await {
+        funga_stroma::log(&format!("process run {run_id}: completion failed ({err})"));
+    }
+}
+
+async fn spawn_failed(
+    deliver: To<ProcessEvent>,
+    ended: To<Ended>,
+    name: String,
+    run_id: u64,
+    why: String,
+    limit: Option<usize>,
+) {
+    let mut seq = 0;
+    if let Err(err) = deliver_output(deliver, &name, &mut seq, Output::SpawnFailed(why), limit).await {
+        funga_stroma::log(&format!("process {name}: SpawnFailed delivery failed ({err})"));
+    }
+    notify_ended(ended, name, run_id, EndKind::SpawnFailed).await;
 }
 
 fn command(spec: &Spec, inherits: Inherits) -> std::process::Command {
@@ -689,7 +982,12 @@ fn command(spec: &Spec, inherits: Inherits) -> std::process::Command {
 /// The lines of a pipe, each without its ending (bytes that are not UTF-8 replaced). A line
 /// longer than `max` is reported with its head and skipped up to its newline, never held whole.
 /// A read error ends the lines, as the end of the pipe does.
-fn lines<R: futures_lite::AsyncBufRead + Unpin>(r: R, max: usize, stderr: bool) -> impl Stream<Item = Output> {
+fn lines<R: futures_lite::AsyncBufRead + Unpin>(
+    r: R,
+    max: usize,
+    why: LineLimit,
+    stderr: bool,
+) -> impl Stream<Item = Output> {
     let text = move |line: &[u8]| {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let line = String::from_utf8_lossy(line).into_owned();
@@ -705,7 +1003,6 @@ fn lines<R: futures_lite::AsyncBufRead + Unpin>(r: R, max: usize, stderr: bool) 
             let (piece, used, newline, over) = {
                 let Ok(buf) = r.fill_buf().await else { return None };
                 if buf.is_empty() {
-                    // The end of the pipe; a last line without its newline is still a line.
                     return (!line.is_empty()).then(|| (text(&line), (r, false)));
                 }
                 let (end, newline) = buf
@@ -735,12 +1032,13 @@ fn lines<R: futures_lite::AsyncBufRead + Unpin>(r: R, max: usize, stderr: bool) 
             line.extend_from_slice(&piece);
             if over {
                 line.truncate(LINE_HEAD);
-                let head = String::from_utf8_lossy(&line).into_owned();
+                let head = fit_utf8_prefix(&String::from_utf8_lossy(&line), LINE_HEAD);
                 return Some((
                     Output::LineTooLong {
                         stderr,
                         head,
                         limit: max,
+                        why,
                     },
                     (r, !newline),
                 ));

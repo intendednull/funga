@@ -8,9 +8,16 @@
 //!   own native task inside a per-run child scope, so removing the member or the plugin drops the
 //!   task and ends the whole session.
 //! - output: raw bytes (never lines) delivered to [`Ptys::deliver`] as [`PtyEvent`]s numbered
-//!   from 1, each [`PtyOutput::Output`] chunk at most [`MAX_OUTPUT_CHUNK`] (64 KiB). Delivery uses
-//!   a waiting send (`send`), so a slow owner backs up through the kernel PTY buffer to the
-//!   program and nothing is lost while memory stays bounded.
+//!   from 1, each [`PtyOutput::Output`] chunk at most [`MAX_OUTPUT_CHUNK`] (64 KiB) and sized to
+//!   fit the receiver's `PtyEvent` queue byte budget. Delivery waits for mailbox space (and
+//!   [`Ptys::scoped`] waits for admission on pacing syncs), so every byte produced by the session
+//!   leader arrives in order for a live, non-panicking owner up to the post-exit drain bounds
+//!   below. Bytes written by background jobs past `exit_drain_idle` or `max_post_exit_drain_bytes`,
+//!   events sent to a removed (`Gone`) owner, or an event whose owner handler panicked (`Crashed`)
+//!   are not promised lossless.
+//! - receiver budget: a receiver whose per-message byte budget cannot hold control events
+//!   (`Started`, `Exited`, empty `SpawnFailed`, and a 1-byte `Output`) is refused at setup or at
+//!   [`Spawn`], so no exit is dropped silently.
 //! - exit ordering rule: everything the program wrote before exiting arrives before
 //!   [`PtyOutput::Exited`]. Once the session leader exits, buffered bytes continue draining until
 //!   EOF (`Ok(0)` or Linux `EIO`), or until reads are idle for `exit_drain_idle` (default 50 ms,
@@ -33,20 +40,27 @@ pub use crate::session::{
 };
 pub use crate::{Exit, KILLED_EARLY_KEPT};
 
+use crate::runs::{
+    EndKind, FINISHING_RETAIN_CAP, MAX_POST_COMPLETIONS, confirm, fit_text_event, receiver_per_message_limit,
+    remember_early_kill,
+};
+use async_channel::{Receiver, Sender};
 use async_io::Async;
 use funga_stroma::{
-    CallError, Codec, Face, FamilyRead, FamilySlot, In, Key, Local, Message, Plugin, Read, Reply, Setup, SetupError,
-    State, To,
+    CallError, Codec, Config, Dep, Face, FamilyRead, FamilySlot, HandedOn, HandlerErr, In, Key, Message, Plugin, Post,
+    Queue, Read, Reply, Setup, SetupError, State, To, ToFamily, Watch,
 };
-use futures_lite::future::or;
-use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use futures_lite::{FutureExt, future::or};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read as _, Write as _};
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 // Constants
@@ -230,8 +244,16 @@ pub struct Kill {
     pub name: String,
 }
 
-/// Kill the entire session of PTY `name` and wait until every session member is gone or the
-/// post-`SIGKILL` confirmation window elapses, reporting any PIDs that could not be ended.
+/// Kill the session of PTY `name` and wait until cleanup finishes or the post-`SIGKILL`
+/// confirmation window elapses, reporting any PIDs that could not be ended.
+///
+/// The target run is selected in the registry in arrival order alongside [`Kill`] and [`Spawn`].
+/// If the session leader had already exited by itself before the first signal went out (or had not
+/// started yet), any background jobs it left running in its session are intentionally left alone,
+/// matching [`Register::ended`]. If no live or finishing PTY with `name` exists, `name` is marked
+/// in [`PtyFacts::killed_before_start`] (up to [`KILLED_EARLY_KEPT`]) so a racing [`Spawn`] of the
+/// same name is refused once. Up to 64 unobserved completed kills are retained.
+/// A waiter already routed to a run keeps its answer even if that history fills.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "pty/KillWait@1", key = (), reply = KillWaitOutcome)]
 pub struct KillWait {
@@ -241,21 +263,24 @@ pub struct KillWait {
 /// Outcome of [`KillWait`].
 #[derive(Debug, Clone, PartialEq, Eq, Codec)]
 pub enum KillWaitOutcome {
-    /// No live or finishing PTY with this name was found.
+    /// No live or finishing PTY with this name was found. `name` has been recorded in
+    /// [`PtyFacts::killed_before_start`] so a racing [`Spawn`] of it is refused once.
     NotFound,
-    /// Every process of the session is gone.
+    /// No session processes remain from a kill we sent — or the session leader had already exited
+    /// on its own (or never started), in which case any background jobs it left behind were
+    /// intentionally left alone.
     Gone,
     /// These PIDs remained alive after `SIGKILL` (another user's or stuck in the kernel).
     Left(Vec<u32>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "pty/BeginKillWait@1", key = (), reply = Option<u64>)]
-struct BeginKillWait {
-    name: String,
-}
-
 /// An event from a PTY child. `seq` counts a PTY's events from 1 so consumers detect gaps.
+///
+/// Output chunks are sized to fit within both [`MAX_OUTPUT_CHUNK`] and the receiver's `PtyEvent`
+/// queue byte limit. A receiver whose byte budget cannot hold control events (`Started`, `Exited`,
+/// empty `SpawnFailed`, and a 1-byte `Output`) is refused at setup or at [`Spawn`]. If the
+/// receiver goes away mid-run (`Gone` / `Stopped` / `Refused`), the session is ended and removed
+/// from the registry once cleanup finishes.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "pty/Event@1", key = (), reply = ())]
 pub struct PtyEvent {
@@ -291,22 +316,225 @@ pub struct PtyFacts {
     pub killed_before_start: Vec<String>,
 }
 
-/// Internal per-spawn run record keyed by monotonic `gen` so rapid `Kill` + `Spawn` of the same
-/// name always gets a fresh child scope in `for_each_in`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
-#[state(name = "pty/Run@1", key = u64)]
-struct Run {
-    name: String,
+// Internal per-run types
+
+#[derive(Debug, Clone, PartialEq, Eq, Codec)]
+struct ActivePty {
+    run_id: u64,
+    spec: PtySpec,
 }
 
-/// From a PTY task to the registry: the run is over and its final event was delivered.
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "pty/Ended@1", key = (), reply = ())]
-struct Ended {
+#[derive(Debug, Clone, PartialEq, Eq, Codec)]
+struct KillingEntry {
     name: String,
-    run_id: u64,
-    /// `None`: it never started (`SpawnFailed`).
-    exit: Option<Exit>,
+    observed: bool,
+    superseded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Codec)]
+struct FinishedEntry {
+    name: String,
+    still_alive: Vec<u32>,
+}
+
+/// Private companion state of the `Ptys` registry group (rolled back and preserved alongside
+/// [`PtyFacts`]).
+#[derive(Debug, Clone, PartialEq, Eq, State)]
+#[state(name = "pty/Book@1", key = ())]
+struct PtyBook {
+    next_run_id: u64,
+    active: BTreeMap<String, ActivePty>,
+    killing: BTreeMap<u64, KillingEntry>,
+    finished: Vec<FinishedEntry>,
+}
+
+impl Default for PtyBook {
+    fn default() -> Self {
+        Self {
+            next_run_id: 1,
+            active: BTreeMap::new(),
+            killing: BTreeMap::new(),
+            finished: Vec::new(),
+        }
+    }
+}
+
+impl PtyBook {
+    fn killing_for_name(&self, name: &str) -> Option<u64> {
+        self.killing
+            .iter()
+            .rev()
+            .find_map(|(&id, k)| (k.name == name && !k.superseded).then_some(id))
+    }
+
+    fn take_finished(&mut self, name: &str) -> Option<Vec<u32>> {
+        let pos = self.finished.iter().rposition(|f| f.name == name)?;
+        Some(self.finished.remove(pos).still_alive)
+    }
+
+    fn finish_killing(&mut self, run_id: u64, still_alive: Vec<u32>) {
+        let Some(k) = self.killing.remove(&run_id) else {
+            return;
+        };
+        if !k.observed && !k.superseded {
+            self.finished.retain(|f| f.name != k.name);
+            let excess = self
+                .finished
+                .len()
+                .saturating_add(1)
+                .saturating_sub(FINISHING_RETAIN_CAP);
+            if excess > 0 {
+                self.finished.drain(..excess);
+            }
+            self.finished.push(FinishedEntry {
+                name: k.name,
+                still_alive,
+            });
+        }
+    }
+}
+
+/// Row watched by the child scope. Setting `killing = true` signals the run to terminate
+/// while keeping the member present until cleanup finishes (so even a kill before mount settles
+/// `KillWait` without racing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "pty/Run@1", key = u64)]
+struct PtyRun {
+    name: String,
+    spec: PtySpec,
+    killing: bool,
+}
+
+/// Per-run write-queue state owned by the run's I/O group.
+#[derive(Debug, Clone, Default, PartialEq, Eq, State)]
+#[state(name = "pty/RunIo@1", key = ())]
+struct RunIoState {
+    admitted: usize,
+    last_resize: Option<PtySize>,
+}
+
+/// Per-run write message handed on from [`on_write`] to the child scope's I/O group.
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "pty/RunWrite@1", key = u64, reply = Result<(), WriteError>)]
+struct RunWrite {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+/// Per-run kill-wait message handed on from [`on_kill_wait`] to the child scope's wait actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "pty/RunWaitKill@1", key = u64, reply = KillWaitOutcome, queue = Queue { places: 256, bytes: 4 * 1024 * 1024 })]
+struct RunWaitKill;
+
+/// Internal notices from per-run tasks and actors back to the registry group.
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "pty/RunNotice@1", key = (), reply = ())]
+enum RunNotice {
+    Ended {
+        run_id: u64,
+        kind: EndKind,
+        still_alive: Vec<u32>,
+    },
+    RemoveRun {
+        run_id: u64,
+    },
+    Abandoned {
+        run_id: u64,
+    },
+    WriteRefusedFull,
+}
+
+/// Per-run channel ends shared between the child scope's I/O group and its `supervise` task.
+#[derive(Clone)]
+struct RunIoCtrl {
+    write_tx: Sender<Vec<u8>>,
+    // Only the native writer advances this counter. A failed group turn
+    // can reread it without losing credit for bytes already written.
+    written: Arc<AtomicUsize>,
+    resize_tx: Sender<PtySize>,
+    kill_tx: Sender<()>,
+}
+
+impl RunIoCtrl {
+    fn close_and_kill(&self) {
+        self.write_tx.close();
+        self.resize_tx.close();
+        self.kill_tx.close();
+    }
+}
+
+/// One-shot kill outcome shared between a single run's `supervise` task and its `on_run_wait_kill` actor.
+struct KillDone {
+    result: Mutex<Option<Vec<u32>>>,
+    done_tx: Sender<()>,
+    done_rx: Receiver<()>,
+}
+
+impl KillDone {
+    fn new() -> Self {
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        Self {
+            result: Mutex::new(None),
+            done_tx,
+            done_rx,
+        }
+    }
+
+    fn complete(&self, still_alive: Vec<u32>) {
+        if let Ok(mut g) = self.result.lock()
+            && g.is_none()
+        {
+            *g = Some(still_alive);
+        }
+        self.done_tx.close();
+    }
+
+    async fn wait(&self) -> Vec<u32> {
+        let _ = self.done_rx.recv().await;
+        self.result.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+fn outcome_of(still_alive: Vec<u32>) -> KillWaitOutcome {
+    if still_alive.is_empty() {
+        KillWaitOutcome::Gone
+    } else {
+        KillWaitOutcome::Left(still_alive)
+    }
+}
+
+/// Minimum encoded byte budget required for all control `PtyEvent`s (`Started`, `Exited`,
+/// empty `SpawnFailed`, and a 1-byte `Output`) for a PTY named `name`.
+fn min_pty_control_event_bytes(name: &str) -> usize {
+    let candidates = [
+        PtyOutput::Started { pid: u32::MAX },
+        PtyOutput::Exited(Exit {
+            code: Some(i32::MIN),
+            signal: Some(i32::MIN),
+        }),
+        PtyOutput::SpawnFailed(String::new()),
+        PtyOutput::Output(vec![0u8]),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|what| {
+            PtyEvent {
+                name: name.to_owned(),
+                seq: u64::MAX,
+                what,
+            }
+            .encoded_len()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn fit_pty_spawn_failed(name: &str, seq: u64, why: &str, budget: usize) -> Option<PtyEvent> {
+    fit_text_event(budget, why, why.len(), |msg| PtyEvent {
+        name: name.to_owned(),
+        seq,
+        what: PtyOutput::SpawnFailed(msg),
+    })
 }
 
 /// A child that was started and that nobody has heard of yet.
@@ -373,6 +601,11 @@ impl Ptys {
 
     /// Build a `Ptys` instance whose control slots are private to its mounting scope, allowing
     /// one `Ptys` per terminal child scope with isolated per-terminal backpressure.
+    ///
+    /// Output pacing waits for mailbox admission before awaiting the owner's reply, so every byte
+    /// produced by the session leader is delivered in order even on a one-place or small-byte-budget
+    /// receiver queue while the owner remains mounted and does not panic (subject to
+    /// `exit_drain_idle` / `max_post_exit_drain_bytes` for background jobs after the leader exits).
     pub fn scoped(deliver: To<PtyEvent>) -> Self {
         Self {
             private_slots: true,
@@ -424,11 +657,6 @@ pub struct PtysFace {
     pub facts: Read<PtyFacts>,
 }
 
-/// Byte and chunk window between pacing syncs for [`Ptys::scoped`]. Keeping at most
-/// `PACED_SYNC_BYTES + MAX_OUTPUT_CHUNK` (128 KiB, half of `MAX_READ`) and at most
-/// `PACED_SYNC_CHUNKS` (16 << 64 mailbox slots) in flight preserves kernel-to-user pipelining
-/// while guaranteeing `deliver.ask` never hits `Full` and sibling handlers in the owner's group
-/// (like `ReadOutput`) never starve behind a full 64-slot burst.
 const PACED_SYNC_BYTES: usize = 64 * 1024;
 const PACED_SYNC_CHUNKS: usize = 16;
 
@@ -437,6 +665,23 @@ struct OutputPacer {
     enabled: bool,
     bytes: usize,
     chunks: usize,
+}
+
+enum PacedResult {
+    Delivered,
+    AdmitFailed(CallError),
+    ReplyFailed(CallError),
+}
+
+async fn paced_ask(deliver: To<PtyEvent>, ev: PtyEvent) -> PacedResult {
+    let pending = match deliver.start_ask(ev).await {
+        Ok(pending) => pending,
+        Err(err) => return PacedResult::AdmitFailed(err),
+    };
+    match pending.await {
+        Ok(()) => PacedResult::Delivered,
+        Err(err) => PacedResult::ReplyFailed(err),
+    }
 }
 
 impl OutputPacer {
@@ -449,24 +694,48 @@ impl OutputPacer {
     }
 
     async fn deliver(&mut self, deliver: To<PtyEvent>, ev: PtyEvent, chunk_len: usize, name: &str) -> bool {
-        let res = if !self.enabled {
-            deliver.send(ev).await
-        } else {
+        let paced_sync = if self.enabled {
             self.bytes = self.bytes.saturating_add(chunk_len);
             self.chunks = self.chunks.saturating_add(1);
             if self.bytes >= PACED_SYNC_BYTES || self.chunks >= PACED_SYNC_CHUNKS {
                 self.bytes = 0;
                 self.chunks = 0;
-                deliver.ask(ev).await
+                true
             } else {
-                deliver.send(ev).await
+                false
             }
+        } else {
+            false
         };
-        match res {
-            Ok(()) => true,
-            Err(CallError::Gone(_) | CallError::Stopped) => false,
-            Err(other) => {
-                funga_stroma::log(&format!("pty {name}: output delivery failed (continuing): {other}"));
+
+        if !paced_sync {
+            return match deliver.send(ev).await {
+                Ok(()) => true,
+                Err(err) => {
+                    funga_stroma::log(&format!("pty {name}: output delivery failed (ending session): {err}"));
+                    false
+                }
+            };
+        }
+
+        match paced_ask(deliver, ev).await {
+            PacedResult::Delivered => true,
+            PacedResult::AdmitFailed(err) => {
+                funga_stroma::log(&format!(
+                    "pty {name}: paced output admission failed (ending session): {err}"
+                ));
+                false
+            }
+            PacedResult::ReplyFailed(err @ (CallError::Gone(_) | CallError::Stopped | CallError::Refused(_))) => {
+                funga_stroma::log(&format!(
+                    "pty {name}: paced output receiver gone (ending session): {err}"
+                ));
+                false
+            }
+            PacedResult::ReplyFailed(err) => {
+                // Already admitted and delivered (e.g. `CallError::Crashed` if the owner handler
+                // panicked); keep the shell session alive.
+                funga_stroma::log(&format!("pty {name}: paced output reply failed (continuing): {err}"));
                 true
             }
         }
@@ -479,8 +748,6 @@ struct TaskConfig {
     kill_grace: Duration,
     exit_drain_idle: Duration,
     max_post_exit_drain_bytes: usize,
-    /// When `true` (`Ptys::scoped`), pace output via [`OutputPacer`] so sibling request handlers
-    /// in the owner's group never queue behind a full 64-slot output burst.
     paced_output: bool,
 }
 
@@ -494,6 +761,20 @@ impl Plugin for Ptys {
                 "max_write_queue is 0",
                 "set max_write_queue to a positive byte limit, e.g. DEFAULT_WRITE_QUEUE_BYTES",
             ));
+        }
+
+        let deliver_limit = receiver_per_message_limit(self.deliver);
+        if let Some(limit) = deliver_limit {
+            let min = min_pty_control_event_bytes("");
+            if limit < min {
+                return Err(SetupError::new(
+                    "ptys",
+                    format!(
+                        "PtyEvent receiver queue byte limit ({limit}) is smaller than control events ({min} bytes)"
+                    ),
+                    "raise the byte limit of the PtyEvent receiver queue",
+                ));
+            }
         }
 
         let (facts, spawn, write, resize, kill, kill_wait) = if self.private_slots {
@@ -515,23 +796,27 @@ impl Plugin for Ptys {
                 s.message::<KillWait>(()),
             )
         };
+        let book = s.private_state_with((), PtyBook::default());
         let ptys = s.family_slot::<Pty>(key.child("ptys"));
-        let runs = s.family_slot::<Run>(key.child("runs"));
-        let begin_kill_wait = s.private_message::<BeginKillWait>(());
-        let ended = s.private_message::<Ended>(());
+        let runs = s.family_slot::<PtyRun>(key.child("runs"));
 
-        let table = Table::new(self.max_write_queue);
+        let tag = facts.slot_id();
+        let write_scope = Key::from(format!("pty-write-{tag}"));
+        let wait_kill_scope = Key::from(format!("pty-wait-kill-{tag}"));
+        let run_writes = s.to_family_in::<RunWrite>(write_scope.clone());
+        let run_wait_kills = s.to_family_in::<RunWaitKill>(wait_kill_scope.clone());
 
-        s.group(facts)
-            .local(table.clone())
-            .on_with(spawn, on_spawn, (ptys, runs))
-            .on(write, on_write)
-            .on_with(resize, on_resize, ptys)
+        let run_notice = s.private_message::<RunNotice>(());
+        let run_notice_post = s.post(&run_notice, MAX_POST_COMPLETIONS)?;
+        let max_write_queue = self.max_write_queue;
+
+        s.group((facts, book))
+            .on_with(spawn, on_spawn, (ptys, runs, deliver_limit))
+            .on_with(write, on_write, run_writes)
+            .on_with(resize, on_resize, (ptys, runs))
             .on_with(kill, on_kill, (ptys, runs))
-            .on_with(begin_kill_wait, on_begin_kill_wait, (ptys, runs))
-            .on_with(ended, on_ended, (ptys, runs));
-
-        s.actor(on_kill_wait, (kill_wait, begin_kill_wait, table.clone()));
+            .on_with(kill_wait, on_kill_wait, (ptys, runs, run_wait_kills))
+            .on_with(run_notice, on_run_notice, (ptys, runs));
 
         let deliver = self.deliver;
         let cfg = TaskConfig {
@@ -541,21 +826,79 @@ impl Plugin for Ptys {
             max_post_exit_drain_bytes: self.max_post_exit_drain_bytes,
             paced_output: self.private_slots,
         };
-        let table_for_tasks = table;
-        s.for_each_in(runs.read_only(), move |run_id, _member, sub| {
-            let Some((ctrl, wake_rx)) = table_for_tasks.take_run_rx(run_id) else {
-                // Already killed before the child scope mounted.
-                return Ok(());
-            };
-            let task = format!("pty:{}:{run_id}", ctrl.name);
-            // Constructed before `spawn` and moved into `supervise` so even if the unpolled
-            // future is dropped immediately by a racing `KillWait`, `RunDropGuard::drop` runs
-            // `ctrl.close()` + `ctrl.finish_kill_if_unarmed()` and wakes waiters.
-            let drop_guard = RunDropGuard(ctrl);
-            sub.native_tasks()
-                .spawn(&task, supervise(drop_guard, wake_rx, deliver, ended, cfg.clone()))
-                .map_err(|e| SetupError::new(&task, format!("{e:?}"), "give the runtime native workers"))
-        });
+        s.for_each_serving(
+            runs.read_only(),
+            &[&run_writes, &run_wait_kills],
+            move |run_id, member, sub| {
+                let Some(PtyRun { name, spec, killing }) = member.get().ok().flatten() else {
+                    return Ok(());
+                };
+                let kill_done = Arc::new(KillDone::new());
+                let run_wait_kill = sub.message_in::<RunWaitKill>(&wait_kill_scope, run_id);
+                sub.actor(on_run_wait_kill, (run_wait_kill, kill_done.clone()));
+
+                // Constructed before `spawn` so even a task dropped before its first poll still
+                // settles any pending `KillWait`.
+                let drop_guard = RunDropGuard {
+                    run_id,
+                    kill_done,
+                    run_notice,
+                    run_wait_kill,
+                    fallback: Some(run_notice_post.clone()),
+                };
+                if killing {
+                    let task = format!("pty-killed:{name}:{run_id}");
+                    return sub
+                        .native_tasks()
+                        .spawn(&task, drop_guard.finish(EndKind::Killed, Vec::new()))
+                        .map_err(|e| SetupError::new(&task, format!("{e:?}"), "give the runtime native workers"));
+                }
+
+                // Empty writes are handled at the registry. The group bounds all
+                // admitted chunks by their combined byte count.
+                let (write_tx, write_rx) = async_channel::unbounded::<Vec<u8>>();
+                let written = Arc::new(AtomicUsize::new(0));
+                let (resize_tx, resize_rx) = async_channel::bounded::<PtySize>(1);
+                let (kill_tx, kill_rx) = async_channel::bounded::<()>(1);
+
+                let io_ctrl = RunIoCtrl {
+                    write_tx,
+                    written: written.clone(),
+                    resize_tx,
+                    kill_tx,
+                };
+                let io_state = sub.private_state_with((), RunIoState::default());
+                let run_write = sub.message_in::<RunWrite>(&write_scope, run_id);
+
+                sub.group(io_state)
+                    .on_with(
+                        run_write,
+                        on_run_write,
+                        (member, io_ctrl.clone(), run_notice, max_write_queue),
+                    )
+                    .on_with(member, on_run_watch, io_ctrl);
+
+                let task = format!("pty:{name}:{run_id}");
+                sub.native_tasks()
+                    .spawn(
+                        &task,
+                        supervise(
+                            drop_guard,
+                            name,
+                            spec,
+                            IoChannels {
+                                write_rx,
+                                written,
+                                resize_rx,
+                                kill_rx,
+                            },
+                            deliver,
+                            cfg.clone(),
+                        ),
+                    )
+                    .map_err(|e| SetupError::new(&task, format!("{e:?}"), "give the runtime native workers"))
+            },
+        );
 
         Ok(PtysFace {
             ptys: ptys.read_only(),
@@ -569,14 +912,15 @@ impl Plugin for Ptys {
     }
 }
 
-// Handlers
+// Registry handlers
 
 fn on_spawn(
     m: In<Spawn>,
     f: &mut PtyFacts,
-    table: Local<Table>,
+    book: &mut PtyBook,
     ptys: FamilySlot<Pty>,
-    runs: FamilySlot<Run>,
+    runs: FamilySlot<PtyRun>,
+    deliver_limit: Config<Option<usize>>,
 ) -> Result<Reply<Result<(), String>>, CallError> {
     let Spawn { name, spec } = m.into_inner();
     if spec.argv.is_empty() {
@@ -593,14 +937,25 @@ fn on_spawn(
             "pty {name} was killed before it started; it was not run"
         ))));
     }
-    if table.contains_name(&name) {
+    if book.active.contains_key(&name) {
         return Ok(Reply(Err(format!(
             "pty {name} is already running; kill it first or choose another name"
         ))));
     }
+    if let Some(limit) = *deliver_limit {
+        let min = min_pty_control_event_bytes(&name);
+        if limit < min {
+            return Ok(Reply(Err(format!(
+                "pty {name}: receiver PtyEvent byte limit ({limit}) is too small for control events ({min} bytes); raise the queue byte limit or shorten the name"
+            ))));
+        }
+    }
 
+    let run_id = book.next_run_id;
+    let Some(next_id) = run_id.checked_add(1) else {
+        return Ok(Reply(Err("run IDs exhausted; restart the plugin".into())));
+    };
     let size = spec.size;
-    let run_id = table.next_run_id();
     ptys.put(
         name.clone(),
         Pty {
@@ -608,54 +963,81 @@ fn on_spawn(
             size,
         },
     )?;
-    if let Err(e) = runs.put(run_id, Run { name: name.clone() }) {
-        let _ = ptys.remove(name);
-        return Err(e);
-    }
-    table.insert(run_id, name, spec);
+    runs.put(
+        run_id,
+        PtyRun {
+            name: name.clone(),
+            spec: spec.clone(),
+            killing: false,
+        },
+    )?;
     f.spawned = f.spawned.saturating_add(1);
     f.running = f.running.saturating_add(1);
+    book.next_run_id = next_id;
+    for k in book.killing.values_mut() {
+        if k.name == name {
+            k.superseded = true;
+        }
+    }
+    book.finished.retain(|fin| fin.name != name);
+    book.active.insert(name, ActivePty { run_id, spec });
     Ok(Reply(Ok(())))
 }
 
-fn on_write(m: In<Write>, f: &mut PtyFacts, table: Local<Table>) -> Reply<Result<(), WriteError>> {
-    let Write { name, bytes } = m.into_inner();
-    let Some(ctrl) = table.get_by_name(&name) else {
-        return Reply(Err(WriteError::NotFound { name }));
+fn on_write(
+    m: In<Write>,
+    _f: &PtyFacts,
+    book: &PtyBook,
+    run_writes: ToFamily<RunWrite>,
+) -> Result<HandedOn<Result<(), WriteError>>, HandlerErr> {
+    let (Write { name, bytes }, asker) = m.into_parts();
+    let Some(active) = book.active.get(&name) else {
+        return Ok(HandedOn::answer(Err(WriteError::NotFound { name })));
     };
-    match ctrl.push_write(bytes) {
-        Ok(()) => Reply(Ok(())),
-        Err(err @ WriteError::Full { .. }) => {
-            f.writes_refused_full = f.writes_refused_full.saturating_add(1);
-            Reply(Err(err))
-        }
-        Err(err) => Reply(Err(err)),
+    if bytes.is_empty() {
+        return Ok(HandedOn::answer(Ok(())));
     }
+    let closed = name.clone();
+    run_writes.hand_on(
+        active.run_id,
+        RunWrite { name, bytes },
+        asker.if_gone(move || Err(WriteError::Closed { name: closed })),
+    )
 }
 
 fn on_resize(
     m: In<Resize>,
     _f: &PtyFacts,
-    table: Local<Table>,
+    book: &PtyBook,
     ptys: FamilySlot<Pty>,
+    runs: FamilySlot<PtyRun>,
 ) -> Result<Reply<Result<(), String>>, CallError> {
     let Resize { name, size } = m.into_inner();
     if let Err(why) = size.validate(&name) {
         return Ok(Reply(Err(why)));
     }
-    let Some(ctrl) = table.get_by_name(&name) else {
+    let Some(active) = book.active.get(&name) else {
         return Ok(Reply(Err(format!(
             "pty {name} is not running; spawn it before resizing"
         ))));
     };
-    if let Err(why) = ctrl.resize(size) {
-        return Ok(Reply(Err(why)));
-    }
+    // One commit publishes the public size and the selected run's desired size.
+    // A replacement has a different row and cannot receive this resize.
     ptys.put(
-        name,
+        name.clone(),
         Pty {
-            spec: ctrl.spec.clone(),
+            spec: active.spec.clone(),
             size,
+        },
+    )?;
+    let mut spec = active.spec.clone();
+    spec.size = size;
+    runs.put(
+        active.run_id,
+        PtyRun {
+            name,
+            spec,
+            killing: false,
         },
     )?;
     Ok(Reply(Ok(())))
@@ -664,423 +1046,199 @@ fn on_resize(
 fn on_kill(
     m: In<Kill>,
     f: &mut PtyFacts,
-    table: Local<Table>,
+    book: &mut PtyBook,
     ptys: FamilySlot<Pty>,
-    runs: FamilySlot<Run>,
+    runs: FamilySlot<PtyRun>,
 ) -> Result<Reply<bool>, CallError> {
     let name = m.into_inner().name;
-    let Some(ctrl) = table.get_by_name(&name) else {
-        f.killed_before_start.push(name);
-        let excess = f.killed_before_start.len().saturating_sub(KILLED_EARLY_KEPT);
-        f.killed_before_start.drain(..excess);
+    let Some(active) = book.active.remove(&name) else {
+        remember_early_kill(&mut f.killed_before_start, name);
         return Ok(Reply(false));
     };
     ptys.remove(name.clone())?;
-    runs.remove(ctrl.run_id)?;
-    let was_pending = table.mark_finishing(ctrl.run_id, &name, ctrl.clone());
-    ctrl.close();
-    if was_pending {
-        ctrl.finish_kill_report(EndSessionReport::default());
-    }
+    runs.put(
+        active.run_id,
+        PtyRun {
+            name: name.clone(),
+            spec: active.spec,
+            killing: true,
+        },
+    )?;
     f.running = f.running.saturating_sub(1);
     f.killed = f.killed.saturating_add(1);
+    book.killing.insert(
+        active.run_id,
+        KillingEntry {
+            name,
+            observed: false,
+            superseded: false,
+        },
+    );
     Ok(Reply(true))
 }
 
-fn on_begin_kill_wait(
-    m: In<BeginKillWait>,
+fn on_kill_wait(
+    m: In<KillWait>,
     f: &mut PtyFacts,
-    table: Local<Table>,
+    book: &mut PtyBook,
     ptys: FamilySlot<Pty>,
-    runs: FamilySlot<Run>,
-) -> Result<Reply<Option<u64>>, CallError> {
-    let name = m.into_inner().name;
-    if let Some(ctrl) = table.get_by_name(&name) {
+    runs: FamilySlot<PtyRun>,
+    run_wait_kills: ToFamily<RunWaitKill>,
+) -> Result<HandedOn<KillWaitOutcome>, HandlerErr> {
+    let (KillWait { name }, asker) = m.into_parts();
+    if let Some(active) = book.active.remove(&name) {
         ptys.remove(name.clone())?;
-        runs.remove(ctrl.run_id)?;
-        let was_pending = table.mark_finishing(ctrl.run_id, &name, ctrl.clone());
-        ctrl.close();
-        if was_pending {
-            ctrl.finish_kill_report(EndSessionReport::default());
-        }
+        runs.put(
+            active.run_id,
+            PtyRun {
+                name: name.clone(),
+                spec: active.spec,
+                killing: true,
+            },
+        )?;
         f.running = f.running.saturating_sub(1);
         f.killed = f.killed.saturating_add(1);
-        return Ok(Reply(Some(ctrl.run_id)));
+        book.killing.insert(
+            active.run_id,
+            KillingEntry {
+                name,
+                observed: true,
+                superseded: false,
+            },
+        );
+        return run_wait_kills.hand_on(active.run_id, RunWaitKill, asker.if_gone(|| KillWaitOutcome::Gone));
     }
-    if let Some(run_id) = table.finishing_run_id(&name) {
-        return Ok(Reply(Some(run_id)));
+    if let Some(run_id) = book.killing_for_name(&name) {
+        if let Some(k) = book.killing.get_mut(&run_id) {
+            k.observed = true;
+        }
+        return run_wait_kills.hand_on(run_id, RunWaitKill, asker.if_gone(|| KillWaitOutcome::Gone));
     }
-    // Remember early kill-wait so a `Spawn` racing behind it never starts a child process.
-    f.killed_before_start.push(name);
-    let excess = f.killed_before_start.len().saturating_sub(KILLED_EARLY_KEPT);
-    f.killed_before_start.drain(..excess);
-    Ok(Reply(None))
+    if let Some(still_alive) = book.take_finished(&name) {
+        return Ok(HandedOn::answer(outcome_of(still_alive)));
+    }
+    remember_early_kill(&mut f.killed_before_start, name);
+    Ok(HandedOn::answer(KillWaitOutcome::NotFound))
 }
 
-async fn on_kill_wait(
-    m: In<KillWait>,
-    begin_kill: To<BeginKillWait>,
-    table: funga_stroma::Config<Table>,
-) -> Result<Reply<KillWaitOutcome>, CallError> {
-    let name = m.into_inner().name;
-    let Some(run_id) = begin_kill.ask(BeginKillWait { name }).await? else {
-        return Ok(Reply(KillWaitOutcome::NotFound));
-    };
-    let report = match table.subscribe_kill_report(run_id) {
-        None => EndSessionReport::default(),
-        Some(Ok(done)) => done,
-        Some(Err(rx)) => rx.recv().await.unwrap_or_default(),
-    };
-    table.prune_finished(run_id);
-    if report.still_alive.is_empty() {
-        Ok(Reply(KillWaitOutcome::Gone))
-    } else {
-        Ok(Reply(KillWaitOutcome::Left(report.still_alive)))
-    }
-}
-
-fn on_ended(
-    m: In<Ended>,
+fn on_run_notice(
+    m: In<RunNotice>,
     f: &mut PtyFacts,
-    table: Local<Table>,
+    book: &mut PtyBook,
     ptys: FamilySlot<Pty>,
-    runs: FamilySlot<Run>,
+    runs: FamilySlot<PtyRun>,
 ) -> Result<(), CallError> {
-    let Ended { name, run_id, exit } = m.into_inner();
-    let Some(ctrl) = table.get_by_name(&name) else {
-        return Ok(()); // killed meanwhile
+    let (run_id, kind, still_alive, abandoned) = match m.into_inner() {
+        RunNotice::Ended {
+            run_id,
+            kind,
+            still_alive,
+        } => (run_id, kind, still_alive, false),
+        RunNotice::Abandoned { run_id } => (run_id, EndKind::Killed, Vec::new(), true),
+        RunNotice::RemoveRun { run_id } => return runs.remove(run_id),
+        RunNotice::WriteRefusedFull => {
+            f.writes_refused_full = f.writes_refused_full.saturating_add(1);
+            return Ok(());
+        }
     };
-    if ctrl.run_id != run_id {
-        return Ok(()); // replaced by a newer spawn of the same name
+    if let Some(name) = book
+        .active
+        .iter()
+        .find_map(|(name, entry)| (entry.run_id == run_id).then(|| name.clone()))
+    {
+        book.active.remove(&name);
+        ptys.remove(name)?;
+        f.running = f.running.saturating_sub(1);
+        let count = match kind {
+            EndKind::SpawnFailed => &mut f.spawn_failed,
+            EndKind::Killed => &mut f.killed,
+            EndKind::Exited(e) if e.success() => &mut f.exited_ok,
+            EndKind::Exited(_) => &mut f.exited_failed,
+        };
+        *count = count.saturating_add(1);
+    } else {
+        book.finish_killing(run_id, still_alive);
     }
-    ptys.remove(name.clone())?;
-    runs.remove(run_id)?;
-    table.remove_run(run_id, &name);
-    ctrl.close();
-    f.running = f.running.saturating_sub(1);
-    let count = match exit {
-        None => &mut f.spawn_failed,
-        Some(e) if e.success() => &mut f.exited_ok,
-        Some(_) => &mut f.exited_failed,
-    };
-    *count = count.saturating_add(1);
+    if abandoned {
+        runs.remove(run_id)?;
+    }
     Ok(())
 }
 
-// Per-PTY control and table
+// Per-run child scope handlers
 
-const FINISHING_RETAIN_CAP: usize = 64;
-
-struct TableInner {
-    next_run_id: u64,
-    max_write_queue: usize,
-    by_name: HashMap<String, Arc<PtyControl>>,
-    pending_runs: HashMap<u64, (Arc<PtyControl>, async_channel::Receiver<()>)>,
-    finishing: HashMap<u64, Arc<PtyControl>>,
-    finishing_by_name: HashMap<String, u64>,
-    finishing_order: VecDeque<u64>,
-}
-
-#[derive(Clone)]
-struct Table(Arc<Mutex<TableInner>>);
-
-impl Table {
-    fn new(max_write_queue: usize) -> Self {
-        Self(Arc::new(Mutex::new(TableInner {
-            next_run_id: 1,
-            max_write_queue,
-            by_name: HashMap::new(),
-            pending_runs: HashMap::new(),
-            finishing: HashMap::new(),
-            finishing_by_name: HashMap::new(),
-            finishing_order: VecDeque::new(),
-        })))
+async fn on_run_write(
+    m: In<RunWrite>,
+    st: &mut RunIoState,
+    row: Dep<PtyRun>,
+    io: Config<RunIoCtrl>,
+    run_notice: To<RunNotice>,
+    max_write_queue: Config<usize>,
+) -> Result<Reply<Result<(), WriteError>>, CallError> {
+    let RunWrite { name, bytes } = m.into_inner();
+    let queued = st.admitted.wrapping_sub(io.written.load(Ordering::Acquire));
+    if io.write_tx.is_closed() {
+        return Ok(Reply(Err(WriteError::Closed { name })));
     }
-
-    fn next_run_id(&self) -> u64 {
-        let mut inner = self.0.lock();
-        let id = inner.next_run_id;
-        inner.next_run_id = id.saturating_add(1);
-        id
-    }
-
-    fn contains_name(&self, name: &str) -> bool {
-        self.0.lock().by_name.contains_key(name)
-    }
-
-    fn get_by_name(&self, name: &str) -> Option<Arc<PtyControl>> {
-        self.0.lock().by_name.get(name).cloned()
-    }
-
-    fn insert(&self, run_id: u64, name: String, spec: PtySpec) {
-        let mut inner = self.0.lock();
-        let limit = inner.max_write_queue;
-        let (ctrl, wake_rx) = PtyControl::new(run_id, name.clone(), spec, limit);
-        inner.by_name.insert(name, ctrl.clone());
-        inner.pending_runs.insert(run_id, (ctrl, wake_rx));
-    }
-
-    fn take_run_rx(&self, run_id: u64) -> Option<(Arc<PtyControl>, async_channel::Receiver<()>)> {
-        self.0.lock().pending_runs.remove(&run_id)
-    }
-
-    fn remove_run(&self, run_id: u64, name: &str) {
-        let mut inner = self.0.lock();
-        inner.pending_runs.remove(&run_id);
-        if inner.by_name.get(name).is_some_and(|c| c.run_id == run_id) {
-            inner.by_name.remove(name);
-        }
-    }
-
-    /// Move a killed run into `finishing` so `KillWait` can still observe its `EndSessionReport`.
-    /// Returns `true` if the run had not yet been picked up by `for_each_in`.
-    fn mark_finishing(&self, run_id: u64, name: &str, ctrl: Arc<PtyControl>) -> bool {
-        let mut inner = self.0.lock();
-        let was_pending = inner.pending_runs.remove(&run_id).is_some();
-        if inner.by_name.get(name).is_some_and(|c| c.run_id == run_id) {
-            inner.by_name.remove(name);
-        }
-        // Keep up to `FINISHING_RETAIN_CAP` recently completed entries so a racing `on_kill_wait`
-        // subscribing right after completion still observes `Left` instead of missing the entry.
-        while inner.finishing.len() >= FINISHING_RETAIN_CAP {
-            let Some(pos) = inner
-                .finishing_order
-                .iter()
-                .position(|id| inner.finishing.get(id).is_none_or(|c| c.is_kill_report_done()))
-            else {
-                break;
-            };
-            if let Some(old_id) = inner.finishing_order.remove(pos)
-                && let Some(old_ctrl) = inner.finishing.remove(&old_id)
-                && inner.finishing_by_name.get(&old_ctrl.name) == Some(&old_id)
-            {
-                inner.finishing_by_name.remove(&old_ctrl.name);
-            }
-        }
-        inner.finishing.insert(run_id, ctrl);
-        inner.finishing_by_name.insert(name.to_owned(), run_id);
-        inner.finishing_order.push_back(run_id);
-        was_pending
-    }
-
-    fn finishing_run_id(&self, name: &str) -> Option<u64> {
-        let inner = self.0.lock();
-        let run_id = *inner.finishing_by_name.get(name)?;
-        inner.finishing.contains_key(&run_id).then_some(run_id)
-    }
-
-    fn subscribe_kill_report(
-        &self,
-        run_id: u64,
-    ) -> Option<Result<EndSessionReport, async_channel::Receiver<EndSessionReport>>> {
-        let ctrl = self.0.lock().finishing.get(&run_id).cloned()?;
-        Some(ctrl.subscribe_kill_report())
-    }
-
-    fn prune_finished(&self, run_id: u64) {
-        let mut inner = self.0.lock();
-        if let Some(ctrl) = inner.finishing.get(&run_id)
-            && ctrl.is_kill_report_done()
-        {
-            let name = ctrl.name.clone();
-            inner.finishing.remove(&run_id);
-            inner.finishing_order.retain(|id| *id != run_id);
-            if inner.finishing_by_name.get(&name) == Some(&run_id) {
-                inner.finishing_by_name.remove(&name);
-            }
-        }
-    }
-}
-
-struct ControlState {
-    desired_size: PtySize,
-    controller: Option<Weak<Async<File>>>,
-    chunks: VecDeque<Vec<u8>>,
-    /// Total unwritten bytes across `chunks` plus any slice currently held by `write_loop`.
-    queued_bytes: usize,
-    limit_bytes: usize,
-    closed: bool,
-    session_armed: bool,
-    kill_report: Option<EndSessionReport>,
-    kill_waiters: Vec<async_channel::Sender<EndSessionReport>>,
-}
-
-struct PtyControl {
-    run_id: u64,
-    name: String,
-    spec: PtySpec,
-    state: Mutex<ControlState>,
-    wake_tx: async_channel::Sender<()>,
-}
-
-impl PtyControl {
-    fn new(run_id: u64, name: String, spec: PtySpec, limit_bytes: usize) -> (Arc<Self>, async_channel::Receiver<()>) {
-        let (wake_tx, wake_rx) = async_channel::bounded(1);
-        let desired_size = spec.size;
-        let ctrl = Arc::new(Self {
-            run_id,
+    let attempted = bytes.len();
+    let limit = *max_write_queue;
+    if attempted > limit.saturating_sub(queued) {
+        run_notice.ask(RunNotice::WriteRefusedFull).await?;
+        return Ok(Reply(Err(WriteError::Full {
             name,
-            spec,
-            state: Mutex::new(ControlState {
-                desired_size,
-                controller: None,
-                chunks: VecDeque::new(),
-                queued_bytes: 0,
-                limit_bytes,
-                closed: false,
-                session_armed: false,
-                kill_report: None,
-                kill_waiters: Vec::new(),
-            }),
-            wake_tx,
-        });
-        (ctrl, wake_rx)
+            queued,
+            attempted,
+            limit,
+        })));
     }
+    // Both counters wrap together. Their distance is bounded by max_write_queue.
+    st.admitted = st.admitted.wrapping_add(attempted);
+    // A write can reach the group before the watch of an earlier resize.
+    stage_resize(st, &io, row.spec.size)?;
+    let tx = io.write_tx.clone();
+    funga_stroma::at_commit(move || {
+        // may be lost: the run closed after admission. It cannot take another write.
+        let _ = tx.try_send(bytes);
+    })?;
+    Ok(Reply(Ok(())))
+}
 
-    fn mark_session_armed(&self) {
-        self.state.lock().session_armed = true;
+fn stage_resize(st: &mut RunIoState, io: &RunIoCtrl, size: PtySize) -> Result<(), CallError> {
+    if st.last_resize == Some(size) {
+        return Ok(());
     }
+    st.last_resize = Some(size);
+    let tx = io.resize_tx.clone();
+    funga_stroma::at_commit(move || {
+        // Only the latest requested size matters. A closed receiver has ended.
+        let _ = tx.force_send(size);
+    })
+}
 
-    fn is_kill_report_done(&self) -> bool {
-        self.state.lock().kill_report.is_some()
+fn on_run_watch(w: Watch<PtyRun>, st: &mut RunIoState, io: Config<RunIoCtrl>) -> Result<(), CallError> {
+    if w.killing {
+        funga_stroma::at_commit(move || io.close_and_kill())
+    } else {
+        stage_resize(st, &io, w.spec.size)
     }
+}
 
-    fn subscribe_kill_report(&self) -> Result<EndSessionReport, async_channel::Receiver<EndSessionReport>> {
-        let mut st = self.state.lock();
-        if let Some(report) = st.kill_report.clone() {
-            return Ok(report);
-        }
-        let (tx, rx) = async_channel::bounded(1);
-        st.kill_waiters.push(tx);
-        Err(rx)
-    }
-
-    fn finish_kill_report(&self, report: EndSessionReport) {
-        let waiters = {
-            let mut st = self.state.lock();
-            if st.kill_report.is_some() {
-                return;
-            }
-            st.kill_report = Some(report.clone());
-            std::mem::take(&mut st.kill_waiters)
-        };
-        for tx in waiters {
-            let _ = tx.try_send(report.clone());
-        }
-    }
-
-    fn finish_kill_if_unarmed(&self) {
-        let waiters = {
-            let mut st = self.state.lock();
-            if st.session_armed || st.kill_report.is_some() {
-                return;
-            }
-            st.kill_report = Some(EndSessionReport::default());
-            std::mem::take(&mut st.kill_waiters)
-        };
-        for tx in waiters {
-            let _ = tx.try_send(EndSessionReport::default());
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.state.lock().closed
-    }
-
-    fn desired_size(&self) -> PtySize {
-        self.state.lock().desired_size
-    }
-
-    /// Attach a weak reference to the opened PTY controller and return the latest desired size
-    /// (so any `Resize` that arrived between `openpty` and attach is applied immediately).
-    fn attach_controller(&self, weak: Weak<Async<File>>) -> PtySize {
-        let mut st = self.state.lock();
-        if !st.closed {
-            st.controller = Some(weak);
-        }
-        st.desired_size
-    }
-
-    fn close(&self) {
-        let mut st = self.state.lock();
-        st.closed = true;
-        st.controller = None;
-        st.chunks.clear();
-        st.queued_bytes = 0;
-        drop(st);
-        self.wake_tx.close();
-    }
-
-    fn push_write(&self, bytes: Vec<u8>) -> Result<(), WriteError> {
-        let mut st = self.state.lock();
-        if st.closed {
-            return Err(WriteError::Closed {
-                name: self.name.clone(),
-            });
-        }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let attempted = bytes.len();
-        let new_total = st.queued_bytes.saturating_add(attempted);
-        if new_total > st.limit_bytes {
-            return Err(WriteError::Full {
-                name: self.name.clone(),
-                queued: st.queued_bytes,
-                attempted,
-                limit: st.limit_bytes,
-            });
-        }
-        st.queued_bytes = new_total;
-        st.chunks.push_back(bytes);
-        drop(st);
-        let _ = self.wake_tx.try_send(());
-        Ok(())
-    }
-
-    /// Pop the next queued chunk without decrementing `queued_bytes` yet (`written_bytes`
-    /// decrements only once bytes are actually written to the kernel fd).
-    fn pop_chunk(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock();
-        if st.closed { None } else { st.chunks.pop_front() }
-    }
-
-    fn record_written(&self, n: usize) {
-        let mut st = self.state.lock();
-        st.queued_bytes = st.queued_bytes.saturating_sub(n);
-    }
-
-    fn resize(&self, size: PtySize) -> Result<(), String> {
-        let weak_controller = {
-            let mut st = self.state.lock();
-            if st.closed {
-                return Err(format!("pty {} is closing; cannot resize", self.name));
-            }
-            st.desired_size = size;
-            st.controller.clone()
-        };
-        if let Some(weak) = weak_controller
-            && let Some(controller) = weak.upgrade()
-        {
-            apply_winsize(&controller, size).map_err(|e| {
-                format!(
-                    "pty {}: failed to apply resize {}x{}: {e}",
-                    self.name, size.rows, size.cols
-                )
-            })?;
-        }
-        Ok(())
-    }
+async fn on_run_wait_kill(_: In<RunWaitKill>, kill_done: Config<Arc<KillDone>>) -> Reply<KillWaitOutcome> {
+    Reply(outcome_of(kill_done.wait().await))
 }
 
 // Task
 
-/// Drop guard that owns the spawned session leader `Child` until it exits naturally and
-/// `PtyOutput::Exited` has been delivered. If dropped while armed (via `Kill`, member removal,
-/// plugin removal, or consumer disappearance), ends the entire session and reaps the child off
-/// the reactor so `Drop` never blocks and leaves neither zombie nor orphan.
+/// Drop guard that owns the spawned session leader `Child` and the sole strong reference to the
+/// PTY controller fd once `reader`/`io_loop` finish.
+///
+/// Checking whether the leader exited on its own (`try_wait`) ALWAYS happens synchronously while
+/// `controller` is still open, so closing the controller fd (which sends `SIGHUP` to the session
+/// leader) can never turn a live leader into a false unassisted exit.
 struct PtySessionGuard {
     child: Option<std::process::Child>,
+    controller: Option<Arc<Async<File>>>,
+    name: String,
     sid: u32,
     leader_start_time: Option<u64>,
     grace: Duration,
@@ -1088,7 +1246,6 @@ struct PtySessionGuard {
     /// It counts as not started: its session is ended even if it has exited.
     refused: bool,
     owed: Option<Owed>,
-    ctrl: Arc<PtyControl>,
 }
 
 /// What a register is still to be told of a child it knows.
@@ -1100,21 +1257,86 @@ impl Owed {
     }
 }
 
+fn finish_session(
+    mut child: Option<std::process::Child>,
+    sid: u32,
+    leader_start_time: Option<u64>,
+    grace: Duration,
+    already_exited: bool,
+    owed: Option<Owed>,
+    name: &str,
+) -> EndSessionReport {
+    let report = if already_exited {
+        EndSessionReport::default()
+    } else {
+        end_session(sid, leader_start_time, grace)
+    };
+    if !report.still_alive.is_empty() {
+        funga_stroma::log(&format!(
+            "pty {name}: session cleanup left pids alive: {:?}",
+            report.still_alive
+        ));
+    }
+    if let Some(mut c) = child.take().filter(|_| !already_exited) {
+        if report.still_alive.contains(&sid) {
+            let _ = c.try_wait();
+        } else {
+            let _ = c.wait();
+        }
+    }
+    if let Some(owed) = owed {
+        owed.ended(&report.still_alive);
+    }
+    report
+}
+
+struct EndParts {
+    child: Option<std::process::Child>,
+    sid: u32,
+    leader_start_time: Option<u64>,
+    grace: Duration,
+    already_exited: bool,
+    owed: Option<Owed>,
+    name: String,
+}
+
+impl EndParts {
+    fn finish(self) -> EndSessionReport {
+        finish_session(
+            self.child,
+            self.sid,
+            self.leader_start_time,
+            self.grace,
+            self.already_exited,
+            self.owed,
+            &self.name,
+        )
+    }
+}
+
 impl PtySessionGuard {
-    fn new(child: std::process::Child, grace: Duration, ctrl: Arc<PtyControl>) -> Self {
+    fn new(child: std::process::Child, name: String, grace: Duration) -> Self {
         let sid = child.id();
         let leader_start_time = read_process_identity(sid).and_then(|id| id.start_time_ticks);
-        ctrl.mark_session_armed();
         Self {
             child: Some(child),
+            controller: None,
+            name,
             sid,
             leader_start_time,
             grace,
             armed: true,
             refused: false,
             owed: None,
-            ctrl,
         }
+    }
+
+    fn set_controller(&mut self, controller: Arc<Async<File>>) {
+        self.controller = Some(controller);
+    }
+
+    fn controller_clone(&self) -> Option<Arc<Async<File>>> {
+        self.controller.clone()
     }
 
     fn try_reap(&mut self) -> io::Result<Option<Exit>> {
@@ -1137,12 +1359,57 @@ impl PtySessionGuard {
             owed.ended(&[]);
         }
     }
+
+    /// Extract the owned child/controller parts for cleanup, deciding unassisted exit synchronously
+    /// while `self.controller` is still open before closing the controller fd.
+    fn take_end_parts(&mut self) -> Option<EndParts> {
+        if !self.armed {
+            self.controller = None;
+            return None;
+        }
+        self.armed = false;
+        let already_exited = !self.refused && self.child.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
+        self.controller = None;
+        Some(EndParts {
+            child: self.child.take(),
+            sid: self.sid,
+            leader_start_time: self.leader_start_time,
+            grace: self.grace,
+            already_exited,
+            owed: self.owed.take(),
+            name: self.name.clone(),
+        })
+    }
+
+    /// End the session on the blocking pool and return its report.
+    ///
+    /// The blocking task is detached so cancelling `end_now` (for example on plugin or runtime
+    /// removal) can never drop the child unreaped or leave its session running.
+    async fn end_now(&mut self) -> EndSessionReport {
+        let Some(parts) = self.take_end_parts() else {
+            if let Some(mut child) = self.child.take() {
+                let (tx, rx) = async_channel::bounded(1);
+                blocking::unblock(move || {
+                    let _ = child.wait();
+                    let _ = tx.try_send(());
+                })
+                .detach();
+                let _ = rx.recv().await;
+            }
+            return EndSessionReport::default();
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        blocking::unblock(move || {
+            let _ = tx.try_send(parts.finish());
+        })
+        .detach();
+        rx.recv().await.unwrap_or_default()
+    }
 }
 
 impl Drop for PtySessionGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            self.ctrl.finish_kill_report(EndSessionReport::default());
+        let Some(parts) = self.take_end_parts() else {
             if let Some(mut child) = self.child.take() {
                 blocking::unblock(move || {
                     let _ = child.wait();
@@ -1150,130 +1417,198 @@ impl Drop for PtySessionGuard {
                 .detach();
             }
             return;
-        }
-        let sid = self.sid;
-        let leader_start_time = self.leader_start_time;
-        let grace = self.grace;
-        let (mut child, refused) = (self.child.take(), self.refused);
-        let (ctrl, owed) = (self.ctrl.clone(), self.owed.take());
+        };
         blocking::unblock(move || {
-            // Its exit was seen already, or is now, before the first signal: it ended by itself (see `Register::ended`).
-            let exited = !refused && child.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
-            let report = if exited {
-                EndSessionReport::default()
-            } else {
-                end_session(sid, leader_start_time, grace)
-            };
-            if let Some(mut c) = child.filter(|_| !exited) {
-                if report.still_alive.contains(&sid) {
-                    let _ = c.try_wait();
-                } else {
-                    let _ = c.wait();
-                }
-            }
-            if let Some(owed) = owed {
-                owed.ended(&report.still_alive);
-            }
-            ctrl.finish_kill_report(report);
+            let _ = parts.finish();
         })
         .detach();
     }
 }
 
-/// Ensures `ctrl.close()` and `finish_kill_if_unarmed()` run whenever `supervise` exits or is
-/// dropped — including if the task is cancelled before its first poll.
-struct RunDropGuard(Arc<PtyControl>);
-impl Drop for RunDropGuard {
-    fn drop(&mut self) {
-        self.0.close();
-        self.0.finish_kill_if_unarmed();
+/// Keep the run alive until all waiters admitted before the registry
+/// recorded its end have received the actual report, even on a natural exit.
+struct RunDropGuard {
+    run_id: u64,
+    kill_done: Arc<KillDone>,
+    run_notice: To<RunNotice>,
+    run_wait_kill: To<RunWaitKill>,
+    fallback: Option<Post<RunNotice>>,
+}
+
+impl RunDropGuard {
+    async fn finish(mut self, kind: EndKind, still_alive: Vec<u32>) {
+        let run_id = self.run_id;
+        let ended = RunNotice::Ended {
+            run_id,
+            kind,
+            still_alive: still_alive.clone(),
+        };
+        let recorded = confirm(self.run_notice, ended).await;
+        self.kill_done.complete(still_alive);
+        if let Err(err) = recorded {
+            funga_stroma::log(&format!("pty run {run_id}: completion failed ({err})"));
+            return;
+        }
+        // This request queues behind the selected waiters. A full queue must drain.
+        if let Err(err) = confirm(self.run_wait_kill, RunWaitKill).await {
+            funga_stroma::log(&format!("pty run {run_id}: waiter drain failed ({err})"));
+            return;
+        }
+        if confirm(self.run_notice, RunNotice::RemoveRun { run_id }).await.is_ok() {
+            self.fallback = None;
+        }
     }
 }
 
-/// Supervise one PTY run: open the PTY, spawn the child in its own session, pump input and
-/// output concurrently, enforce the post-exit drain rule, deliver `Exited`, and notify the
-/// registry.
+impl Drop for RunDropGuard {
+    fn drop(&mut self) {
+        if let Some(post) = self.fallback.take() {
+            self.kill_done.complete(Vec::new());
+            if let Err(err) = post.send(RunNotice::Abandoned { run_id: self.run_id }) {
+                funga_stroma::log(&format!("pty run {}: cleanup post failed ({err})", self.run_id));
+            }
+        }
+    }
+}
+
+struct IoChannels {
+    write_rx: Receiver<Vec<u8>>,
+    written: Arc<AtomicUsize>,
+    resize_rx: Receiver<PtySize>,
+    kill_rx: Receiver<()>,
+}
+
+/// Size the controller read buffer to fit inside both [`MAX_OUTPUT_CHUNK`] and the receiver's
+/// `PtyEvent` queue byte limit so a tight receiver queue never hits `CallError::TooLarge`.
+fn pty_chunk_cap(deliver: To<PtyEvent>, name: &str) -> usize {
+    let Some(per_msg) = receiver_per_message_limit(deliver) else {
+        return MAX_OUTPUT_CHUNK;
+    };
+    let overhead = PtyEvent {
+        name: name.to_owned(),
+        seq: u64::MAX,
+        what: PtyOutput::Output(Vec::new()),
+    }
+    .encoded_len()
+    .unwrap_or(64)
+    .saturating_add(16);
+    per_msg.saturating_sub(overhead).clamp(1, MAX_OUTPUT_CHUNK)
+}
+
+async fn deliver_pty_spawn_failed(deliver: To<PtyEvent>, name: &str, seq: u64, why: String, kill: &Receiver<()>) {
+    let ev = match receiver_per_message_limit(deliver) {
+        Some(budget) => fit_pty_spawn_failed(name, seq, &why, budget).unwrap_or_else(|| PtyEvent {
+            name: name.to_owned(),
+            seq,
+            what: PtyOutput::SpawnFailed(String::new()),
+        }),
+        None => PtyEvent {
+            name: name.to_owned(),
+            seq,
+            what: PtyOutput::SpawnFailed(why),
+        },
+    };
+    if let Err(err) = or(deliver.send(ev), async {
+        let _ = kill.recv().await;
+        Ok(())
+    })
+    .await
+    {
+        funga_stroma::log(&format!("pty {name}: SpawnFailed delivery failed: {err}"));
+    }
+}
+
+fn drain_latest_resize(resize_rx: &Receiver<PtySize>) -> Option<PtySize> {
+    let mut latest = None;
+    while let Ok(sz) = resize_rx.try_recv() {
+        latest = Some(sz);
+    }
+    latest
+}
+
+enum RunOutcome {
+    NaturalExit(Exit),
+    DeliveryFailed,
+    Killed,
+}
+
 async fn supervise(
     run_guard: RunDropGuard,
-    wake_rx: async_channel::Receiver<()>,
+    name: String,
+    spec: PtySpec,
+    io: IoChannels,
     deliver: To<PtyEvent>,
-    ended: To<Ended>,
     cfg: TaskConfig,
 ) {
-    let ctrl = run_guard.0.clone();
-    let _close_guard = run_guard;
-    if ctrl.is_closed() {
+    let mut seq = 0u64;
+    let close_io = || {
+        io.write_rx.close();
+        io.resize_rx.close();
+    };
+    if io.kill_rx.is_closed() {
+        close_io();
+        run_guard.finish(EndKind::Killed, Vec::new()).await;
         return;
     }
 
-    let name = ctrl.name.clone();
-    let run_id = ctrl.run_id;
-    let mut seq = 0u64;
-
-    let initial_size = ctrl.desired_size();
-    let spawned = match spawn_pty_child(&ctrl.spec, initial_size) {
+    let initial_size = drain_latest_resize(&io.resize_rx).unwrap_or(spec.size);
+    let spawned = match spawn_pty_child(&spec, initial_size) {
         Ok(s) => s,
         Err(e) => {
-            let prog = ctrl.spec.argv.first().map_or("", String::as_str);
-            let why = format!("could not start {prog:?}: {e}");
+            close_io();
+            let prog = spec.argv.first().map_or("", String::as_str);
             seq = seq.saturating_add(1);
-            if deliver
-                .send(PtyEvent {
-                    name: name.clone(),
-                    seq,
-                    what: PtyOutput::SpawnFailed(why),
-                })
-                .await
-                .is_ok()
-            {
-                let _ = ended
-                    .send(Ended {
-                        name,
-                        run_id,
-                        exit: None,
-                    })
-                    .await;
-            }
+            deliver_pty_spawn_failed(
+                deliver,
+                &name,
+                seq,
+                format!("could not start {prog:?}: {e}"),
+                &io.kill_rx,
+            )
+            .await;
+            run_guard.finish(EndKind::SpawnFailed, Vec::new()).await;
             return;
         }
     };
 
     // Guard is armed before any `.await` so cancellation at any point kills the whole session
-    // and reaps the child. Declared before `controller` so `controller` drops first on exit.
-    let mut session_guard = PtySessionGuard::new(spawned.child, cfg.kill_grace, ctrl.clone());
+    // and reaps the child.
+    let mut session_guard = PtySessionGuard::new(spawned.child, name.clone(), cfg.kill_grace);
     let pid = session_guard.sid;
     let exit_waiter = ChildExitWaiter::new(pid);
-
-    if ctrl.is_closed() {
-        return;
-    }
 
     let controller = match Async::new(spawned.controller_file) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            let why = format!("could not register pty controller fd: {e}");
+            close_io();
+            let report = session_guard.end_now().await;
             seq = seq.saturating_add(1);
-            let _ = deliver
-                .send(PtyEvent {
-                    name: name.clone(),
-                    seq,
-                    what: PtyOutput::SpawnFailed(why),
-                })
-                .await;
-            let _ = ended
-                .send(Ended {
-                    name,
-                    run_id,
-                    exit: None,
-                })
-                .await;
+            deliver_pty_spawn_failed(
+                deliver,
+                &name,
+                seq,
+                format!("could not register pty controller fd: {e}"),
+                &io.kill_rx,
+            )
+            .await;
+            let still_alive = report.still_alive;
+            run_guard.finish(EndKind::SpawnFailed, still_alive).await;
             return;
         }
     };
+    session_guard.set_controller(controller);
 
-    let latest_size = ctrl.attach_controller(Arc::downgrade(&controller));
-    if latest_size != initial_size {
-        let _ = apply_winsize(&controller, latest_size);
+    if io.kill_rx.is_closed() {
+        close_io();
+        let report = session_guard.end_now().await;
+        run_guard.finish(EndKind::Killed, report.still_alive).await;
+        return;
+    }
+
+    if let Some(latest) = drain_latest_resize(&io.resize_rx)
+        && let Some(ctrl_ref) = session_guard.controller_clone()
+    {
+        apply_resize_logged(&ctrl_ref, latest, &name);
     }
 
     if let Some(register) = &cfg.register {
@@ -1282,187 +1617,233 @@ async fn supervise(
             pid,
             start: session_guard.leader_start_time,
         };
-        // From here on its end is owed, whatever becomes of this task.
         session_guard.owed = Some(Owed(register.clone(), begun.clone()));
         let limit = async {
             async_io::Timer::after(REGISTER_LIMIT).await;
             Err(format!("no answer within {} s", REGISTER_LIMIT.as_secs()))
         };
-        if let Err(why) = or(register.begun(&begun), limit).await {
-            // First its end and then the news, or whoever waits for nothing to be left would be told too soon.
-            // All of its session, also if it has exited: nobody will hear that it was ever there.
-            session_guard.refused = true;
-            drop(session_guard);
-            if let Err(done) = ctrl.subscribe_kill_report() {
-                let _ = done.recv().await;
+        match or(
+            async {
+                Some(
+                    or(
+                        async {
+                            std::panic::AssertUnwindSafe(async { register.begun(&begun).await })
+                                .catch_unwind()
+                                .await
+                                .unwrap_or_else(|_| Err("pty registration failed".into()))
+                        },
+                        limit,
+                    )
+                    .await,
+                )
+            },
+            async {
+                let _ = io.kill_rx.recv().await;
+                None
+            },
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(why)) => {
+                close_io();
+                session_guard.refused = true;
+                let report = session_guard.end_now().await;
+                seq = seq.saturating_add(1);
+                deliver_pty_spawn_failed(deliver, &name, seq, why, &io.kill_rx).await;
+                let still_alive = report.still_alive;
+                run_guard.finish(EndKind::SpawnFailed, still_alive).await;
+                return;
             }
-            seq = seq.saturating_add(1);
-            let _ = deliver
-                .send(PtyEvent {
-                    name: name.clone(),
-                    seq,
-                    what: PtyOutput::SpawnFailed(why),
-                })
-                .await;
-            let _ = ended
-                .send(Ended {
-                    name,
-                    run_id,
-                    exit: None,
-                })
-                .await;
-            return;
+            None => {
+                close_io();
+                let report = session_guard.end_now().await;
+                run_guard.finish(EndKind::Killed, report.still_alive).await;
+                return;
+            }
         }
     }
 
     seq = seq.saturating_add(1);
-    if deliver
-        .send(PtyEvent {
-            name: name.clone(),
-            seq,
-            what: PtyOutput::Started { pid },
-        })
-        .await
-        .is_err()
+    let started_ev = PtyEvent {
+        name: name.clone(),
+        seq,
+        what: PtyOutput::Started { pid },
+    };
+    match or(async { Some(deliver.send(started_ev).await) }, async {
+        let _ = io.kill_rx.recv().await;
+        None
+    })
+    .await
     {
-        return;
+        Some(Ok(())) => {}
+        Some(Err(err)) => {
+            funga_stroma::log(&format!("pty {name}: Started delivery failed (ending session): {err}"));
+            close_io();
+            let report = session_guard.end_now().await;
+            let still_alive = report.still_alive;
+            run_guard.finish(EndKind::Killed, still_alive).await;
+            return;
+        }
+        None => {
+            close_io();
+            let report = session_guard.end_now().await;
+            run_guard.finish(EndKind::Killed, report.still_alive).await;
+            return;
+        }
     }
 
-    let reader_controller = controller.clone();
-    let writer_controller = controller.clone();
-    let writer_ctrl = ctrl.clone();
+    // Scope `reader_controller` and `io_controller` so both clones drop before
+    // `session_guard.end_now()`, leaving `session_guard` as the sole strong reference to the fd.
+    let outcome = {
+        let Some(reader_controller) = session_guard.controller_clone() else {
+            return;
+        };
+        let Some(io_controller) = session_guard.controller_clone() else {
+            return;
+        };
+        let chunk_cap = pty_chunk_cap(deliver, &name);
 
-    let reader_and_exit = async {
-        let mut buf = vec![0u8; MAX_OUTPUT_CHUNK];
-        let mut known_exit: Option<Exit> = None;
-        let mut pacer = OutputPacer::new(cfg.paced_output);
+        let reader_and_exit = async {
+            let mut buf = vec![0u8; chunk_cap];
+            let mut known_exit: Option<Exit> = None;
+            let mut pacer = OutputPacer::new(cfg.paced_output);
 
-        // Phase 1: child is running. Read chunks (polled first so buffered bytes always drain
-        // before observing exit) while concurrently watching for leader exit.
-        loop {
-            let outcome = or(
-                async { ReadOrExit::Read(read_pty_once(&reader_controller, &mut buf).await) },
-                async { ReadOrExit::Exited(wait_child_exit(&mut session_guard, &exit_waiter).await) },
-            )
-            .await;
+            loop {
+                let outcome = or(
+                    async { ReadOrExit::Read(read_pty_once(&reader_controller, &mut buf).await) },
+                    async { ReadOrExit::Exited(wait_child_exit(&mut session_guard, &exit_waiter).await) },
+                )
+                .await;
 
-            match outcome {
-                ReadOrExit::Read(Ok(0)) => break,
-                ReadOrExit::Read(Ok(n)) => {
-                    let chunk = buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default();
-                    seq = seq.saturating_add(1);
-                    if !pacer
-                        .deliver(
-                            deliver,
-                            PtyEvent {
-                                name: name.clone(),
-                                seq,
-                                what: PtyOutput::Output(chunk),
+                match outcome {
+                    ReadOrExit::Read(Ok(0)) => break,
+                    ReadOrExit::Read(Ok(n)) => {
+                        let chunk = buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default();
+                        seq = seq.saturating_add(1);
+                        if !pacer
+                            .deliver(
+                                deliver,
+                                PtyEvent {
+                                    name: name.clone(),
+                                    seq,
+                                    what: PtyOutput::Output(chunk),
+                                },
+                                n,
+                                &name,
+                            )
+                            .await
+                        {
+                            return RunOutcome::DeliveryFailed;
+                        }
+                    }
+                    ReadOrExit::Read(Err(e)) => {
+                        if !is_pty_eof(&e) {
+                            funga_stroma::log(&format!("pty {name}: controller read error: {e}"));
+                        }
+                        break;
+                    }
+                    ReadOrExit::Exited(exit) => {
+                        known_exit = Some(exit);
+                        break;
+                    }
+                }
+            }
+
+            let exit = match known_exit {
+                None => wait_child_exit(&mut session_guard, &exit_waiter).await,
+                Some(exit) => {
+                    let mut drained_after_exit = 0usize;
+                    while drained_after_exit < cfg.max_post_exit_drain_bytes {
+                        let step = or(
+                            async { Some(read_pty_once(&reader_controller, &mut buf).await) },
+                            async {
+                                async_io::Timer::after(cfg.exit_drain_idle).await;
+                                None
                             },
-                            n,
-                            &name,
                         )
-                        .await
-                    {
-                        return;
+                        .await;
+                        match step {
+                            Some(Ok(0)) | None => break,
+                            Some(Ok(n)) => {
+                                let chunk = buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default();
+                                drained_after_exit = drained_after_exit.saturating_add(n);
+                                seq = seq.saturating_add(1);
+                                if !pacer
+                                    .deliver(
+                                        deliver,
+                                        PtyEvent {
+                                            name: name.clone(),
+                                            seq,
+                                            what: PtyOutput::Output(chunk),
+                                        },
+                                        n,
+                                        &name,
+                                    )
+                                    .await
+                                {
+                                    return RunOutcome::DeliveryFailed;
+                                }
+                            }
+                            Some(Err(e)) => {
+                                if !is_pty_eof(&e) {
+                                    funga_stroma::log(&format!("pty {name}: post-exit read error: {e}"));
+                                }
+                                break;
+                            }
+                        }
                     }
+                    exit
                 }
-                ReadOrExit::Read(Err(e)) => {
-                    if !is_pty_eof(&e) {
-                        funga_stroma::log(&format!("pty {name}: controller read error: {e}"));
-                    }
-                    break;
-                }
-                ReadOrExit::Exited(exit) => {
-                    known_exit = Some(exit);
-                    break;
-                }
-            }
-        }
+            };
 
-        // Phase 2: either the controller reached EOF before leader exit, or the leader exited
-        // while bytes (or an open slave fd held by a background job) may remain.
-        let exit = match known_exit {
-            None => wait_child_exit(&mut session_guard, &exit_waiter).await,
-            Some(exit) => {
-                let mut drained_after_exit = 0usize;
-                while drained_after_exit < cfg.max_post_exit_drain_bytes {
-                    let step = or(
-                        async { Some(read_pty_once(&reader_controller, &mut buf).await) },
-                        async {
-                            // Real OS timer so post-exit drain also finishes cleanly on the
-                            // stepped runtime when real background jobs hold the slave open.
-                            async_io::Timer::after(cfg.exit_drain_idle).await;
-                            None
-                        },
-                    )
-                    .await;
-                    match step {
-                        Some(Ok(0)) | None => break,
-                        Some(Ok(n)) => {
-                            let chunk = buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default();
-                            drained_after_exit = drained_after_exit.saturating_add(n);
-                            // Delivery waits outside the idle timer so a slow owner never
-                            // truncates pre-exit bytes.
-                            seq = seq.saturating_add(1);
-                            if !pacer
-                                .deliver(
-                                    deliver,
-                                    PtyEvent {
-                                        name: name.clone(),
-                                        seq,
-                                        what: PtyOutput::Output(chunk),
-                                    },
-                                    n,
-                                    &name,
-                                )
-                                .await
-                            {
-                                return;
-                            }
-                        }
-                        Some(Err(e)) => {
-                            if !is_pty_eof(&e) {
-                                funga_stroma::log(&format!("pty {name}: post-exit read error: {e}"));
-                            }
-                            break;
-                        }
-                    }
-                }
-                exit
-            }
+            RunOutcome::NaturalExit(exit)
         };
 
-        ctrl.close();
-        session_guard.disarm();
-        seq = seq.saturating_add(1);
-        if deliver
-            .send(PtyEvent {
+        let io_task = async {
+            io_loop(&io_controller, &io.write_rx, &io.written, &io.resize_rx, &name).await;
+            std::future::pending::<RunOutcome>().await
+        };
+
+        let wait_kill = async {
+            let _ = io.kill_rx.recv().await;
+            RunOutcome::Killed
+        };
+
+        or(reader_and_exit, or(io_task, wait_kill)).await
+    };
+
+    io.write_rx.close();
+    io.resize_rx.close();
+    match outcome {
+        RunOutcome::NaturalExit(exit) => {
+            session_guard.disarm();
+            seq = seq.saturating_add(1);
+            let terminal = PtyEvent {
                 name: name.clone(),
                 seq,
                 what: PtyOutput::Exited(exit),
+            };
+            if let Err(err) = or(deliver.send(terminal), async {
+                let _ = io.kill_rx.recv().await;
+                Ok(())
             })
             .await
-            .is_ok()
-        {
-            let _ = ended
-                .send(Ended {
-                    name: name.clone(),
-                    run_id,
-                    exit: Some(exit),
-                })
-                .await;
+            {
+                funga_stroma::log(&format!("pty {name}: Exited delivery failed: {err}"));
+            }
+            run_guard.finish(EndKind::Exited(exit), Vec::new()).await;
         }
-    };
-
-    let writer = async {
-        write_loop(&writer_controller, &writer_ctrl, &wake_rx).await;
-        // Stay pending until `reader_and_exit` completes so a write error never aborts output
-        // draining or `Exited` delivery.
-        std::future::pending::<()>().await;
-    };
-
-    or(reader_and_exit, writer).await;
+        RunOutcome::DeliveryFailed => {
+            let report = session_guard.end_now().await;
+            let still_alive = report.still_alive;
+            run_guard.finish(EndKind::Killed, still_alive).await;
+        }
+        RunOutcome::Killed => {
+            let report = session_guard.end_now().await;
+            run_guard.finish(EndKind::Killed, report.still_alive).await;
+        }
+    }
 }
 
 enum ReadOrExit {
@@ -1470,33 +1851,96 @@ enum ReadOrExit {
     Exited(Exit),
 }
 
+enum IoEvent {
+    Resize(Result<PtySize, async_channel::RecvError>),
+    Write(Result<Vec<u8>, async_channel::RecvError>),
+}
+
+enum WriteOrResize {
+    Wrote(io::Result<usize>),
+    Resize(Result<PtySize, async_channel::RecvError>),
+}
+
 async fn read_pty_once(controller: &Async<File>, buf: &mut [u8]) -> io::Result<usize> {
     controller.read_with(|mut f| f.read(buf)).await
 }
 
-async fn write_loop(controller: &Async<File>, ctrl: &PtyControl, wake_rx: &async_channel::Receiver<()>) {
-    loop {
-        let Some(chunk) = ctrl.pop_chunk() else {
-            if wake_rx.recv().await.is_err() {
-                return;
+fn apply_resize_logged(controller: &Async<File>, size: PtySize, name: &str) {
+    if let Err(e) = apply_winsize(controller, size) {
+        funga_stroma::log(&format!(
+            "pty {name}: failed to apply resize {}x{}: {e}",
+            size.rows, size.cols
+        ));
+    }
+}
+
+/// Pumps queued input writes and window resizes on one task.
+///
+/// Resizes are drained before every write chunk (so a `Resize` followed by a `Write` always runs
+/// `TIOCSWINSZ` first) and also raced against blocked writes (so a stalled reader never delays a
+/// resize).
+async fn io_loop(
+    controller: &Async<File>,
+    write_rx: &Receiver<Vec<u8>>,
+    written: &AtomicUsize,
+    resize_rx: &Receiver<PtySize>,
+    name: &str,
+) {
+    let mut write_open = true;
+    let mut resize_open = true;
+    while write_open || resize_open {
+        if let Some(sz) = drain_latest_resize(resize_rx) {
+            apply_resize_logged(controller, sz, name);
+        }
+        let next = match (write_open, resize_open) {
+            (true, true) => {
+                or(async { IoEvent::Resize(resize_rx.recv().await) }, async {
+                    IoEvent::Write(write_rx.recv().await)
+                })
+                .await
             }
-            continue;
+            (true, false) => IoEvent::Write(write_rx.recv().await),
+            (false, true) => IoEvent::Resize(resize_rx.recv().await),
+            (false, false) => break,
         };
-        let mut offset = 0usize;
-        while offset < chunk.len() {
-            let slice = chunk.get(offset..).unwrap_or(&[]);
-            match controller.write_with(|mut f| f.write(slice)).await {
-                Ok(0) => {
-                    ctrl.record_written(chunk.len().saturating_sub(offset));
-                    return;
+        match next {
+            IoEvent::Resize(Ok(sz)) => {
+                let latest = drain_latest_resize(resize_rx).unwrap_or(sz);
+                apply_resize_logged(controller, latest, name);
+            }
+            IoEvent::Resize(Err(_)) => resize_open = false,
+            IoEvent::Write(Err(_)) => write_open = false,
+            IoEvent::Write(Ok(chunk)) => {
+                if let Some(sz) = drain_latest_resize(resize_rx) {
+                    apply_resize_logged(controller, sz, name);
                 }
-                Ok(n) => {
-                    offset = offset.saturating_add(n);
-                    ctrl.record_written(n);
-                }
-                Err(_) => {
-                    ctrl.record_written(chunk.len().saturating_sub(offset));
-                    return;
+                let mut offset = 0usize;
+                while offset < chunk.len() {
+                    let slice = chunk.get(offset..).unwrap_or(&[]);
+                    let step = if resize_open {
+                        or(async { WriteOrResize::Resize(resize_rx.recv().await) }, async {
+                            WriteOrResize::Wrote(controller.write_with(|mut f| f.write(slice)).await)
+                        })
+                        .await
+                    } else {
+                        WriteOrResize::Wrote(controller.write_with(|mut f| f.write(slice)).await)
+                    };
+                    match step {
+                        WriteOrResize::Resize(Ok(sz)) => {
+                            let latest = drain_latest_resize(resize_rx).unwrap_or(sz);
+                            apply_resize_logged(controller, latest, name);
+                        }
+                        WriteOrResize::Resize(Err(_)) => resize_open = false,
+                        WriteOrResize::Wrote(Ok(0)) | WriteOrResize::Wrote(Err(_)) => {
+                            write_rx.close();
+                            write_open = false;
+                            break;
+                        }
+                        WriteOrResize::Wrote(Ok(n)) => {
+                            offset = offset.saturating_add(n);
+                            written.fetch_add(n, Ordering::Release);
+                        }
+                    }
                 }
             }
         }
@@ -1568,7 +2012,6 @@ async fn wait_child_exit(guard: &mut PtySessionGuard, waiter: &ChildExitWaiter) 
             match guard.try_reap() {
                 Ok(Some(exit)) => return exit,
                 Ok(None) => {
-                    // Guard against spurious readiness without busy-spinning.
                     async_io::Timer::after(Duration::from_millis(5)).await;
                     continue;
                 }
@@ -1614,12 +2057,8 @@ fn spawn_pty_child(spec: &PtySpec, initial_size: PtySize) -> io::Result<SpawnedP
     use std::process::{Command, Stdio};
 
     let ws = winsize_of(initial_size);
-    // On Linux, `rustix_openpty::openpty` opens both controller and user with atomic O_CLOEXEC
-    // (`openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)` + `ioctl_tiocgptpeer`). On macOS, `libc::openpty`
-    // lacks an atomic flag so `rustix_openpty` sets `FD_CLOEXEC` immediately after opening.
     let pty = rustix_openpty::openpty(None, Some(&ws)).map_err(io::Error::from)?;
 
-    // `OwnedFd::try_clone()` uses `fcntl(F_DUPFD_CLOEXEC, 0)`, keeping CLOEXEC atomic.
     let stdin_fd = pty.user.try_clone()?;
     let stdout_fd = pty.user.try_clone()?;
     let stderr_fd = pty.user;
@@ -1654,7 +2093,6 @@ fn spawn_pty_child(spec: &PtySpec, initial_size: PtySize) -> io::Result<SpawnedP
     configure_child_session(&mut cmd, true);
 
     let child = cmd.spawn()?;
-    // Explicitly drop `cmd` immediately so all three parent copies of the slave fd close now.
     drop(cmd);
 
     Ok(SpawnedPty {
@@ -1727,5 +2165,65 @@ fn exit_of(status: std::process::ExitStatus) -> Exit {
     Exit {
         code: status.code(),
         signal: status.signal(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use funga_stroma::Runtime;
+
+    /// No real process needs to survive a signal to exercise a nonempty report.
+    /// The first waiter is running, the second occupies the only mailbox place.
+    #[test]
+    fn a_full_waiter_queue_drains_the_selected_survivor_report_before_removal() {
+        struct Run(Arc<AtomicUsize>);
+        impl Plugin for Run {
+            type Face = RunDropGuard;
+            fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+                let kill_done = Arc::new(KillDone::new());
+                let run_wait_kill = s.message_with::<RunWaitKill>(1, Queue { places: 1, bytes: 1024 });
+                let run_notice = s.private_message::<RunNotice>(());
+                let delivered = self.0.clone();
+                s.actor(
+                    move |m: In<RunWaitKill>, done: Config<Arc<KillDone>>| {
+                        let delivered = delivered.clone();
+                        async move {
+                            let result = on_run_wait_kill(m, done).await;
+                            delivered.fetch_add(1, Ordering::SeqCst);
+                            result
+                        }
+                    },
+                    (run_wait_kill, kill_done.clone()),
+                );
+                s.actor(
+                    move |m: In<RunNotice>| {
+                        if matches!(*m, RunNotice::RemoveRun { .. }) {
+                            assert_eq!(self.0.load(Ordering::SeqCst), 3);
+                        }
+                    },
+                    run_notice,
+                );
+                Ok(RunDropGuard {
+                    run_id: 1,
+                    kill_done,
+                    run_wait_kill,
+                    run_notice,
+                    fallback: None,
+                })
+            }
+        }
+        let rt = Runtime::stepped(2);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let (_, guard) = rt.add(Run(delivered.clone()), ()).unwrap();
+        let first = guard.run_wait_kill.ask(RunWaitKill);
+        rt.run_until_settled(1000);
+        let second = guard.run_wait_kill.ask(RunWaitKill);
+        assert!(!guard.run_wait_kill.has_room());
+        rt.block_on(guard.finish(EndKind::Killed, vec![11, 12])).unwrap();
+        assert_eq!(delivered.load(Ordering::SeqCst), 3);
+        for waiter in [first, second] {
+            assert_eq!(rt.block_on(waiter).unwrap(), Ok(KillWaitOutcome::Left(vec![11, 12])));
+        }
     }
 }
