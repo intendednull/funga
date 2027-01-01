@@ -437,7 +437,7 @@ impl WindowApp {
             }
             return;
         }
-        if pastes_from(&kind).is_some()
+        if let Some(which) = pastes_from(&kind)
             && self.clipboard.is_some()
             && let Some(proxy) = self.bridge.proxy.lock().clone()
         {
@@ -451,7 +451,7 @@ impl WindowApp {
                 missed_copies: 0,
                 pending: None,
             });
-            self.input.after_inputs(move |ok| {
+            self.input.after_inputs(which, move |ok| {
                 drop(proxy.send_event(MycenaWindowEvent::ReadClipboard(number, ok)));
             });
             return;

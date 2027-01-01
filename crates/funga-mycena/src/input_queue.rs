@@ -191,10 +191,14 @@ pub(crate) fn copies_text(kind: &InputEventKind) -> bool {
         if modifiers & (MOD_CTRL | MOD_META) != 0 && matches!(key.as_str(), "C" | "c" | "X" | "x"))
 }
 
+// None means the input task stopped. Otherwise the result belongs to
+// the most recent copy or cut, independently of primary selection reads.
+type AfterInputs = Box<dyn FnOnce(Option<bool>) + Send>;
+
 struct InboxState {
     queue: InputQueue,
     copy_refused: bool,
-    after_inputs: Option<Box<dyn FnOnce(bool) + Send>>,
+    after_inputs: Option<AfterInputs>,
     sender_closed: bool,
     receiver_closed: bool,
     /// Wakes the forwarder task while idle waiting for the next pushed event.
@@ -312,7 +316,7 @@ impl InputInbox {
     /// The window holds later input until this request resolves or expires.
     /// A new request supersedes an expired one still behind stalled input.
     #[cfg(feature = "window")]
-    pub(crate) fn after_inputs(&self, ready: impl FnOnce(bool) + Send + 'static) {
+    pub(crate) fn after_inputs(&self, which: crate::clipboard::Which, ready: impl FnOnce(bool) + Send + 'static) {
         if self.target_gone() {
             ready(false);
             return;
@@ -324,8 +328,10 @@ impl InputInbox {
                 ready(false);
                 return;
             }
-            let refused = std::mem::take(&mut state.copy_refused);
-            state.after_inputs = Some(Box::new(move |ok| ready(ok && !refused)));
+            let refused = state.copy_refused;
+            state.after_inputs = Some(Box::new(move |result| {
+                ready(result.is_some_and(|ok| which == crate::clipboard::Which::Selected || (ok && !refused)));
+            }));
             state.next_waker.take()
         };
         if let Some(waker) = wake {
@@ -378,14 +384,14 @@ impl InboxInner {
             wake.wake();
         }
         if let Some(ready) = pending {
-            ready(false);
+            ready(None);
         }
     }
 }
 
 enum Next {
     Input(InputEvent),
-    AfterInputs(Box<dyn FnOnce(bool) + Send>),
+    AfterInputs(AfterInputs),
 }
 
 fn forward_loop(inner: Arc<InboxInner>, to: To<InputEvent>) -> impl Future<Output = ()> {
@@ -398,8 +404,7 @@ fn forward_loop(inner: Arc<InboxInner>, to: To<InputEvent>) -> impl Future<Outpu
         while let Some(item) = next_event(&inner).await {
             let event = match item {
                 Next::AfterInputs(ready) => {
-                    ready(acknowledged);
-                    acknowledged = true;
+                    ready(Some(acknowledged));
                     continue;
                 }
                 Next::Input(event) => event,
@@ -692,7 +697,7 @@ mod tests {
         ctrl.wait_in_gate();
         let (tx, rx) = std::sync::mpsc::channel();
         let signal = ctrl.clone();
-        inbox.after_inputs(move |ok| {
+        inbox.after_inputs(crate::clipboard::Which::Copied, move |ok| {
             let in_gate = signal.shared.0.lock().unwrap().in_gate;
             tx.send((ok, in_gate)).unwrap();
         });
@@ -714,7 +719,7 @@ mod tests {
     #[cfg(feature = "window")]
     fn paste_allowed(rt: &Runtime, inbox: &InputInbox) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
-        inbox.after_inputs(move |ok| tx.send(ok).unwrap());
+        inbox.after_inputs(crate::clipboard::Which::Copied, move |ok| tx.send(ok).unwrap());
         rt.run_until_settled(2000);
         rx.try_recv().unwrap()
     }
@@ -742,7 +747,15 @@ mod tests {
         );
         assert!(inbox.push(make_ev(1, key("k"))));
         assert!(!inbox.push(make_ev(2, copy_key())));
-        assert!(!paste_allowed(&rt, &inbox));
+        let (tx, rx) = std::sync::mpsc::channel();
+        inbox.after_inputs(crate::clipboard::Which::Selected, move |ok| tx.send(ok).unwrap());
+        rt.run_until_settled(2000);
+        assert!(rx.try_recv().unwrap(), "the primary selection remains independent");
+        assert!(
+            !paste_allowed(&rt, &inbox),
+            "the primary selection cannot consume a copy refusal"
+        );
+        assert!(!paste_allowed(&rt, &inbox), "key repeat must not bypass a refused copy");
         assert!(inbox.push(make_ev(3, copy_key())));
         assert!(paste_allowed(&rt, &inbox));
     }
@@ -830,7 +843,7 @@ mod tests {
             to.try_send(make_ev(2, text("rival"))).unwrap();
             assert!(inbox.push(make_ev(3, copy_key())));
             let (tx, rx) = std::sync::mpsc::channel();
-            inbox.after_inputs(move |ok| {
+            inbox.after_inputs(crate::clipboard::Which::Copied, move |ok| {
                 let _ = tx.send(ok);
             });
             let early = rx.recv_timeout(Duration::from_millis(200));
