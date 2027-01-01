@@ -191,6 +191,28 @@ pub(crate) fn copies_text(kind: &InputEventKind) -> bool {
         if modifiers & (MOD_CTRL | MOD_META) != 0 && matches!(key.as_str(), "C" | "c" | "X" | "x"))
 }
 
+pub(crate) fn paste_shortcut(key: &str, modifiers: u8) -> bool {
+    use crate::host::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
+    let command = modifiers & (MOD_CTRL | MOD_META) != 0;
+    modifiers & MOD_ALT == 0
+        && ((command && key.eq_ignore_ascii_case("v")) || (!command && modifiers & MOD_SHIFT != 0 && key == "Insert"))
+}
+
+// A host-only window sends an ordinary KeyDown. Preserve key capture
+// without falling back to the previous clipboard after a refused copy.
+fn skip_host_paste(event: &mut InputEvent) {
+    if let InputEventKind::KeyDown { key, modifiers, repeat } = &mut event.kind
+        && paste_shortcut(key, *modifiers)
+    {
+        event.kind = InputEventKind::PasteKey {
+            key: std::mem::take(key),
+            modifiers: *modifiers,
+            repeat: *repeat,
+            text: String::new(),
+        };
+    }
+}
+
 // None means the input task stopped. Otherwise the result belongs to
 // the most recent copy or cut, independently of primary selection reads.
 type AfterInputs = Box<dyn FnOnce(Option<bool>) + Send>;
@@ -267,7 +289,7 @@ impl InputInbox {
     }
 
     /// Enqueue `event` without blocking. Returns `false` if the inbox is closed or at capacity.
-    pub fn push(&self, event: InputEvent) -> bool {
+    pub fn push(&self, mut event: InputEvent) -> bool {
         if self.target_gone() {
             return false;
         }
@@ -275,6 +297,9 @@ impl InputInbox {
             let mut st = self.inner.state.lock();
             if st.sender_closed || st.receiver_closed {
                 return false;
+            }
+            if st.copy_refused {
+                skip_host_paste(&mut event);
             }
             let copy = copies_text(&event.kind);
             let accepted = st.queue.push(event);
@@ -402,13 +427,16 @@ fn forward_loop(inner: Arc<InboxInner>, to: To<InputEvent>) -> impl Future<Outpu
         let mut acknowledged = true;
         let mut failures = 0u64;
         while let Some(item) = next_event(&inner).await {
-            let event = match item {
+            let mut event = match item {
                 Next::AfterInputs(ready) => {
                     ready(Some(acknowledged));
                     continue;
                 }
                 Next::Input(event) => event,
             };
+            if !acknowledged {
+                skip_host_paste(&mut event);
+            }
             let copy = copies_text(&event.kind);
             let delivery = async { to.start_ask(event).await?.await };
             let result = send_until_sender_closed(&inner, delivery).await;
@@ -722,6 +750,62 @@ mod tests {
         inbox.after_inputs(crate::clipboard::Which::Copied, move |ok| tx.send(ok).unwrap());
         rt.run_until_settled(2000);
         rx.try_recv().unwrap()
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn host_only_paste_cannot_reuse_text_after_a_refused_copy() {
+        use crate::host::{MOD_CTRL, MycenaConfig, MycenaHost};
+        let rt = Runtime::stepped(81);
+        let ctrl = GateControl::new(false);
+        let (_, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue { places: 1, bytes: 256 },
+                    ctrl: ctrl.clone(),
+                },
+                "sink",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime_with_bounds(
+            to,
+            &rt,
+            QueueBounds {
+                max_inputs: 1,
+                max_bytes: 1024,
+            },
+        );
+        assert!(inbox.push(make_ev(1, InputEventKind::Clipboard { text: "old".into() })));
+        assert!(!inbox.push(make_ev(2, copy_key())));
+        rt.run_until_settled(2000);
+        for repeat in [false, true] {
+            assert!(inbox.push(make_ev(
+                3,
+                InputEventKind::KeyDown {
+                    key: "v".into(),
+                    modifiers: MOD_CTRL,
+                    repeat
+                }
+            )));
+            rt.run_until_settled(2000);
+        }
+        let mut host = MycenaHost::new(MycenaConfig::headless(320.0, 120.0));
+        host.set_root_view(crate::view::text_input("field", ""));
+        host.set_focus(Some("field".into()));
+        for kind in ctrl.wait_for_count(3) {
+            host.handle_input(make_ev(0, kind));
+        }
+        assert_eq!(host.input_value("field"), Some(""));
+        assert!(inbox.push(make_ev(4, copy_key())));
+        rt.run_until_settled(2000);
+        let paste = InputEventKind::KeyDown {
+            key: "v".into(),
+            modifiers: MOD_CTRL,
+            repeat: false,
+        };
+        assert!(inbox.push(make_ev(5, paste.clone())));
+        rt.run_until_settled(2000);
+        assert_eq!(ctrl.wait_for_count(5).last(), Some(&paste));
     }
 
     #[cfg(feature = "window")]
