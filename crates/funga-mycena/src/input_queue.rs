@@ -930,13 +930,24 @@ mod tests {
             inbox.after_inputs(crate::clipboard::Which::Copied, move |ok| {
                 let _ = tx.send(ok);
             });
-            let early = rx.recv_timeout(Duration::from_millis(200));
-            ctrl.release();
             if park {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rt.decline_counts().declined == 0 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let parked = rt.decline_counts().declined > 0;
+                let early = rx.try_recv();
+                ctrl.release();
+                assert!(parked);
                 assert!(early.is_err());
                 assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
             } else {
+                let early = rx.recv_timeout(Duration::from_secs(2));
+                ctrl.release();
                 assert_eq!(early, Ok(false));
+                // Releasing the gate does not free the rival's mailbox place.
+                // Test recovery only after the receiver has consumed that event.
+                assert_eq!(ctrl.wait_for_count(1), [text("rival")]);
             }
             assert!(inbox.push(make_ev(4, key("z"))));
             let expected = if park {
