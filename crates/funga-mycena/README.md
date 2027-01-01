@@ -193,7 +193,10 @@ clipboard read after a host copy shortcut. It cannot wait for later actions in
 other components. Rebuild both ends for `mycena/InputEvent@2`. A window sends
 `InputEventKind::PasteKey` with the original key, modifiers, repeat flag and
 text. Captured shortcuts go to `TakeKeys` without updating the clipboard.
-Other front ends can still send `Paste` directly.
+Other front ends can still send `Paste` directly. If the inbox refuses a copy
+or cut, keyboard paste skips the old text until another copy or cut is
+delivered successfully. Middle-click still reads the independent X11 primary
+selection.
 
 `InputInbox::push` returns false on refusal or closure. Check `is_closed()`
 and `refused()` to distinguish them. The inbox and the separate queue holding
