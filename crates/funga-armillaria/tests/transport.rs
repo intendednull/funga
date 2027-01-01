@@ -1737,19 +1737,44 @@ fn transport_and_client_buffered_bytes_track_live_queue_drain_and_close() {
     );
     assert_eq!(facts(&srv_face).closed_high_water, 0);
 
-    // Draining on the peer drops buffered_bytes back to Some(0).
-    let (mut peer, received) = run(&rt, async move {
-        let mut received = 0usize;
-        for _ in 0..frame_count {
-            if let Some(Message::Binary(b)) = next_data(&mut peer).await {
-                received += b.len();
-            }
+    // Each frame is larger than the pipe, so reading just the first
+    // cannot also finish the second. Check the inclusive boundary and
+    // a stricter waiter on the same live connection.
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
         }
-        (peer, received)
-    });
-    let _ = rt.run_until_settled(200_000);
-    assert_eq!(received, frame_count * frame_bytes);
+    }
+    let threshold = (frame_count - 1) * frame_bytes;
+    let reached = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(reached.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut at = std::pin::pin!(srv_buffers.drained_to(srv_conn, threshold));
+    let mut below = std::pin::pin!(srv_buffers.drained_to(srv_conn, threshold - 1));
+    let mut other = Context::from_waker(Waker::noop());
+    assert_eq!(at.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(below.as_mut().poll(&mut other), Poll::Pending);
+
+    for frame in 0..frame_count {
+        peer = run(&rt, async move {
+            let Some(Message::Binary(bytes)) = next_data(&mut peer).await else {
+                panic!("expected binary frame {frame}");
+            };
+            assert_eq!(bytes.len(), frame_bytes);
+            peer
+        });
+        rt.run_until_settled(200_000);
+        if frame == 0 {
+            assert_eq!(srv_buffers.buffered_bytes(srv_conn), Some(threshold));
+            assert!(reached.0.load(Ordering::SeqCst), "live drain did not wake");
+            assert_eq!(at.as_mut().poll(&mut cx), Poll::Ready(true));
+            assert_eq!(below.as_mut().poll(&mut other), Poll::Pending);
+        }
+    }
     assert_eq!(srv_buffers.buffered_bytes(srv_conn), Some(0));
+    assert_eq!(below.as_mut().poll(&mut other), Poll::Ready(true));
 
     // Closing the connection transitions buffered_bytes to None.
     run(&rt, async move {
