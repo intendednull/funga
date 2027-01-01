@@ -354,11 +354,8 @@ struct Asked {
 /// Which clipboard this pastes from.
 fn pastes_from(kind: &InputEventKind) -> Option<Which> {
     match kind {
-        InputEventKind::KeyDown { key, modifiers, .. } => {
-            let with = |of: u8| modifiers & of != 0;
-            let v = key.eq_ignore_ascii_case("v") && with(MOD_CTRL | MOD_META) && !with(MOD_ALT);
-            let ins = key == "Insert" && with(MOD_SHIFT) && !with(MOD_CTRL | MOD_META | MOD_ALT);
-            (v || ins).then_some(Which::Copied)
+        InputEventKind::KeyDown { key, modifiers, .. } if crate::input_queue::paste_shortcut(key, *modifiers) => {
+            Some(Which::Copied)
         }
         InputEventKind::PointerUp { button: 2, .. } if cfg!(all(unix, not(target_os = "macos"))) => {
             Some(Which::Selected)
