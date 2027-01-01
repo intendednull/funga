@@ -14,6 +14,8 @@
 - Mycena isolates display, clipboard and action callbacks. View flushes, fragment retries and picture decoding recover after a handler crash or rollback. Pixel store updates wait for commit.
 - Breaking (0.2.0). Armillaria's `ConnBuffers::drained_to` returns `true` at the requested threshold while the connection is open. Stop writing on `false`, which means the connection ended or was missing. A failed write marks the connection closed before waking waiters. Use `Transport::with_events` for lifecycle notifications.
 - The chat relay uses Armillaria WebSockets and chooses the next frame by priority after each live drain. Migrate length-prefixed TCP clients and remove `--sndbuf` as described in the [chat guide](apps/chat/README.md#relay-transport-in-02).
+- Breaking (0.2.0). Mycena windows take an `InputInbox` in place of `InputWay`. Replace `InputQueue::give` with `drain_offer` and return refused input to the queue. `MycenaWindowEvent` is non-exhaustive. Rebuild senders for `mycena/InputEvent@2`. The new `PasteKey` variant keeps a shortcut and its text together. See the [window migration guide](crates/funga-mycena/README.md#window-input-in-02).
+- Mycena waits for input room without polling. It bounds waiting clipboard copies, reads and text, preserves copy order across pastes and times out stalled reads and shutdown.
 
 # 0.1.2
 

@@ -18,7 +18,7 @@ pub(crate) const KIND_DISPLAY_LIST: &str = "mycena/DisplayList@1";
 pub(crate) const KIND_VIEWPORT_CLASS: &str = "mycena/ViewportClass@1";
 pub(crate) const KIND_SCROLL_STATE: &str = "mycena/Scroll@1";
 pub(crate) const KIND_FOCUS_STATE: &str = "mycena/Focus@1";
-pub(crate) const KIND_INPUT_EVENT: &str = "mycena/InputEvent@1";
+pub(crate) const KIND_INPUT_EVENT: &str = "mycena/InputEvent@2";
 pub(crate) const KIND_TEXT_EDIT: &str = "mycena/TextEditCmd@1";
 pub(crate) const KIND_TEXT_SUBMIT: &str = "mycena/TextSubmit@1";
 pub(crate) const KIND_PLUGIN_ACTION: &str = "mycena/PluginUiAction@1";
@@ -4952,6 +4952,14 @@ pub enum InputEventKind {
     },
     ColorSchemeChanged {
         scheme: ColorScheme,
+    },
+    /// A window paste shortcut and the text read for that key. Deliver them
+    /// together so no other sender can substitute its clipboard contents.
+    PasteKey {
+        key: String,
+        modifiers: u8,
+        repeat: bool,
+        text: String,
     },
 }
 

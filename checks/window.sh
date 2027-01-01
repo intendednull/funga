@@ -302,6 +302,20 @@ assert_png_changed "$OUT/todo_03_typed.png" "$OUT/todo_04_after_enter.png" "todo
 
 xdotool type --window "$TWID" --delay 25 "Walk dog"
 sleep 0.15
+import -window "$TWID" "$OUT/todo_04b_walk_typed.png"
+# Exercise real keyboard shortcuts and X11 clipboard copy/paste (Ctrl+A, Ctrl+C, BackSpace, Ctrl+V).
+xdotool key --window "$TWID" ctrl+a
+sleep 0.1
+xdotool key --window "$TWID" ctrl+c
+sleep 0.15
+xdotool key --window "$TWID" BackSpace
+sleep 0.15
+import -window "$TWID" "$OUT/todo_04c_cleared_draft.png"
+assert_png_changed "$OUT/todo_04b_walk_typed.png" "$OUT/todo_04c_cleared_draft.png" "todo ctrl+a/backspace"
+xdotool key --window "$TWID" ctrl+v
+sleep 0.2
+import -window "$TWID" "$OUT/todo_04d_pasted_draft.png"
+assert_png_changed "$OUT/todo_04c_cleared_draft.png" "$OUT/todo_04d_pasted_draft.png" "todo ctrl+c/ctrl+v"
 xdotool mousemove --window "$TWID" 435 72 click 1
 sleep 0.25
 import -window "$TWID" "$OUT/todo_05_two_tasks.png"

@@ -163,6 +163,23 @@ fn every_key_goes_to_the_element_that_took_them_while_it_is_there() {
         ]
     );
     assert!(!typed(&host), "the field got nothing");
+    let before = host.clipboard().to_owned();
+    send(
+        &mut host,
+        InputEventKind::PasteKey {
+            key: "v".into(),
+            modifiers: MOD_CTRL,
+            repeat: true,
+            text: "captured".into(),
+        },
+    );
+    let captured = heard();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].key, "v");
+    assert!(captured[0].down && captured[0].repeat);
+    assert_eq!(captured[0].modifiers, MOD_CTRL);
+    assert_eq!(host.clipboard(), before);
+    assert_eq!(host.input_value("field"), Some(""));
 
     // It has gone, and with it the wish, also when such an element comes again.
     host.set_root_view(with(false));

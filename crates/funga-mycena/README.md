@@ -163,7 +163,7 @@ fn main() -> Result<(), funga_mycena::testing::TestError> {
 - **`window`** (enables `painter`): `funga_mycena::window("Title").run(Root)` with automatic system sans-serif,
   monospace, script-fallback, and colour-emoji font discovery (`.fonts(...)` overrides), system light/dark theme
   tracking on macOS and Windows (Linux defaults to dark unless `.theme(...)` is set), clean runtime shutdown via
-  `end_watch`, and the lower-level `run_window_loop`, `FrameBridge`, and `SystemClipboard`.
+  `end_watch`, and the lower-level `run_window_loop`, `InputInbox`, `FrameBridge`, and `SystemClipboard`.
 - **`internals`**: exposes lower-level `verify`, `field`, `raster_effects`, and selection helpers for integration
   tests and parity harnesses.
 - **`browser/`**: HTML5 `<canvas>` renderer (`mycena-canvas.js`), overlaid DOM input (`dom-input.js`), and host page
@@ -175,6 +175,40 @@ A component names what its views may send to with `ui.message` and `ui.action`, 
 
 Everything under `window(...)` (`MycenaPlugin`, `MycenaHost`, `ActionRegistry`, `bind_fragment_view`,
 `run_window_loop`) remains public for programs that embed Mycena inside a larger Stroma runtime.
+
+## Window input in 0.2
+
+`window(...).run(...)` sets up the inbox. Embedders using `run_window_loop` pass
+`InputInbox::connect(face.raw_input, &s.native_tasks())` from plugin setup
+(handle the returned `CallError`), or `InputInbox::on_runtime(face.raw_input, &rt)`
+for a standalone runtime. Match `MycenaWindowEvent` with a fallback arm.
+
+The old `InputWay` room check could race another sender. The inbox now waits
+on the mailbox and for each handler's reply on a native task. For custom key
+filtering, put an actor in front of `raw_input`. Hand the request on with
+`hand_on` or wait for downstream handling before replying. This orders a
+clipboard read after a host copy shortcut. It cannot wait for later actions in
+other components. Rebuild both ends for `mycena/InputEvent@2`. A window sends
+`InputEventKind::PasteKey` with the original key, modifiers, repeat flag and
+text. Captured shortcuts go to `TakeKeys` without updating the clipboard.
+Other front ends can still send `Paste` directly.
+
+`InputInbox::push` returns false on refusal or closure. Check `is_closed()`
+and `refused()` to distinguish them. The inbox and the separate queue holding
+input behind a paste each allow 65,536 events, 64 MiB of estimated payload and
+one picture. Input in flight counts against the limit. A receiver can have a
+smaller message budget. Permanent delivery failures are logged. If you use
+`InputQueue` directly, replace `give` with `drain_offer`. Return the original
+event in `Err(event)` on refusal so it remains first.
+
+The system clipboard keeps up to 32 waiting reads and one waiting copy for
+each selection. If a newer copy replaces an unstarted copy, intervening reads
+receive the earlier text. Each selection has a 64 MiB limit on a copy and
+another 64 MiB for shared answer snapshots. An oversized copy is logged and
+the previous request is retained. Oversized reads, full answer queues and
+expired or failed window requests yield no paste. Only a missing system
+clipboard falls back to the host's clipboard. Shutdown waits at most half
+a second for the workers before abandoning remaining work.
 
 ## What it does not include
 

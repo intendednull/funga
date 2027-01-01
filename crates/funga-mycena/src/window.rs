@@ -1,10 +1,10 @@
 //! OS window event loop (`winit 0.30` + `softbuffer 0.4`) driven strictly by public `funga-stroma` handles
 //! and [`EventLoopProxy`] frame wakeups (zero `funga-stroma-core`, zero polling).
 
-use crate::clipboard::{Held, Said, SystemClipboard, Which};
+use crate::clipboard::{Held, PendingGet, RequestRefused, Said, SystemClipboard, Which};
 use crate::font::{FontBundle, FontError};
 use crate::host::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
-use crate::input_queue::{InputQueue, InputWay};
+use crate::input_queue::{InputInbox, InputQueue};
 use crate::proto::{ColorScheme, CursorShape, DisplayList, InputEvent, InputEventKind, Rect};
 use crate::raster::{CpuRasterizer, RasterError, RasterImage};
 use funga_stroma::{Read, SetupError};
@@ -22,8 +22,6 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Theme, Window, WindowId};
 
 const WHEEL_LINE_PX: f32 = 40.0;
-/// Input the host had no room for is offered again after this time.
-const INPUT_RETRY: Duration = Duration::from_millis(4);
 /// Whoever holds the clipboard has this long to say what is in it.
 const CLIPBOARD_WAIT: Duration = Duration::from_secs(1);
 /// And this long, if there is no text, for a picture: a browser makes the file of a large one only when it is asked for it.
@@ -31,10 +29,13 @@ const PICTURE_WAIT: Duration = Duration::from_secs(6);
 
 /// User wakeup event delivered to `winit` whenever `MycenaPlugin` produces a new [`DisplayList`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MycenaWindowEvent {
     FrameReady,
     /// What the clipboard holds, for the question of this number. `None`: there is no clipboard.
     Clipboard(u64, Said),
+    /// The host has processed all window input preceding the paste.
+    ReadClipboard(u64, bool),
     Close,
     Ask(WindowAsk),
 }
@@ -235,8 +236,8 @@ impl FrameBridge {
 struct WindowApp {
     config: WindowConfig,
     display_list: Read<DisplayList>,
-    input: Arc<dyn InputWay>,
-    unsent: InputQueue,
+    input: InputInbox,
+    host_stopped_logged: bool,
     clipboard: Option<Arc<SystemClipboard>>,
     asked: Option<Asked>,
     questions: u64,
@@ -345,7 +346,8 @@ struct Asked {
     number: u64,
     until: Instant,
     by: InputEventKind,
-    held: Vec<InputEventKind>,
+    held: InputQueue,
+    pending: Option<PendingGet>,
 }
 
 /// Which clipboard this pastes from.
@@ -365,7 +367,7 @@ fn pastes_from(kind: &InputEventKind) -> Option<Which> {
 }
 
 /// What the host gets when `by` pastes and the clipboard has answered.
-fn with_clipboard(by: InputEventKind, answer: Option<Held>) -> Vec<InputEventKind> {
+pub(crate) fn with_clipboard(by: InputEventKind, answer: Option<Held>) -> Vec<InputEventKind> {
     // Without a clipboard the host's own does.
     let Some(Held { text, picture }) = answer else {
         return vec![by];
@@ -376,7 +378,9 @@ fn with_clipboard(by: InputEventKind, answer: Option<Held>) -> Vec<InputEventKin
             .map(|text| InputEventKind::PasteAt { x, y, text });
         return std::iter::once(by).chain(paste).collect();
     }
-    let repeat = matches!(by, InputEventKind::KeyDown { repeat: true, .. });
+    let InputEventKind::KeyDown { key, modifiers, repeat } = by else {
+        return vec![by];
+    };
     let picture = if repeat {
         None
     } else {
@@ -388,13 +392,12 @@ fn with_clipboard(by: InputEventKind, answer: Option<Held>) -> Vec<InputEventKin
             height: p.height,
         })
     };
-    [
-        InputEventKind::Clipboard {
-            text: text.unwrap_or_default(),
-        },
-        by,
-    ]
-    .into_iter()
+    std::iter::once(InputEventKind::PasteKey {
+        key,
+        modifiers,
+        repeat,
+        text: text.unwrap_or_default(),
+    })
     .chain(picture)
     .collect()
 }
@@ -420,50 +423,88 @@ impl WindowApp {
 
     fn send_input(&mut self, kind: InputEventKind) {
         if let Some(asked) = &mut self.asked {
-            asked.held.push(kind);
+            // Assign sequence numbers only when these events leave the
+            // holding queue, after the paste they follow.
+            asked.held.push(InputEvent { seq: 0, ts_ns: 0, kind });
             return;
         }
-        let proxy = self.bridge.proxy.lock().clone();
-        if let (Some(which), Some(clipboard), Some(proxy)) = (pastes_from(&kind), &self.clipboard, proxy) {
+        if pastes_from(&kind).is_some()
+            && self.clipboard.is_some()
+            && let Some(proxy) = self.bridge.proxy.lock().clone()
+        {
             self.questions = self.questions.wrapping_add(1);
             let number = self.questions;
             self.asked = Some(Asked {
                 number,
                 until: Instant::now() + CLIPBOARD_WAIT,
                 by: kind,
-                held: Vec::new(),
+                held: InputQueue::default(),
+                pending: None,
             });
-            clipboard.get(which, move |said| {
-                drop(proxy.send_event(MycenaWindowEvent::Clipboard(number, said)))
+            self.input.after_inputs(move |ok| {
+                drop(proxy.send_event(MycenaWindowEvent::ReadClipboard(number, ok)));
             });
             return;
         }
         self.send_now(kind);
     }
 
-    /// The answer to question `number`; to an older one it comes too late.
-    fn clipboard_says(&mut self, number: u64, answer: Option<Held>) {
-        let Some(asked) = self.asked.take_if(|a| a.number == number) else {
+    fn read_clipboard(&mut self, number: u64, ok: bool) {
+        let Some(asked) = self.asked.as_mut().filter(|a| a.number == number) else {
             return;
+        };
+        let request = if ok
+            && Instant::now() < asked.until
+            && let Some(which) = pastes_from(&asked.by)
+            && let Some(clipboard) = &self.clipboard
+            && let Some(proxy) = self.bridge.proxy.lock().clone()
+        {
+            clipboard.request_for(which, asked.until, move |said| {
+                drop(proxy.send_event(MycenaWindowEvent::Clipboard(number, said)))
+            })
+        } else {
+            self.clipboard_says(number, Some(Held::default()));
+            return;
+        };
+        match request {
+            Ok(pending) => asked.pending = Some(pending),
+            Err(why) => {
+                funga_stroma::log(match why {
+                    RequestRefused::Busy => "mycena: nothing is pasted, the clipboard is busy",
+                    RequestRefused::Closed => "mycena: nothing is pasted, the clipboard is closed",
+                });
+                self.clipboard_says(number, Some(Held::default()));
+            }
+        }
+    }
+
+    /// Also check the deadline here. A reply can precede about_to_wait
+    /// in the same iteration even though it arrived too late.
+    fn clipboard_says(&mut self, number: u64, answer: Option<Held>) {
+        let Some(mut asked) = self.asked.take_if(|a| a.number == number) else {
+            return;
+        };
+        drop(asked.pending);
+        let answer = if Instant::now() >= asked.until {
+            Some(Held::default())
+        } else {
+            answer
         };
         for kind in with_clipboard(asked.by, answer) {
             self.send_now(kind);
         }
-        // One of them may paste too, and then the rest waits again.
-        for kind in asked.held {
-            self.send_input(kind);
-        }
+        asked.held.drain_offer(|ev| {
+            self.send_input(ev.kind);
+            Ok(())
+        });
     }
 
     fn send_now(&mut self, kind: InputEventKind) {
         let ev = self.next_input_event(kind);
-        self.unsent.push(ev);
-        self.give_input();
-    }
-
-    /// Returns whether the host has to be offered more later.
-    fn give_input(&mut self) -> bool {
-        self.unsent.give(|| self.input.has_room(), |ev| self.input.give(ev))
+        if !self.input.push(ev) && self.input.is_closed() && !self.host_stopped_logged {
+            self.host_stopped_logged = true;
+            funga_stroma::log("mycena: window input dropped because the host stopped accepting input");
+        }
     }
 
     fn send_resize_if_changed(&mut self, width: f32, height: f32, scale_factor: f32) {
@@ -705,8 +746,7 @@ impl ApplicationHandler<MycenaWindowEvent> for WindowApp {
             funga_stroma::log("mycena: nothing is pasted, the program that holds the clipboard does not answer");
             self.clipboard_says(number, Some(Held::default()));
         }
-        let retry = self.give_input().then(|| now + INPUT_RETRY);
-        let next = retry.into_iter().chain(self.asked.as_ref().map(|a| a.until)).min();
+        let next = self.asked.as_ref().map(|a| a.until);
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -718,9 +758,14 @@ impl ApplicationHandler<MycenaWindowEvent> for WindowApp {
                     window.request_redraw();
                 }
             }
+            MycenaWindowEvent::ReadClipboard(number, ok) => self.read_clipboard(number, ok),
             MycenaWindowEvent::Clipboard(number, Said::Holds(held)) => self.clipboard_says(number, held),
             MycenaWindowEvent::Clipboard(number, Said::Later) => {
-                if let Some(asked) = self.asked.as_mut().filter(|a| a.number == number) {
+                if let Some(asked) = self
+                    .asked
+                    .as_mut()
+                    .filter(|a| a.number == number && Instant::now() < a.until)
+                {
                     asked.until = Instant::now() + PICTURE_WAIT;
                 }
             }
@@ -1122,7 +1167,7 @@ fn check_x11_keyboard() -> Result<(), WindowError> {
 pub fn run_window_loop(
     config: WindowConfig,
     display_list: Read<DisplayList>,
-    input: Arc<dyn InputWay>,
+    input: InputInbox,
     fonts: FontBundle,
     bridge: Arc<FrameBridge>,
     pictures: crate::pictures::PictureStore,
@@ -1140,7 +1185,7 @@ pub fn run_window_loop(
         config,
         display_list,
         input,
-        unsent: InputQueue::default(),
+        host_stopped_logged: false,
         clipboard,
         asked: None,
         questions: 0,
@@ -1312,8 +1357,13 @@ mod tests {
                 picture: None,
             })
         };
-        let holds = |t: &str| InputEventKind::Clipboard { text: t.to_owned() };
-        assert_eq!(with_clipboard(v(), text("hello")), [holds("hello"), v()]);
+        let paste = |t: &str, repeat: bool| InputEventKind::PasteKey {
+            key: "v".into(),
+            modifiers: MOD_CTRL,
+            repeat,
+            text: t.to_owned(),
+        };
+        assert_eq!(with_clipboard(v(), text("hello")), [paste("hello", false)]);
         assert_eq!(
             with_clipboard(v(), None),
             [v()],
@@ -1321,7 +1371,7 @@ mod tests {
         );
         assert_eq!(
             with_clipboard(v(), Some(Held::default())),
-            [holds(""), v()],
+            [paste("", false)],
             "what was copied before is not pasted instead"
         );
         let picture = crate::clipboard::Picture {
@@ -1344,7 +1394,7 @@ mod tests {
                     picture: Some(picture.clone())
                 })
             ),
-            [holds(""), v(), image]
+            [paste("", false), image]
         );
         let repeat_v = InputEventKind::KeyDown {
             key: "v".to_owned(),
@@ -1353,13 +1403,13 @@ mod tests {
         };
         assert_eq!(
             with_clipboard(
-                repeat_v.clone(),
+                repeat_v,
                 Some(Held {
                     text: None,
                     picture: Some(picture)
                 })
             ),
-            [holds(""), repeat_v],
+            [paste("", true)],
             "held paste key repeat must not emit repeated PasteImage events"
         );
         let up = || InputEventKind::PointerUp {

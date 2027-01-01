@@ -1393,6 +1393,7 @@ impl MycenaHost {
                         | InputEventKind::Wheel { .. }
                         | InputEventKind::PasteAt { .. }
                         | InputEventKind::KeyDown { .. }
+                        | InputEventKind::PasteKey { .. }
                         | InputEventKind::PointerCancel
                         | InputEventKind::PointerLeave
                         | InputEventKind::FocusLost
@@ -1515,6 +1516,13 @@ impl MycenaHost {
             }
             InputEventKind::CompositionEnd { text } => {
                 self.on_composition_end(&text);
+                true
+            }
+            InputEventKind::PasteKey {
+                key, modifiers, text, ..
+            } => {
+                self.clipboard = text;
+                self.on_key_down(&key, modifiers);
                 true
             }
             InputEventKind::Paste { text } => {
