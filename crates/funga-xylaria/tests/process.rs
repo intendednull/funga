@@ -1690,6 +1690,126 @@ fn closing_both_output_pipes_does_not_end_input() {
 }
 
 #[cfg(target_os = "linux")]
+fn one_place_receiver(rt: Runtime, bytes: usize) -> Rig {
+    let log = Log::default();
+    let (handle, face) = rt
+        .add(
+            BoundedOwner {
+                log: log.clone(),
+                queue: funga_stroma::Queue { places: 1, bytes },
+            },
+            "bounded",
+        )
+        .unwrap();
+    Rig {
+        rt,
+        face,
+        log,
+        handle: Some(handle),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn line_limit_distinguishes_the_same_bytes_by_the_budget_that_failed() {
+    use funga_stroma::Codec;
+    use funga_xylaria::LINE_HEAD;
+    // Each invalid byte becomes three UTF-8 bytes. Derive the exact queue
+    // boundary from the encoded output, including this child's name.
+    let name = "line-worker";
+    let text = "\u{fffd}".repeat(24);
+    let output = ProcessEvent {
+        name: name.to_owned(),
+        seq: 2,
+        what: Output::Stderr(text.clone()),
+    };
+    let exact = output.to_bytes().len();
+    assert!(text.len() < exact - 1);
+    let minimum = ProcessEvent {
+        name: name.to_owned(),
+        seq: 2,
+        what: Output::LineTooLong {
+            stderr: true,
+            head: String::new(),
+            limit: 0,
+            why: LineLimit::ReceiverQueue,
+        },
+    }
+    .to_bytes()
+    .len();
+    let command = format!("printf '{}\\nnext\\n' >&2", "\\377".repeat(24));
+    for (cap, budget, reason) in [
+        (16, 512, Some(LineLimit::Spec)),
+        (128, minimum + 2, Some(LineLimit::ReceiverQueue)),
+        (128, exact - 1, Some(LineLimit::ReceiverQueue)),
+        (128, exact, None),
+    ] {
+        let rig = one_place_receiver(Runtime::stepped(39), budget);
+        let mut spec = sh(&command);
+        spec.max_line = cap;
+        rig.spawn(name, spec);
+        rig.until("exit after second line", || rig.exited(name).is_some());
+        rig.members_become(&[]);
+        let out = rig.of(name);
+        assert!(
+            matches!(out.as_slice(), [Output::Started { .. }, _, Output::Stderr(next), Output::Exited(exit)] if next == "next" && exit.success()),
+            "{out:?}"
+        );
+        if let Some(why) = reason {
+            let limit = if why == LineLimit::Spec { cap } else { budget };
+            let notice = |head: String| ProcessEvent {
+                name: name.to_owned(),
+                seq: 2,
+                what: Output::LineTooLong {
+                    stderr: true,
+                    head,
+                    limit,
+                    why,
+                },
+            };
+            let longest = (0..=LINE_HEAD / 3)
+                .rev()
+                .map(|n| notice("\u{fffd}".repeat(n)))
+                .find(|event| event.to_bytes().len() <= budget)
+                .unwrap();
+            assert_eq!(out[1], longest.what);
+        } else {
+            assert_eq!(out[1], output.what);
+        }
+        let facts = rig.facts();
+        assert_eq!((facts.running, facts.exited_ok, facts.killed), (0, 1, 0));
+    }
+    let rig = one_place_receiver(Runtime::stepped(39), minimum - 1);
+    let refused = rig
+        .ask(rig.face.spawn.ask(Spawn {
+            name: name.into(),
+            spec: sh(&command),
+        }))
+        .unwrap();
+    assert!(matches!(refused, Err(reason) if reason.contains("control events")));
+    assert_eq!(rig.facts().spawned, 0);
+    assert!(rig.members().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn line_limit_never_invents_a_replacement_character_at_the_preview_boundary() {
+    let rig = Rig::new(Runtime::stepped(40));
+    let prefix = "a".repeat(funga_xylaria::LINE_HEAD - 3);
+    let mut spec = sh(&format!("printf '{prefix}🌱rest\\nnext\\n'"));
+    spec.max_line = funga_xylaria::LINE_HEAD;
+    rig.spawn("utf8", spec);
+    rig.until("UTF-8 exit", || rig.exited("utf8").is_some());
+    rig.members_become(&[]);
+    let out = rig.of("utf8");
+    assert!(
+        matches!(&out[1], Output::LineTooLong { why: LineLimit::Spec, head, .. } if head == &prefix),
+        "{out:?}"
+    );
+    assert_eq!(stdout(&out), ["next"]);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_nine_mib_line_is_replaced_by_a_notice_and_the_next_line_survives() {
     let rig = Rig::new(Runtime::stepped(56));

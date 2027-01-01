@@ -993,6 +993,22 @@ fn command(spec: &Spec, inherits: Inherits) -> std::process::Command {
     c
 }
 
+// A character starting in the preview can occupy up to three more bytes.
+// Decode before cutting the UTF-8 result to LINE_HEAD.
+const PREVIEW_BYTES: usize = LINE_HEAD + 3;
+
+fn preview(mut bytes: &[u8], newline: bool) -> String {
+    // A read can end halfway through a valid character. Don't manufacture
+    // a replacement character for a suffix we have not finished reading.
+    if !newline
+        && let Some(chunk) = bytes.utf8_chunks().last()
+        && std::str::from_utf8(chunk.invalid()).is_err_and(|e| e.error_len().is_none())
+    {
+        bytes = bytes.strip_suffix(chunk.invalid()).unwrap_or(bytes);
+    }
+    fit_utf8_prefix(&String::from_utf8_lossy(bytes), LINE_HEAD)
+}
+
 /// The lines of a pipe, each without its ending (bytes that are not UTF-8 replaced). A line
 /// longer than `max` is reported with its head and skipped up to its newline, never held whole.
 /// A read error ends the lines, as the end of the pipe does.
@@ -1027,7 +1043,7 @@ fn lines<R: futures_lite::AsyncBufRead + Unpin>(
                 let keep = if skipping {
                     0
                 } else if over {
-                    LINE_HEAD.saturating_sub(line.len()).min(end)
+                    PREVIEW_BYTES.saturating_sub(line.len()).min(end)
                 } else {
                     end
                 };
@@ -1045,8 +1061,8 @@ fn lines<R: futures_lite::AsyncBufRead + Unpin>(
             }
             line.extend_from_slice(&piece);
             if over {
-                line.truncate(LINE_HEAD);
-                let head = fit_utf8_prefix(&String::from_utf8_lossy(&line), LINE_HEAD);
+                line.truncate(PREVIEW_BYTES);
+                let head = preview(&line, newline);
                 return Some((
                     Output::LineTooLong {
                         stderr,
@@ -1095,5 +1111,39 @@ fn exit_of(status: std::process::ExitStatus) -> Exit {
     Exit {
         code: status.code(),
         signal: status.signal(),
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn line_limit_preserves_genuinely_invalid_bytes() {
+        assert_eq!(preview(b"a\xff", false), "a\u{fffd}");
+        assert_eq!(preview(b"a\xf0\x9f", true), "a\u{fffd}");
+        assert_eq!(preview(b"a\xffb\xf0\x9f", false), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn line_limit_splits_a_valid_character_across_pipe_reads() {
+        futures_lite::future::block_on(async {
+            let prefix = "a".repeat(LINE_HEAD - 3);
+            let bytes = format!("{prefix}🌱rest\nnext\n");
+            let reader = BufReader::with_capacity(LINE_HEAD, futures_lite::io::Cursor::new(bytes.into_bytes()));
+            let stream = lines(reader, 16, LineLimit::Spec, false);
+            let mut stream = std::pin::pin!(stream);
+            assert_eq!(
+                stream.next().await,
+                Some(Output::LineTooLong {
+                    stderr: false,
+                    head: prefix,
+                    limit: 16,
+                    why: LineLimit::Spec
+                })
+            );
+            assert_eq!(stream.next().await, Some(Output::Stdout("next".into())));
+            assert_eq!(stream.next().await, None);
+        })
     }
 }
