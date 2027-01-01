@@ -222,6 +222,21 @@ fn alive_in_sessions(pgids: &BTreeSet<u32>) -> Vec<(u32, u32, u32)> {
     survivors
 }
 
+#[cfg(feature = "faults")]
+fn check_sweep(
+    seed: u64,
+    target: &str,
+    fault: funga_stroma::faults::Fault,
+    result: Result<funga_stroma::faults::Report, String>,
+) {
+    let report = result.unwrap_or_else(|why| panic!("seed={seed} {target} {fault:?}: {why}"));
+    assert!(
+        matches!(&report.hits[..], [hit] if hit.target == target && hit.fault == fault),
+        "seed={seed} expected one {fault:?} at {target}, got {:?}",
+        report.hits
+    );
+}
+
 /// Stepped random walk across both `Processes` and `Ptys` injecting failures at every user- and
 /// OS-facing boundary: all public messages, delivery to the owner (`Fault::Fail` and
 /// `Fault::Full`), user handler panics, `ask_timeout` on `KillWait`, natural exits, and OS spawn
@@ -231,21 +246,22 @@ fn alive_in_sessions(pgids: &BTreeSet<u32>) -> Vec<(u32, u32, u32)> {
 #[cfg(feature = "faults")]
 #[test]
 fn fault_sweep_walk_the_registries() {
-    use funga_stroma::faults::{Fault, Plan};
-    let scenarios: &[(&str, Fault)] = &[
-        ("process/Spawn@4", Fault::Fail),
-        ("process/Input@2", Fault::Fail),
-        ("process/Kill@1", Fault::Fail),
-        ("process/StopAll@1", Fault::Fail),
-        ("process/Event@3", Fault::Fail),
-        ("process/Event@3", Fault::Full),
-        ("pty/Spawn@1", Fault::Fail),
-        ("pty/Write@1", Fault::Fail),
-        ("pty/Resize@1", Fault::Fail),
-        ("pty/Kill@1", Fault::Fail),
-        ("pty/KillWait@1", Fault::Fail),
-        ("pty/Event@1", Fault::Fail),
-        ("pty/Event@1", Fault::Full),
+    use funga_stroma::faults::{Fault, Issue, Plan};
+    // Last column is the operation that reaches this target if the random walk misses it.
+    let scenarios: &[(&str, Fault, u64)] = &[
+        ("process/Spawn@4", Fault::Fail, 1),
+        ("process/Input@2", Fault::Fail, 9),
+        ("process/Kill@1", Fault::Fail, 4),
+        ("process/StopAll@1", Fault::Fail, 8),
+        ("process/Event@3", Fault::Fail, 1),
+        ("process/Event@3", Fault::Full, 1),
+        ("pty/Spawn@1", Fault::Fail, 3),
+        ("pty/Write@1", Fault::Fail, 10),
+        ("pty/Resize@1", Fault::Fail, 7),
+        ("pty/Kill@1", Fault::Fail, 5),
+        ("pty/KillWait@1", Fault::Fail, 6),
+        ("pty/Event@1", Fault::Fail, 3),
+        ("pty/Event@1", Fault::Full, 3),
     ];
     let seeds: u64 = std::env::var("STROMA_SEEDS")
         .ok()
@@ -256,22 +272,61 @@ fn fault_sweep_walk_the_registries() {
         let rt = Runtime::stepped(seed);
         let h = Harness::default();
         let (handle, (p, t)) = rt.add(h.clone(), ()).unwrap();
-        let (target, fault) = scenarios[(seed as usize - 1) % scenarios.len()];
+        let (target, fault, probe) = scenarios[(seed as usize - 1) % scenarios.len()];
         let label = format!("{target}:{fault:?}");
         let mut rnd = seed;
         let mut trace = vec![];
         let timeout = Duration::from_secs(2);
-        let _report = rt.fault_case(Plan::default().once(target, fault), || {
-            for step in 0..20 {
+        let mut plan = Plan::default().once(target, fault);
+        let event = matches!(target, "process/Event@3" | "pty/Event@1");
+        if event && fault == Fault::Fail {
+            plan = plan.expect(Issue::Unanswered, target, 1);
+        }
+        // Exercise the real owner panic in isolation, on the other registry. Otherwise
+        // OS scheduling decides which handler panics, or whether either sees output.
+        let target_is_pty = target.starts_with("pty/");
+        if seed % 2 == 0 {
+            let owner = if target_is_pty {
+                "process/Event@3"
+            } else {
+                "pty/Event@1"
+            };
+            plan = plan.expect(Issue::Unanswered, owner, 1);
+        }
+        let result = rt.fault_case(plan, || {
+            let echo = |pty: bool| {
+                if pty {
+                    ask!(rt, t.spawn, term_cmd("echo", "echo ok")).unwrap().unwrap();
+                } else {
+                    ask!(rt, p.spawn, proc_cmd("echo", "echo ok")).unwrap().unwrap();
+                }
+                drive(&rt, || {
+                    rt.family_keys(p.children).is_empty() && rt.family_keys(t.ptys).is_empty()
+                });
+                rt.run_until_settled(2000);
+            };
+            if seed % 2 == 0 {
+                h.panic_on_output.store(true, Ordering::SeqCst);
+                echo(!target_is_pty);
+                assert!(
+                    !h.panic_on_output.load(Ordering::SeqCst),
+                    "seed={seed} missed owner panic"
+                );
+            }
+            // Guarantee a one-way delivery before a random StopAll can close admission.
+            if event {
+                echo(target_is_pty);
+            }
+            for step in 0..=20 {
+                if step == 20 && !rt.fault_report().hits.is_empty() {
+                    break;
+                }
                 rnd ^= rnd << 13;
                 rnd ^= rnd >> 7;
                 rnd ^= rnd << 17;
                 let name = if rnd & 16 == 0 { "a" } else { "b" };
-                let op = rnd % 16;
+                let op = if step == 20 { probe } else { rnd % 16 };
                 trace.push((name, op));
-                if step == 7 && seed % 2 == 0 {
-                    h.panic_on_output.store(true, Ordering::SeqCst);
-                }
                 match op {
                     0 => {
                         let _ = answer(&rt, p.spawn.ask_timeout(proc(name), timeout));
@@ -490,6 +545,7 @@ fn fault_sweep_walk_the_registries() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let left = alive_in_sessions(&pgids);
+        check_sweep(seed, target, fault, result);
         if !left.is_empty() {
             found
                 .entry(label)
@@ -1233,7 +1289,7 @@ fn fault_sweep_full_queue_and_tiny_budget() {
         let rt = Runtime::stepped(seed);
         let (handle, (p, t)) = rt.add(TightHarness, ()).unwrap();
         let target = targets[(seed as usize - 1) % targets.len()];
-        let _report = rt.fault_case(Plan::default().once(target, Fault::Fail), || {
+        let result = rt.fault_case(Plan::default().once(target, Fault::Fail), || {
             let long_name = "x".repeat(40);
             if let Ok(r) = ask!(rt, p.spawn, proc(&long_name)) {
                 assert!(r.is_err(), "over-budget process name must be refused");
@@ -1291,6 +1347,7 @@ fn fault_sweep_full_queue_and_tiny_budget() {
             Ok(())
         });
         rt.remove(handle);
+        check_sweep(seed, target, Fault::Fail, result);
     }
 }
 
