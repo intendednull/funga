@@ -1,0 +1,17 @@
+[package]
+name = "window-check"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+funga-mycena = { workspace = true, features = ["window"] }
+funga-stroma.workspace = true
+funga-stroma-host.workspace = true
+funga-trametes.workspace = true
+funga-xylaria.workspace = true
+
+[lints]
+workspace = true

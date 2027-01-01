@@ -163,11 +163,11 @@ check_view_warnings() {
 }
 
 close_and_check() {
-    local pid="$1" wid="$2" label="$3"
+    local pid="$1" wid="$2" label="$3" limit_ms="${4:-1000}"
     local t0 t1 rc=0
     t0=$(now_ms)
     send_wm_delete "$wid"
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 $((limit_ms/20 + 50))); do
         if ! kill -0 "$pid" 2>/dev/null; then
             break
         fi
@@ -182,7 +182,7 @@ close_and_check() {
     wait "$pid" || rc=$?
     echo "close [$label]: $((t1 - t0))ms (status $rc)"
     test "$rc" -eq 0
-    test $((t1 - t0)) -lt 1000
+    test $((t1 - t0)) -lt "$limit_ms"
     check_view_warnings "$OUT/$label.log"
 }
 
@@ -191,6 +191,10 @@ cargo build --locked -p funga-mycena --example counter --example todo --features
 TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}"
 COUNTER="$TARGET_DIR/debug/examples/counter"
 TODO="$TARGET_DIR/debug/examples/todo"
+
+if [[ "$(uname -s)" == Linux ]]; then
+    cargo build --locked -p window-check
+fi
 
 # Check missing-font error when system font dirs are absent (e.g. NixOS with empty fontconfig).
 if [[ ! -d /usr/share/fonts && ! -d /usr/local/share/fonts && ! -d /run/current-system/sw/share/fonts ]]; then
@@ -340,6 +344,48 @@ read -r w h _ < <(png_info "$OUT/todo_08_resized.png")
 test "$w" -eq 640 && test "$h" -eq 420
 
 close_and_check "$TPID" "$TWID" "todo"
+
+# Observe the committed edit before sending the window-manager close request.
+wait_for_line() {
+    local pattern="$1" log="$2"
+    for _ in $(seq 1 100); do
+        if grep -Eq "$pattern" "$log"; then return 0; fi
+        sleep 0.02
+    done
+    cat "$log" >&2
+    return 1
+}
+
+check_runtime_close() {
+    local mode="$1" limit="$2" pid wid helper
+    local log="$OUT/$mode.log" store n
+    store=$(mktemp -d "$OUT/$mode-store-XXXXXX")
+    "$TARGET_DIR/debug/window-check" "$store" "$mode" >"$log" 2>&1 &
+    pid=$!
+    PIDS+=("$pid")
+    wid=$(wait_for_window "$pid") || { cat "$log" >&2; return 1; }
+    wait_for_painted "$wid" "$OUT/$mode.png"
+    wait_for_line '^started [0-9]+$' "$log"
+    helper=$(awk '/^started / {print $2; exit}' "$log")
+    xdotool windowfocus --sync "$wid"
+    for n in 1 2; do
+        xdotool mousemove --window "$wid" 160 110 click 1
+        wait_for_line "^edit $n$" "$log"
+    done
+    kill -0 "$helper"
+    close_and_check "$pid" "$wid" "$mode" "$limit"
+    if kill -0 "$helper" 2>/dev/null; then
+        echo "FAIL [$mode]: helper survived closing" >&2
+        return 1
+    fi
+    test "$(grep -c '^saved 2$' "$log")" -eq 1
+    timeout 5 "$TARGET_DIR/debug/window-check" "$store" verify
+}
+
+if [[ "$(uname -s)" == Linux ]]; then
+    check_runtime_close normal 4000
+    check_runtime_close stall 2600
+fi
 
 # --- Optional headless Wayland smoke start ---
 if command -v weston >/dev/null 2>&1; then

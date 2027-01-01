@@ -176,6 +176,57 @@ A component names what its views may send to with `ui.message` and `ui.action`, 
 Everything under `window(...)` (`MycenaPlugin`, `MycenaHost`, `ActionRegistry`, `bind_fragment_view`,
 `run_window_loop`) remains public for programs that embed Mycena inside a larger Stroma runtime.
 
+## Window setup and closing work
+
+Use `window("Title").run(root)` for a self-contained component. When the
+application needs a module host, storage or child processes, use
+`run_with`. The setup closure gets the live runtime before Mycena mounts
+the root. Give the root the handles it needs and return a future that
+owns what it will need on close.
+
+```rust
+use funga_mycena::{Component, Ui, WindowError, text, window};
+use funga_stroma::{Setup, SetupError};
+use funga_stroma_host::Host;
+
+struct Editor;
+
+impl Component for Editor {
+    type Face = ();
+
+    fn build(self, ui: &mut Ui, _: &mut Setup) -> Result<(), SetupError> {
+        ui.static_view(text("Ready"));
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), WindowError> {
+    window("Editor").run_with(|rt| {
+        let host = Host::attach(rt).map_err(|e| WindowError::Window(e.to_string()))?;
+        Ok((Editor, async move {
+            // Await StopAll or a storage flush here while the runtime is live.
+            drop(host);
+            Ok(())
+        }))
+    })
+}
+```
+
+A clone of the supplied runtime does not keep it alive. The future runs
+when the loop returns or the root fails to mount. If setup itself returns
+an error, the application must first clean up any work it started.
+
+`shutdown_timeout` covers the wait for closing work and worker shutdown
+together (five seconds by default). Clipboard shutdown can add up to
+half a second. Return promptly from each future poll. On timeout Mycena
+stops waiting. Check the returned error before assuming a child stopped
+or a write reached disk. An earlier setup or event-loop error takes
+precedence and a secondary failure is logged.
+
+For a complete Linux example see
+[the window check](../../checks/window-app/src/app.rs). It stops a
+supervised child, saves a committed revision and flushes the store.
+
 ## Window input in 0.2
 
 `window(...).run(...)` sets up the inbox. Embedders using `run_window_loop` pass

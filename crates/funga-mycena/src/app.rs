@@ -15,8 +15,11 @@ use crate::theme::{EmbeddedSlotChrome, ForeignLinkStrings, Theme, ViewportBreakp
 use crate::view::Px;
 use crate::window::{FrameBridge, OwnFrame, WindowAsk, WindowConfig, WindowError, run_window_loop};
 use funga_stroma::{In, Local, Runtime, SetupError, State, To};
-use std::sync::Arc;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+type Closing = Pin<Box<dyn Future<Output = Result<(), WindowError>> + Send>>;
 
 const DEFAULT_WINDOW_WIDTH: f32 = 800.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 600.0;
@@ -128,7 +131,8 @@ impl WindowBuilder {
         self
     }
 
-    /// Maximum time to wait for plugins to finish cleanup when the window closes (default `5s`).
+    /// Budget for closing work and runtime shutdown together (default five seconds).
+    /// The system clipboard has its own half-second close limit.
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;
         self
@@ -137,6 +141,39 @@ impl WindowBuilder {
     /// Open the window, run `root` until the window closes, then wait for the Stroma runtime to
     /// finish shutting down cleanly (`end_watch`).
     pub fn run<C: Component>(self, root: C) -> Result<(), WindowError> {
+        self.open(|_| Ok((root, None)))
+    }
+
+    /// Prepare the application on the window's runtime before mounting its root.
+    ///
+    /// Return the root and an unpolled future. Mycena runs the future on the live
+    /// runtime after the event loop exits, also on window or root setup errors.
+    /// Use it to stop children and flush storage. The runtime handle passed to
+    /// `prepare` and its clones do not keep workers alive. If preparation itself
+    /// fails, clean up anything already started before returning the error.
+    ///
+    /// [The shutdown budget](Self::shutdown_timeout) bounds the wait. On expiry
+    /// Mycena starts shutdown and returns [`WindowError::Window`]. A timeout
+    /// cannot undo external effects. Keep each future poll nonblocking.
+    /// A window or mount error takes precedence over a logged closing error.
+    pub fn run_with<C, F>(
+        self,
+        prepare: impl FnOnce(&Runtime) -> Result<(C, F), WindowError>,
+    ) -> Result<(), WindowError>
+    where
+        C: Component,
+        F: Future<Output = Result<(), WindowError>> + Send + 'static,
+    {
+        self.open(|rt| {
+            let (root, closing) = prepare(rt)?;
+            Ok((root, Some(Box::pin(closing))))
+        })
+    }
+
+    fn open<C: Component>(
+        self,
+        prepare: impl FnOnce(&Runtime) -> Result<(C, Option<Closing>), WindowError>,
+    ) -> Result<(), WindowError> {
         let fonts = match self.fonts {
             Some(bundle) => bundle,
             None => load_system_fonts()?,
@@ -164,7 +201,8 @@ impl WindowBuilder {
         let pictures = cfg.pictures.clone();
 
         let rt = Runtime::builder().build();
-        let setup_res: Result<(crate::host::MycenaFace, InputInbox), SetupError> = (|| {
+        let mut closing = None;
+        let setup_res: Result<(crate::host::MycenaFace, InputInbox), WindowError> = (|| {
             let (_ui_h, face) = rt.add(MycenaPlugin::new(cfg), "mycena")?;
             let (_th_h, theme_read) = rt.add(
                 ThemePlugin {
@@ -182,6 +220,8 @@ impl WindowBuilder {
                 },
                 "mycena-window-cmd",
             )?;
+            let (root, work) = prepare(&rt.for_inside())?;
+            closing = work;
             let actions_clone = actions.clone();
             let (_root_h, _root_face) = rt.add(
                 RootMountPlugin {
@@ -199,8 +239,7 @@ impl WindowBuilder {
         let (face, input_inbox) = match setup_res {
             Ok(pair) => pair,
             Err(err) => {
-                shutdown_runtime(rt, clipboard.as_deref(), self.shutdown_timeout);
-                return Err(WindowError::Setup(err));
+                return finish(rt, clipboard.as_deref(), self.shutdown_timeout, closing, Err(err));
             }
         };
 
@@ -224,8 +263,7 @@ impl WindowBuilder {
             pictures,
             clipboard.clone(),
         );
-        shutdown_runtime(rt, clipboard.as_deref(), self.shutdown_timeout);
-        loop_res
+        finish(rt, clipboard.as_deref(), self.shutdown_timeout, closing, loop_res)
     }
 
     /// Mount `root` headlessly with the configured size, theme, and fonts, paint its initial
@@ -247,20 +285,52 @@ impl WindowBuilder {
     }
 }
 
-pub(crate) fn shutdown_runtime(rt: Runtime, clipboard: Option<&SystemClipboard>, timeout: Duration) -> bool {
+fn finish(
+    rt: Runtime,
+    clipboard: Option<&SystemClipboard>,
+    budget: Duration,
+    closing: Option<Closing>,
+    primary: Result<(), WindowError>,
+) -> Result<(), WindowError> {
     if let Some(cb) = clipboard {
         cb.close();
     }
+    let start = Instant::now();
+    let report_shutdown = closing.is_some();
+    let mut result = if let Some(work) = closing {
+        // outside the runtime: the window thread waits for one result. The
+        // single slot lets the worker return even if the deadline passes.
+        let (tx, rx) = mpsc::sync_channel(1);
+        rt.spawn_background("window closing work", async move {
+            let _ = tx.send(work.await);
+        });
+        rx.recv_timeout(budget.saturating_sub(start.elapsed()))
+            .unwrap_or_else(|why| {
+                let message = match why {
+                    mpsc::RecvTimeoutError::Timeout => "closing work timed out",
+                    mpsc::RecvTimeoutError::Disconnected => "closing work stopped without a result",
+                };
+                Err(WindowError::Window(message.into()))
+            })
+    } else {
+        Ok(())
+    };
     let end = rt.end_watch();
     drop(rt);
-    let finished = end.wait(timeout);
-    if !finished {
-        funga_stroma::log(&format!(
-            "mycena: runtime shutdown timed out after {} ms; some plugins did not finish cleanup",
-            timeout.as_millis()
-        ));
+    if !end.wait(budget.saturating_sub(start.elapsed())) {
+        let msg = format!("runtime shutdown timed out after a {} ms budget", budget.as_millis());
+        if report_shutdown && result.is_ok() {
+            result = Err(WindowError::Window(msg));
+        } else {
+            funga_stroma::log(&format!("mycena: {msg}"));
+        }
     }
-    finished
+    if primary.is_err()
+        && let Err(err) = &result
+    {
+        funga_stroma::log(&format!("mycena: {err}"));
+    }
+    primary.and(result)
 }
 
 fn sanitize_app_id(title: &str) -> String {
@@ -340,5 +410,57 @@ impl<C: Component> funga_stroma::Plugin for RootMountPlugin<C> {
 
     fn build(self, _key: funga_stroma::Key, s: &mut funga_stroma::Setup) -> Result<Self::Face, SetupError> {
         Ui::mount_root_with_window(self.root, &self.face, self.actions, self.theme, self.window_cmd, s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RefuseRoot;
+
+    impl Component for RefuseRoot {
+        type Face = ();
+
+        fn build(self, _: &mut Ui, _: &mut funga_stroma::Setup) -> Result<(), SetupError> {
+            Err(SetupError::new("root", "rejected by test", "try a different root"))
+        }
+    }
+
+    #[test]
+    fn failed_mount_still_closes_and_keeps_the_original_error() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let result = window("refused").run_with(|rt| {
+            let inside = rt.clone();
+            Ok((RefuseRoot, async move {
+                let _ = tx.send(inside.outside_handles());
+                Err(WindowError::Window("secondary".into()))
+            }))
+        });
+        assert!(matches!(result, Err(WindowError::Setup(_))), "{result:?}");
+        assert_eq!(rx.try_recv(), Ok(1));
+    }
+
+    #[test]
+    fn failed_close_is_reported() {
+        let rt = Runtime::builder().native_workers(2).build();
+        let work = async { Err(WindowError::Window("could not save".into())) };
+        let result = finish(rt, None, Duration::from_secs(2), Some(Box::pin(work)), Ok(()));
+        assert!(matches!(result, Err(WindowError::Window(reason)) if reason == "could not save"));
+    }
+
+    #[test]
+    fn stalled_close_cannot_hold_the_runtime_open() {
+        let rt = Runtime::builder().native_workers(2).build();
+        let end = rt.end_watch();
+        let result = finish(
+            rt,
+            None,
+            Duration::from_millis(50),
+            Some(Box::pin(std::future::pending())),
+            Ok(()),
+        );
+        assert!(matches!(result, Err(WindowError::Window(reason)) if reason.contains("closing work timed out")));
+        assert!(end.wait(Duration::from_secs(2)));
     }
 }

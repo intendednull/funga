@@ -16,6 +16,7 @@
 - The chat relay uses Armillaria WebSockets and chooses the next frame by priority after each live drain. Migrate length-prefixed TCP clients and remove `--sndbuf` as described in the [chat guide](apps/chat/README.md#relay-transport-in-02).
 - Breaking (0.2.0). Mycena windows take an `InputInbox` in place of `InputWay`. Replace `InputQueue::give` with `drain_offer` and return refused input to the queue. `MycenaWindowEvent` is non-exhaustive. Rebuild senders for `mycena/InputEvent@2`. The new `PasteKey` variant keeps a shortcut and its text together. See the [window migration guide](crates/funga-mycena/README.md#window-input-in-02).
 - Mycena waits for input room without polling. It bounds waiting clipboard copies, reads and text, preserves copy order across pastes and times out stalled reads and shutdown.
+- Mycena's `WindowBuilder::run_with` gives application setup access to the window runtime and waits for a closing future before shutdown. The existing `run(root)` form remains available. See [window setup and closing work](crates/funga-mycena/README.md#window-setup-and-closing-work).
 
 # 0.1.2
 

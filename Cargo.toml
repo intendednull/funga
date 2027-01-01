@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/chat/*", "checks/engine", "checks/modules", "checks/renamed"]
+members = ["crates/*", "apps/chat/*", "checks/engine", "checks/modules", "checks/renamed", "checks/window-app"]
 exclude = ["apps/chat/modules", "modules"]
 
 [workspace.package]
