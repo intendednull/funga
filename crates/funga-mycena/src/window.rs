@@ -4,7 +4,7 @@
 use crate::clipboard::{Held, PendingGet, RequestRefused, Said, SystemClipboard, Which};
 use crate::font::{FontBundle, FontError};
 use crate::host::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
-use crate::input_queue::{InputInbox, InputQueue};
+use crate::input_queue::{InputInbox, InputQueue, copies_text};
 use crate::proto::{ColorScheme, CursorShape, DisplayList, InputEvent, InputEventKind, Rect};
 use crate::raster::{CpuRasterizer, RasterError, RasterImage};
 use funga_stroma::{Read, SetupError};
@@ -347,6 +347,7 @@ struct Asked {
     until: Instant,
     by: InputEventKind,
     held: InputQueue,
+    missed_copies: u64,
     pending: Option<PendingGet>,
 }
 
@@ -423,9 +424,17 @@ impl WindowApp {
 
     fn send_input(&mut self, kind: InputEventKind) {
         if let Some(asked) = &mut self.asked {
-            // Assign sequence numbers only when these events leave the
-            // holding queue, after the paste they follow.
-            asked.held.push(InputEvent { seq: 0, ts_ns: 0, kind });
+            // Actual input sequence numbers are assigned on replay. Until
+            // then, mark where a refused copy fell among the held keys.
+            let copy = copies_text(&kind);
+            if !asked.held.push(InputEvent {
+                seq: asked.missed_copies,
+                ts_ns: 0,
+                kind,
+            }) && copy
+            {
+                asked.missed_copies = asked.missed_copies.saturating_add(1);
+            }
             return;
         }
         if pastes_from(&kind).is_some()
@@ -439,6 +448,7 @@ impl WindowApp {
                 until: Instant::now() + CLIPBOARD_WAIT,
                 by: kind,
                 held: InputQueue::default(),
+                missed_copies: 0,
                 pending: None,
             });
             self.input.after_inputs(move |ok| {
@@ -453,6 +463,9 @@ impl WindowApp {
         let Some(asked) = self.asked.as_mut().filter(|a| a.number == number) else {
             return;
         };
+        if !ok {
+            funga_stroma::log("mycena: paste skipped because earlier input could not be delivered");
+        }
         let request = if ok
             && Instant::now() < asked.until
             && let Some(which) = pastes_from(&asked.by)
@@ -493,10 +506,26 @@ impl WindowApp {
         for kind in with_clipboard(asked.by, answer) {
             self.send_now(kind);
         }
+        let mut missed = 0;
         asked.held.drain_offer(|ev| {
+            if ev.seq != missed {
+                self.missed_copy();
+                missed = ev.seq;
+            }
             self.send_input(ev.kind);
             Ok(())
         });
+        if missed != asked.missed_copies {
+            self.missed_copy();
+        }
+    }
+
+    fn missed_copy(&mut self) {
+        if let Some(asked) = &mut self.asked {
+            asked.missed_copies = asked.missed_copies.saturating_add(1);
+        } else {
+            self.input.missed_copy();
+        }
     }
 
     fn send_now(&mut self, kind: InputEventKind) {

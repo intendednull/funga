@@ -185,8 +185,10 @@ for a standalone runtime. Match `MycenaWindowEvent` with a fallback arm.
 
 The old `InputWay` room check could race another sender. The inbox now waits
 on the mailbox and for each handler's reply on a native task. For custom key
-filtering, put an actor in front of `raw_input`. Hand the request on with
-`hand_on` or wait for downstream handling before replying. This orders a
+filtering, put a handler group in front of `raw_input`. Use `hand_on` with
+`.declines_on(&target)` on that handler so it parks if another sender takes
+the last place. Without this declaration a refusal returns `Full` and the
+event fails. Alternatively, wait for downstream handling before replying. This orders a
 clipboard read after a host copy shortcut. It cannot wait for later actions in
 other components. Rebuild both ends for `mycena/InputEvent@2`. A window sends
 `InputEventKind::PasteKey` with the original key, modifiers, repeat flag and
