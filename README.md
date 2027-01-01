@@ -45,11 +45,13 @@ version of `rust-toolchain.toml` (plus Python 3 for `checks/shared-state.sh`):
 
     checks/lint.sh && checks/test.sh && checks/modules.sh
 
-Before pushing changes to apps, modules, examples, or docs, also run `checks/shared-state.sh`
-(or `checks/shared-state.sh --warn` for a summary without failing; `--self-test` checks its own
-fixtures). It flags unlabelled locks, atomics, OS threads, non-Stroma channels, and discarded
-`try_send` results; intentional cases carry `// outside the runtime: <owner>` or
-`// may be lost: <who recovers>`.
+CI runs `checks/shared-state.sh` and fails on unexplained locks, atomics, OS
+threads, non-Stroma channels and discarded `try_send` results in apps, modules,
+examples and Rust documentation blocks. This includes the chat relay, server and
+harness. Run the same command before pushing. For intentional cases, explain
+ownership with `// outside the runtime: <owner>` or recovery with
+`// may be lost: <who recovers>`. Use `--self-test` for the checker's fixtures
+and `--warn` for a local report that always exits successfully on findings.
 
 ## Licence
 

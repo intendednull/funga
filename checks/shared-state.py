@@ -41,7 +41,6 @@ import tempfile
 from dataclasses import dataclass
 from typing import Sequence
 
-EXCLUDED_PREFIXES: tuple[str, ...] = ()
 # Internal test fixtures (modules/test-*) and integration test suites (*/tests/*) are excluded,
 # matching crates/*/tests/ and checks/.
 TEST_FIXTURE_PREFIXES = ("modules/test-",)
@@ -1096,7 +1095,6 @@ def classify_target(rel: str) -> tuple[bool, bool]:
     """Return `(scan_code, scan_docs)` for a repo-relative path."""
     if (
         rel.startswith("in/")
-        or any(rel.startswith(p) for p in EXCLUDED_PREFIXES)
         or any(rel.startswith(p) for p in TEST_FIXTURE_PREFIXES)
         or "/tests/" in f"/{rel}"
     ):
@@ -1327,7 +1325,22 @@ let _ = to.try_send(Msg);
         )
         assert _escape_gha_prop("a,b:c%d.rs") == "a%2Cb%3Ac%25d.rs"
 
-    print("shared-state self-tests: 5/5 suites passed")
+        # 6. Exercise repository discovery, including the former relay exclusions.
+        paths = [
+            "apps/chat/relay/src/lib.rs",
+            "apps/chat/relay-server/src/main.rs",
+            "apps/chat/harness/src/client.rs",
+            "crates/example/examples/window.rs",
+        ]
+        for path in paths:
+            write(path, "fn send() { let _ = wake.try_send(Notice); }\n")
+        flagged = {f.path for f in scan_repo(tmp) if f.category == "lost-send"}
+        assert set(paths) <= flagged, f"missing targets: {set(paths) - flagged}"
+        for path in paths:
+            write(path, "fn send() {\n    // may be lost: work stays queued for the next wake\n    let _ = wake.try_send(Notice);\n}\n")
+        assert not any(f.path in paths for f in scan_repo(tmp)), "explained wake flagged"
+
+    print("shared-state self-tests: 6/6 suites passed")
     return 0
 
 
