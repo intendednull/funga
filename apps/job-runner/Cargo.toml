@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "job-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+funga-stroma = "=0.1.2"
