@@ -56,12 +56,6 @@ jobs:
       - run: checks/${{ matrix.check }}.sh
       - if: matrix.check == 'modules'
         run: checks/sweeps.sh
-      - name: Compare both relay revisions on one runner for issue 43
-        if: matrix.check == 'timing' && github.event_name == 'pull_request' && github.head_ref == 'rush/43-relay-cost' && github.event.pull_request.head.repo.full_name == github.repository
-        timeout-minutes: 15
-        run: |
-          git fetch --no-tags --depth=1 origin 068934cf8b99fb3d0b023501119aec0359e773e1
-          bash apps/chat/relay-server/compare.sh
       - name: Keep the packages, to compare a release with
         if: matrix.check == 'package'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
