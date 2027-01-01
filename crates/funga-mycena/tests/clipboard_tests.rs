@@ -168,3 +168,46 @@ fn the_middle_button_pastes_where_it_is_pressed() {
         "there is no field there"
     );
 }
+
+#[cfg(feature = "window")]
+#[test]
+fn stalled_system_clipboard_bounds_copies_and_reads_and_closes_promptly() {
+    use funga_mycena::clipboard::{Held, Said, Which};
+    use funga_mycena::verify::test_clipboard;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let (entered, blocked) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let cb = test_clipboard(1, 4, move || {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    })
+    .unwrap();
+    cb.get(Which::Copied, |_| {});
+    blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+    let read = || {
+        let (tx, rx) = mpsc::channel();
+        cb.get(Which::Copied, move |v| {
+            let _ = tx.send(v);
+        });
+        rx
+    };
+    cb.copied("one");
+    let first = read();
+    assert_eq!(read().try_recv().unwrap(), Said::Holds(None));
+    cb.copied("ééé");
+    cb.copied("two");
+    assert_eq!(
+        first.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Said::Holds(Some(Held {
+            text: Some("one".into()),
+            picture: None
+        }))
+    );
+    let next = read();
+    let start = Instant::now();
+    cb.close();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(next.try_recv().unwrap(), Said::Holds(None));
+    release.send(()).unwrap();
+}

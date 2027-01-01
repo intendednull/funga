@@ -72,6 +72,8 @@ pub use host::{
     MycenaConfig, MycenaFace, MycenaHost, MycenaPlugin, RemoveView, SET_VIEWS_QUEUE, ScrollCmd, ScrollCmdKind, SetView,
     SetViews, SizeStep, TakeKeys, TextStyles, WindowCmd, bind_fragment_view,
 };
+#[cfg(feature = "host")]
+pub use input_queue::InputInbox;
 pub use layout::{
     LayoutExtras, LayoutInput, LayoutOutput, ScrollBoxLayoutInfo, TextInputCaret, TextRun, VirtualListLayoutInfo,
     layout, layout_with_extras,

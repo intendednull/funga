@@ -1618,3 +1618,49 @@ fn run_adversarial_inner(
 
     Ok(report)
 }
+
+/// Exercise the real clipboard queue with a controllable in-memory backend.
+/// The hook runs on the clipboard worker immediately before each read.
+#[cfg(feature = "window")]
+pub fn test_clipboard(
+    max_gets: usize,
+    max_text_bytes: usize,
+    before_read: impl FnMut() + Send + 'static,
+) -> std::io::Result<crate::clipboard::SystemClipboard> {
+    use crate::clipboard::{ClipboardBackend, GetOutcome, Held, QueueLimits, SystemClipboard, Which};
+    struct Memory<F> {
+        copied: Option<String>,
+        selected: Option<String>,
+        before_read: F,
+    }
+    impl<F: FnMut() + Send + 'static> ClipboardBackend for Memory<F> {
+        fn put(&mut self, which: Which, text: String) {
+            match which {
+                Which::Copied => self.copied = Some(text),
+                Which::Selected => self.selected = Some(text),
+            }
+        }
+        fn get(&mut self, which: Which, _later: &mut dyn FnMut()) -> GetOutcome {
+            (self.before_read)();
+            let text = match which {
+                Which::Copied => &self.copied,
+                Which::Selected => &self.selected,
+            };
+            GetOutcome::Held(Held {
+                text: text.clone(),
+                picture: None,
+            })
+        }
+    }
+    SystemClipboard::with_backend(
+        Memory {
+            copied: None,
+            selected: None,
+            before_read,
+        },
+        QueueLimits {
+            max_gets,
+            max_text_bytes,
+        },
+    )
+}

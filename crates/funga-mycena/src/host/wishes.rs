@@ -187,7 +187,10 @@ impl MycenaHost {
             return false;
         };
         let press = match event {
-            InputEventKind::KeyDown { key, modifiers, repeat } => KeyPress {
+            InputEventKind::KeyDown { key, modifiers, repeat }
+            | InputEventKind::PasteKey {
+                key, modifiers, repeat, ..
+            } => KeyPress {
                 key: key.clone(),
                 modifiers: modifiers | modifier(key),
                 repeat: *repeat,

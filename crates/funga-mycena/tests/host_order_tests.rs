@@ -689,12 +689,10 @@ fn input_queue_does_not_cancel_wheel_reversal_at_top_edge() {
             },
         });
     }
-    q.give(
-        || true,
-        |e| {
-            h.handle_input(e);
-        },
-    );
+    q.drain_offer(|e| {
+        h.handle_input(e);
+        Ok(())
+    });
     assert_eq!(h.scroll_offset_px("v"), Some(40.0));
 }
 
