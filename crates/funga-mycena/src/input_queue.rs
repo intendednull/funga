@@ -42,7 +42,7 @@ struct InFlight {
 
 /// Bounded FIFO queue for window input that folds consecutive moves, wheel steps, and resizes.
 ///
-/// Tracks the single event currently in flight in [`Self::take_next`] so count, byte, and
+/// Charges the single event currently in flight so count, byte, and
 /// single-picture budgets hold strictly across backpressure and refusals.
 pub struct InputQueue {
     waiting: VecDeque<InputEvent>,
@@ -185,8 +185,15 @@ impl InputQueue {
     }
 }
 
+pub(crate) fn copies_text(kind: &InputEventKind) -> bool {
+    use crate::host::{MOD_CTRL, MOD_META};
+    matches!(kind, InputEventKind::KeyDown { key, modifiers, .. }
+        if modifiers & (MOD_CTRL | MOD_META) != 0 && matches!(key.as_str(), "C" | "c" | "X" | "x"))
+}
+
 struct InboxState {
     queue: InputQueue,
+    copy_refused: bool,
     after_inputs: Option<Box<dyn FnOnce(bool) + Send>>,
     sender_closed: bool,
     receiver_closed: bool,
@@ -206,6 +213,7 @@ impl InboxInner {
         Arc::new(Self {
             state: Mutex::new(InboxState {
                 queue: InputQueue::with_bounds(bounds),
+                copy_refused: false,
                 after_inputs: None,
                 sender_closed: false,
                 receiver_closed: false,
@@ -264,7 +272,11 @@ impl InputInbox {
             if st.sender_closed || st.receiver_closed {
                 return false;
             }
+            let copy = copies_text(&event.kind);
             let accepted = st.queue.push(event);
+            if copy {
+                st.copy_refused = !accepted;
+            }
             let waker = if accepted { st.next_waker.take() } else { None };
             (accepted, waker)
         };
@@ -292,10 +304,19 @@ impl InputInbox {
         false
     }
 
+    #[cfg(feature = "window")]
+    pub(crate) fn missed_copy(&self) {
+        self.inner.state.lock().copy_refused = true;
+    }
+
     /// The window holds later input until this request resolves or expires.
     /// A new request supersedes an expired one still behind stalled input.
     #[cfg(feature = "window")]
     pub(crate) fn after_inputs(&self, ready: impl FnOnce(bool) + Send + 'static) {
+        if self.target_gone() {
+            ready(false);
+            return;
+        }
         let wake = {
             let mut state = self.inner.state.lock();
             if state.sender_closed || state.receiver_closed {
@@ -303,7 +324,8 @@ impl InputInbox {
                 ready(false);
                 return;
             }
-            state.after_inputs = Some(Box::new(ready));
+            let refused = std::mem::take(&mut state.copy_refused);
+            state.after_inputs = Some(Box::new(move |ok| ready(ok && !refused)));
             state.next_waker.take()
         };
         if let Some(waker) = wake {
@@ -382,14 +404,23 @@ fn forward_loop(inner: Arc<InboxInner>, to: To<InputEvent>) -> impl Future<Outpu
                 }
                 Next::Input(event) => event,
             };
+            let copy = copies_text(&event.kind);
             let delivery = async { to.start_ask(event).await?.await };
             let result = send_until_sender_closed(&inner, delivery).await;
             inner.state.lock().queue.complete_in_flight();
             match result {
                 None => break,
-                Some(Ok(())) => {}
-                Some(Err(err @ (CallError::TooLarge { .. } | CallError::Failed(_) | CallError::Crashed(_)))) => {
-                    acknowledged = false;
+                Some(Ok(())) => {
+                    if copy {
+                        acknowledged = true;
+                    }
+                }
+                Some(Err(
+                    err @ (CallError::Full | CallError::TooLarge { .. } | CallError::Failed(_) | CallError::Crashed(_)),
+                )) => {
+                    if copy {
+                        acknowledged = false;
+                    }
                     failures = failures.saturating_add(1);
                     if failures.is_power_of_two() {
                         funga_stroma::log(&format!("mycena: {failures} input event(s) failed: {err}"));
@@ -669,6 +700,155 @@ mod tests {
         ctrl.release();
         assert!(early.is_err());
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (true, false));
+    }
+
+    #[cfg(feature = "window")]
+    fn copy_key() -> InputEventKind {
+        InputEventKind::KeyDown {
+            key: "c".into(),
+            modifiers: crate::host::MOD_CTRL,
+            repeat: false,
+        }
+    }
+
+    #[cfg(feature = "window")]
+    fn paste_allowed(rt: &Runtime, inbox: &InputInbox) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        inbox.after_inputs(move |ok| tx.send(ok).unwrap());
+        rt.run_until_settled(2000);
+        rx.try_recv().unwrap()
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn paste_barrier_sees_a_refused_copy_before_it() {
+        let rt = Runtime::stepped(77);
+        let (_, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue { places: 1, bytes: 256 },
+                    ctrl: GateControl::new(false),
+                },
+                "sink",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime_with_bounds(
+            to,
+            &rt,
+            QueueBounds {
+                max_inputs: 1,
+                max_bytes: 1024,
+            },
+        );
+        assert!(inbox.push(make_ev(1, key("k"))));
+        assert!(!inbox.push(make_ev(2, copy_key())));
+        assert!(!paste_allowed(&rt, &inbox));
+        assert!(inbox.push(make_ev(3, copy_key())));
+        assert!(paste_allowed(&rt, &inbox));
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn paste_barrier_can_recover_after_an_unrelated_oversize_event() {
+        let rt = Runtime::stepped(78);
+        let (_, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue { places: 1, bytes: 256 },
+                    ctrl: GateControl::new(false),
+                },
+                "sink",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime(to, &rt);
+        assert!(inbox.push(make_ev(1, text(&"x".repeat(512)))));
+        assert!(inbox.push(make_ev(2, copy_key())));
+        assert!(paste_allowed(&rt, &inbox));
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn paste_barrier_refuses_an_idle_removed_target() {
+        let rt = Runtime::stepped(79);
+        let (handle, to) = rt
+            .add(
+                GatedReceiver {
+                    queue: Queue { places: 1, bytes: 256 },
+                    ctrl: GateControl::new(false),
+                },
+                "sink",
+            )
+            .unwrap();
+        let inbox = InputInbox::on_runtime(to, &rt);
+        rt.run_until_settled(2000);
+        rt.remove(handle);
+        assert!(!paste_allowed(&rt, &inbox));
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn paste_barrier_tracks_a_filter_when_a_rival_takes_the_last_place() {
+        #[derive(Debug, Default, Clone, PartialEq, funga_stroma::State)]
+        #[state(name = "input_test/Filter@1", key=())]
+        struct Filtering;
+        struct Filter(To<InputEvent>, bool);
+        impl Plugin for Filter {
+            type Face = To<InputEvent>;
+            fn build(self, _: Key, s: &mut Setup) -> Result<Self::Face, SetupError> {
+                let incoming = s.private_message::<InputEvent>(());
+                let state = s.private_state_with((), Filtering);
+                let group = s.group(state).on_with(
+                    incoming,
+                    |m: In<InputEvent>, _: &Filtering, to: To<InputEvent>| {
+                        let (event, asker) = m.into_parts();
+                        to.hand_on(event, asker)
+                    },
+                    self.0,
+                );
+                if self.1 {
+                    group.declines_on(&self.0);
+                }
+                Ok(incoming)
+            }
+        }
+        for park in [false, true] {
+            let rt = Runtime::builder().native_workers(3).build();
+            let ctrl = GateControl::new(true);
+            let (_, to) = rt
+                .add(
+                    GatedReceiver {
+                        queue: Queue { places: 1, bytes: 256 },
+                        ctrl: ctrl.clone(),
+                    },
+                    "sink",
+                )
+                .unwrap();
+            let (_, filter) = rt.add(Filter(to, park), "filter").unwrap();
+            let inbox = InputInbox::on_runtime(filter, &rt);
+            to.try_send(make_ev(1, InputEventKind::FocusGained)).unwrap();
+            ctrl.wait_in_gate();
+            to.try_send(make_ev(2, text("rival"))).unwrap();
+            assert!(inbox.push(make_ev(3, copy_key())));
+            let (tx, rx) = std::sync::mpsc::channel();
+            inbox.after_inputs(move |ok| {
+                let _ = tx.send(ok);
+            });
+            let early = rx.recv_timeout(Duration::from_millis(200));
+            ctrl.release();
+            if park {
+                assert!(early.is_err());
+                assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            } else {
+                assert_eq!(early, Ok(false));
+            }
+            assert!(inbox.push(make_ev(4, key("z"))));
+            let expected = if park {
+                vec![text("rival"), copy_key(), key("z")]
+            } else {
+                vec![text("rival"), key("z")]
+            };
+            assert_eq!(ctrl.wait_for_count(expected.len()), expected);
+        }
     }
 
     #[test]
