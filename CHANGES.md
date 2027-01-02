@@ -1,22 +1,134 @@
 # Unreleased
 
-- Xylaria gives each process and PTY run its own scope. Reusing a name no longer lets a late completion remove the new run. A registry crash preserves the committed index and counts. After `StopAll`, both input and EOF are refused.
-- Breaking change for `ProcessEvent` (`process/Event@3`). Match the new `why` field of `Output::LineTooLong` to distinguish `LineLimit::Spec` from `LineLimit::ReceiverQueue`. Previews fit the receiver budget. PTY output is split to fit even a one-place queue. A receiver too small for control events is refused.
-- A PTY resize updates the selected run and its public size together. `KillWait` reports survivors as `Left`. If the leader exited on its own, `Gone` leaves any background jobs it started alone. Removal of the plugin can interrupt the wait with a call error while cleanup continues.
+# 0.2.0
 
-- A handler group can now own two state slots at once: `s.group((a, b))`, natively and in WebAssembly modules. Each handler borrows the two states right after its trigger in any of the four `&`/`&mut` combinations. Both states commit together on `Ok`, roll back together on `Err`, and keep their last committed values on a crash. A turn that changes only one state does not wake watchers of the other, and a downstream handler watching both sees both new values in one pass. Passing the same slot twice fails setup. If you wrote `s.group::<S>(slot)`, use `s.group(slot)` so the builder can infer the slot type.
-- `Asker::if_gone` lets a handler handing a request on with `hand_on` supply a fallback reply when the target is gone — whether missing at hand-off or removed before it can answer. A panic in the fallback settles the caller with `CallError::Crashed` without taking down the settling thread.
-- Under the `faults` test feature, `Fault::Panic` injects a handler crash just before commit so tests can check that committed states stay intact and uncommitted writes vanish.
-- Breaking (0.2.0): Family sends and asks report `Gone` for absent keys instead of creating a mailbox. For a starting member, immediate admission reports `Full`. Native tasks can wait for the server with `send`, `start_ask` or `ask`. Removing the pending row ends the wait. For early sends, replace `s.for_each_in(rows, build)` with `s.for_each_serving(rows, &[&pings], build)`. Without this declaration a missing server is absent.
-- Native tasks can wait for a server without sending via `ToFamily::wait_for_member`. Armillaria waits for the outbound mailbox before delivering the first frame or reporting `Opened`.
-- Use `.declines_on(&to)` in place of `.declines_on::<M>(&to)`. Native handlers can use `.declines_on(&family)` and `send_or_decline` to retry when a member becomes available. In Wasm, use `try_send_dynamic` or `ask` for dynamic keys. A guest's `target()` is lazy and reports admission errors on the awaited operation.
-- Armillaria now commits live connection IDs and counts together, retries rolled-back end notices and closes the connection if a last-look callback panics.
-- Mycena isolates display, clipboard and action callbacks. View flushes, fragment retries and picture decoding recover after a handler crash or rollback. Pixel store updates wait for commit.
-- Breaking (0.2.0). Armillaria's `ConnBuffers::drained_to` returns `true` at the requested threshold while the connection is open. Stop writing on `false`, which means the connection ended or was missing. A failed write marks the connection closed before waking waiters. Use `Transport::with_events` for lifecycle notifications.
-- The chat relay uses Armillaria WebSockets and chooses the next frame by priority after each live drain. Migrate length-prefixed TCP clients and remove `--sndbuf` as described in the [chat guide](apps/chat/README.md#relay-transport-in-02).
-- Breaking (0.2.0). Mycena windows take an `InputInbox` in place of `InputWay`. Replace `InputQueue::give` with `drain_offer` and return refused input to the queue. `MycenaWindowEvent` is non-exhaustive. Rebuild senders for `mycena/InputEvent@2`. The new `PasteKey` variant keeps a shortcut and its text together. See the [window migration guide](crates/funga-mycena/README.md#window-input-in-02).
-- Mycena waits for input room without polling. It bounds waiting clipboard copies, reads and text, preserves copy order across pastes and times out stalled reads and shutdown.
-- Mycena's `WindowBuilder::run_with` gives application setup access to the window runtime and waits for a closing future before shutdown. The existing `run(root)` form remains available. See [window setup and closing work](crates/funga-mycena/README.md#window-setup-and-closing-work).
+Update the Funga crates you use together to `0.2`. Rebuild native and
+WebAssembly callers that exchange process events or window input. The
+[standalone job runner](apps/job-runner/README.md) intentionally exercises
+the earlier published Stroma 0.1.2 guide.
+
+## Stroma
+
+- A group can commit two state slots together on native and WebAssembly.
+  Use `s.group((a, b))`. A handler takes the two states after its trigger,
+  each as a shared or mutable reference. A failed turn rolls both back.
+  A watcher of both sees the pair in one pass. Only changed inputs wake
+  watchers. Using the same slot twice is a setup error.
+- For a single slot, change `s.group::<S>(slot)` to `s.group(slot)`. For
+  backpressure, change `.declines_on::<M>(&to)` to `.declines_on(&to)`.
+  Native groups can also declare `.declines_on(&family)`.
+- Native handlers can use `asker.if_gone(fallback)` before `hand_on`.
+  If the target is gone, the caller gets the fallback after the forwarding
+  turn commits. A panic in that callback gives the caller `CallError::Crashed`.
+- The `faults` test feature adds `Fault::Panic` to simulate a handler crash
+  immediately before commit.
+
+### Migrating family sends
+
+An absent key now returns `Gone` without creating a mailbox. For a child
+that will serve a specific family, declare the association in the setup
+that mounts the child. For example, replace `s.for_each_in(rows, build)`
+with the following when the child serves `pings`.
+
+```rust
+s.for_each_serving(rows, &[&pings], build);
+```
+
+While a declared member starts, immediate admission reports `Full`.
+Native tasks can wait with `send`, `start_ask` or `ask`, or just wait for
+readiness with `pings.wait_for_member(key).await?`. Removal ends the wait.
+Native handlers can use `send_or_decline` with the declared family.
+In WebAssembly, use `try_send_dynamic` or `ask` for a dynamic key. A guest
+`target()` is lazy and reports admission errors on the awaited operation.
+Upgrade the host alongside these guests. Calls by family key use the new
+`OP_CALL_FAMILY` wire operation. Native applications should use
+`ToFamily::wait_for_member` for readiness. The engine renamed its own `wait_for_member` to
+`wait_for_family_member`, which takes a family, encoded key and mounting row.
+
+## Xylaria
+
+- Processes and PTYs now have a scope per run. A late completion cannot
+  remove a replacement with the same name. Registry state and counts
+  survive a handler crash together. After `StopAll`, input and EOF are refused.
+- PTY output splits to fit a one-place queue. Resize updates the selected
+  run and its public size together. `KillWait` reports survivors as `Left`.
+  If the leader already exited on its own, `Gone` leaves its background jobs
+  alone. Plugin removal can interrupt the call while cleanup continues.
+
+### Migrating process output
+
+`ProcessEvent` now uses `process/Event@3`. Match the new `why` field to
+choose which limit to adjust. If you only inspect the preview, use
+`Output::LineTooLong { head, .. }`.
+
+```rust
+use funga_xylaria::{LineLimit, Output};
+
+fn limiting_setting(output: &Output) -> Option<&'static str> {
+    match output {
+        Output::LineTooLong { why: LineLimit::Spec, .. } => Some("Spec::max_line"),
+        Output::LineTooLong { why: LineLimit::ReceiverQueue, .. } => Some("receiver bytes per place"),
+        _ => None,
+    }
+}
+```
+
+Previews fit the receiver budget and can be empty. The next line still
+arrives. A receiver too small for a control event is refused during setup
+or when the actual child name becomes known. See [process output](crates/funga-xylaria/README.md#process-output-in-02).
+
+## Armillaria and the chat relay
+
+- The transport waits for the outbound mailbox before reporting `Opened`.
+  Live connection IDs and counts commit together. A rolled-back end notice
+  is retried. A last-look callback panic closes the connection. Use
+  `Transport::with_events` for lifecycle notifications.
+- `ConnBuffers::drained_to` now returns a boolean. A missing or ended
+  connection returns `false`. A failed write no longer looks like a
+  successful drain. In a writer loop, replace the unconditional wait
+  `buffers.drained_to(conn, 0).await;` with a check before the next write.
+
+```rust
+if !buffers.drained_to(conn, 0).await {
+    break;
+}
+```
+
+The chat relay uses Armillaria WebSockets and chooses the next frame by
+priority after each live drain. Migrate length-prefixed TCP clients and
+remove `--sndbuf` as described in the [chat guide](apps/chat/README.md#relay-transport-in-02).
+
+## Mycena
+
+- `window(...).run(root)` still works. Use `run_with` to set up application
+  services on the window runtime and await closing work before shutdown.
+  See [window setup and closing work](crates/funga-mycena/README.md#window-setup-and-closing-work).
+- The window waits for input room without polling and bounds queued
+  clipboard reads, copies, text and shutdown time. A paste waits for
+  the host to handle preceding input.
+- Callback panics are isolated. Mount changes can replay after a failed
+  flush. Fragment bindings retain a pending view on `Full` and schedule
+  an immediate retry and a fallback timer. Picture pixels enter the store
+  at commit.
+
+### Migrating window input
+
+Pass an `InputInbox` to `run_window_loop` in place of `InputWay`. With a
+standalone runtime, construct it using
+`let inbox = funga_mycena::InputInbox::on_runtime(face.raw_input, &rt);`.
+For a plugin use `InputInbox::connect(face.raw_input, &s.native_tasks())`
+and handle the result.
+
+`InputQueue::push` now returns a boolean. For example, replace a callback
+returning `()` like `|event| queue.push(event)` with
+`|event| { if !queue.push(event) { report_refusal(); } }`, using your
+application's refusal handler. Replace `InputQueue::give` with
+`drain_offer` and return `Err(event)` to retain a refused input at the front.
+
+Match `MycenaWindowEvent` with a fallback arm. Update both ends to
+`mycena/InputEvent@2` and handle `InputEventKind::PasteKey`, which carries
+the shortcut and text together. See [window input](crates/funga-mycena/README.md#window-input-in-02)
+for key filtering and clipboard ordering.
 
 # 0.1.2
 

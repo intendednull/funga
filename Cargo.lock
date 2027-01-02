@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "funga-armillaria"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "funga-mycena"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "funga-mycena-pictures",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "funga-mycena-pictures"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "funga-stroma",
  "gif",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "funga-stroma-core",
  "funga-stroma-macros",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-task",
  "crossbeam-deque",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma-host"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-task",
  "funga-stroma",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma-macros"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "funga-stroma-wire"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "funga-trametes"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "funga-stroma",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "funga-xylaria"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-io",
