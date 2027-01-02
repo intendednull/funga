@@ -46,8 +46,8 @@ class GateTests(unittest.TestCase):
         workspace = '[workspace.package]\nversion="1.2.3"\n[workspace.dependencies]\n'
         workspace += ''.join(f'{name} = {{version="=1.2.3"}}\n' for name in CRATES)
 
-        def check(tag="v1.2.3", head=SHA, tagged=SHA, manifest=workspace, notes="# 1.2.3\nOK"):
-            with (patch.object(release, "git", side_effect=[head, "", tagged]),
+        def check(tag="v1.2.3", head=SHA, tagged=SHA, kind="tag", manifest=workspace, notes="# 1.2.3\nOK"):
+            with (patch.object(release, "git", side_effect=[head, "", kind, tagged]),
                   patch.object(release.subprocess, "run") as ancestry,
                   patch.object(Path, "read_text", side_effect=[manifest, notes])):
                 result = release.version_and_notes(SHA, tag, CRATES)
@@ -55,10 +55,28 @@ class GateTests(unittest.TestCase):
                 return result
 
         self.assertEqual(check(), (VERSION, "OK"))
-        for bad in [dict(tag="v1.2.4"), dict(head=OTHER), dict(tagged=OTHER),
+        for bad in [dict(tag="v1.2.4"), dict(head=OTHER), dict(tagged=OTHER), dict(kind="commit"),
                     dict(manifest=workspace.replace("=1.2.3", "=1.2.2")), dict(notes="# Unreleased\n")]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check(**bad)
+
+    def test_retry_checks_published_page_and_preserves_existing_content(self):
+        page = dict(name=VERSION, tagName="v" + VERSION, isDraft=False, publishedAt="2026-01-01",
+                    isPrerelease=False, body="First\r\nSecond\r\n")
+        args = SimpleNamespace(sha=SHA, tag="v" + VERSION, crates=CRATES)
+        for change in [{}, dict(isDraft=True), dict(publishedAt=None), dict(body="other"),
+                       dict(name="wrong"), dict(tagName="wrong"), dict(isPrerelease=True)]:
+            response = SimpleNamespace(returncode=0, stdout=json.dumps(page | change))
+            with (self.subTest(change=change),
+                  patch.object(release, "version_and_notes", return_value=(VERSION, "First\nSecond")),
+                  patch.object(release.subprocess, "run", return_value=response) as call):
+                if change:
+                    with self.assertRaisesRegex(ValueError, "existing release"):
+                        release.release_page(args)
+                else:
+                    release.release_page(args)
+                call.assert_called_once()
+                self.assertEqual(call.call_args.args[0][:3], ["gh", "release", "view"])
 
     def test_only_complete_runs_at_the_selected_revision(self):
         for workflow, event, names in [("nightly", "schedule", release.NIGHTLY), ("ci", "push", release.CI)]:

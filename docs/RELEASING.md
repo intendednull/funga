@@ -91,7 +91,9 @@ indexed version is skipped. Wait if the registry has the version but the
 index has yet to catch up. Stop on a different checksum or a yanked
 version. Never move a tag. A code fix needs a new revision and version.
 Separate jobs verify downloads, build a clean consumer and write the
-release page. Only the last job has repository write access.
+release page. A retry accepts an existing page only if it is published
+with the expected tag, title, prerelease status and notes. Resolve any
+mismatch before retrying. Only the last job has repository write access.
 
 ## Manual fallback
 

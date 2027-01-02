@@ -63,6 +63,7 @@ def version_and_notes(sha, tag, crates):
         require(workspace["dependencies"][name]["version"] == "=" + version, f"stale pin for {name}")
     if tag is not None:
         require(tag == "v" + version, "tag/version mismatch")
+        require(git("cat-file", "-t", f"refs/tags/{tag}") == "tag", "expected an annotated tag")
         require(git("rev-parse", f"refs/tags/{tag}^{{commit}}") == sha, "tag points elsewhere")
     parts = re.split(r"^# ", Path("CHANGES.md").read_text(), flags=re.M)
     notes = [s.partition("\n")[2].strip() for s in parts[1:] if s.partition("\n")[0] == version]
@@ -106,9 +107,33 @@ def compare(args):
     print("All rebuilt packages match CI")
 
 
+def check_page(page, version, notes):
+    require(page["tagName"] == "v" + version and page["name"] == version
+            and page["isDraft"] is False and page["publishedAt"]
+            and page["isPrerelease"] == ("-" in version)
+            and page["body"].replace("\r\n", "\n").strip() == notes,
+            "existing release does not match the published version and notes")
+
+
+def release_page(args):
+    require(args.tag, "missing tag")
+    version, notes = version_and_notes(args.sha, args.tag, args.crates)
+    fields = "tagName,name,body,isDraft,publishedAt,isPrerelease"
+    view = ["gh", "release", "view", args.tag, "-R", REPO, "--json", fields]
+    page = subprocess.run(view, capture_output=True)
+    if page.returncode:
+        # Creation never edits an existing page. Confirm its published state afterwards.
+        flags = ["--prerelease"] if "-" in version else []
+        subprocess.run(["gh", "release", "create", args.tag, "-R", REPO, "--verify-tag",
+                        "--title", version, "--notes-file", "-", *flags], input=notes.encode(), check=True)
+        page = subprocess.run(view, capture_output=True, check=True)
+    check_page(json.loads(page.stdout), version, notes)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "compare"])
+    commands = {"prepare": prepare, "compare": compare, "page": release_page}
+    parser.add_argument("command", choices=commands)
     parser.add_argument("out", type=Path)
     parser.add_argument("crates", nargs="+")
     parser.add_argument("--sha")
@@ -116,6 +141,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path)
     opts = parser.parse_args()
     try:
-        (prepare if opts.command == "prepare" else compare)(opts)
+        commands[opts.command](opts)
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Release check failed: {exc}\n")
