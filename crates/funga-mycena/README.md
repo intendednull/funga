@@ -14,8 +14,8 @@ Add both crates to `Cargo.toml` with Mycena's `window` feature:
 
 ```toml
 [dependencies]
-funga-mycena = { version = "0.1", features = ["window"] }
-funga-stroma = "0.1"
+funga-mycena = { version = "0.2", features = ["window"] }
+funga-stroma = "0.2"
 ```
 
 On Linux with X11, opening a window requires `libxkbcommon-x11`, which most desktop systems already provide.

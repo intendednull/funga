@@ -4,23 +4,23 @@ members = ["crates/*", "apps/chat/*", "checks/engine", "checks/modules", "checks
 exclude = ["apps/chat/modules", "modules"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/intendednull/funga"
 
 [workspace.dependencies]
-funga-armillaria = { path = "crates/funga-armillaria", version = "=0.1.2" }
-funga-mycena = { path = "crates/funga-mycena", version = "=0.1.2" }
-funga-mycena-pictures = { path = "crates/funga-mycena-pictures", version = "=0.1.2" }
-funga-stroma = { path = "crates/funga-stroma", version = "=0.1.2" }
-funga-stroma-core = { path = "crates/funga-stroma-core", version = "=0.1.2" }
-funga-stroma-host = { path = "crates/funga-stroma-host", version = "=0.1.2" }
-funga-stroma-macros = { path = "crates/funga-stroma-macros", version = "=0.1.2" }
-funga-stroma-wire = { path = "crates/funga-stroma-wire", version = "=0.1.2" }
-funga-trametes = { path = "crates/funga-trametes", version = "=0.1.2" }
-funga-xylaria = { path = "crates/funga-xylaria", version = "=0.1.2" }
+funga-armillaria = { path = "crates/funga-armillaria", version = "=0.2.0" }
+funga-mycena = { path = "crates/funga-mycena", version = "=0.2.0" }
+funga-mycena-pictures = { path = "crates/funga-mycena-pictures", version = "=0.2.0" }
+funga-stroma = { path = "crates/funga-stroma", version = "=0.2.0" }
+funga-stroma-core = { path = "crates/funga-stroma-core", version = "=0.2.0" }
+funga-stroma-host = { path = "crates/funga-stroma-host", version = "=0.2.0" }
+funga-stroma-macros = { path = "crates/funga-stroma-macros", version = "=0.2.0" }
+funga-stroma-wire = { path = "crates/funga-stroma-wire", version = "=0.2.0" }
+funga-trametes = { path = "crates/funga-trametes", version = "=0.2.0" }
+funga-xylaria = { path = "crates/funga-xylaria", version = "=0.2.0" }
 arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 async-channel = "2"
 async-io = "2"
