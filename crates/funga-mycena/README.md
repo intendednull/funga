@@ -239,8 +239,8 @@ on the mailbox and for each handler's reply on a native task. For custom key
 filtering, put a handler group in front of `raw_input`. Use `hand_on` with
 `.declines_on(&target)` on that handler so it parks if another sender takes
 the last place. Without this declaration a refusal returns `Full` and the
-event fails. Alternatively, wait for downstream handling before replying. This orders a
-clipboard read after a host copy shortcut. It cannot wait for later actions in
+event fails. Alternatively, wait for downstream handling before replying.
+This orders a clipboard read after a host copy shortcut. It cannot wait for later actions in
 other components. Rebuild both ends for `mycena/InputEvent@2`. A window sends
 `InputEventKind::PasteKey` with the original key, modifiers, repeat flag and
 text. Captured shortcuts go to `TakeKeys` without updating the clipboard.
@@ -253,8 +253,11 @@ selection.
 and `refused()` to distinguish them. The inbox and the separate queue holding
 input behind a paste each allow 65,536 events, 64 MiB of estimated payload and
 one picture. Input in flight counts against the limit. A receiver can have a
-smaller message budget. Permanent delivery failures are logged. If you use
-`InputQueue` directly, replace `give` with `drain_offer`. Return the original
+smaller message budget. Permanent delivery failures are logged.
+
+If you use `InputQueue` directly, its `push` method now returns `bool`
+instead of `()`. Handle `false` when an event exceeds the queue bounds.
+Replace `give` with `drain_offer`. Return the original
 event in `Err(event)` on refusal so it remains first.
 
 The system clipboard keeps up to 32 waiting reads and one waiting copy for

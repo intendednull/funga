@@ -40,6 +40,10 @@ readiness with `pings.wait_for_member(key).await?`. Removal ends the wait.
 Native handlers can use `send_or_decline` with the declared family.
 In WebAssembly, use `try_send_dynamic` or `ask` for a dynamic key. A guest
 `target()` is lazy and reports admission errors on the awaited operation.
+Upgrade the host alongside these guests. Calls by family key use the new
+`OP_CALL_FAMILY` wire operation. Native applications should use
+`ToFamily::wait_for_member` for readiness. The engine renamed its own `wait_for_member` to
+`wait_for_family_member`, which takes a family, encoded key and mounting row.
 
 ## Xylaria
 
@@ -113,8 +117,13 @@ Pass an `InputInbox` to `run_window_loop` in place of `InputWay`. With a
 standalone runtime, construct it using
 `let inbox = funga_mycena::InputInbox::on_runtime(face.raw_input, &rt);`.
 For a plugin use `InputInbox::connect(face.raw_input, &s.native_tasks())`
-and handle the result. Replace `InputQueue::give` with `drain_offer` and
-return `Err(event)` to retain a refused input at the front.
+and handle the result.
+
+`InputQueue::push` now returns a boolean. For example, replace a callback
+returning `()` like `|event| queue.push(event)` with
+`|event| { if !queue.push(event) { report_refusal(); } }`, using your
+application's refusal handler. Replace `InputQueue::give` with
+`drain_offer` and return `Err(event)` to retain a refused input at the front.
 
 Match `MycenaWindowEvent` with a fallback arm. Update both ends to
 `mycena/InputEvent@2` and handle `InputEventKind::PasteKey`, which carries
