@@ -30,6 +30,7 @@ jobs:
       - run: checks/layers.sh
       - run: checks/shared-state.sh --self-test
       - run: python3 -B checks/test_retry_nightly.py
+      - run: python3 -B checks/test_release.py -b
       - name: Shared state and discarded sends
         run: checks/shared-state.sh
       - run: node crates/funga-mycena/browser/verify-browsers.mjs --unit
@@ -54,6 +55,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji
       - run: checks/${{ matrix.check }}.sh
+        env:
+          CHECK_CONSUMER: ${{ matrix.check == 'package' && '1' || '0' }}
       - if: matrix.check == 'modules'
         run: checks/sweeps.sh
       - name: Keep the packages, to compare a release with
