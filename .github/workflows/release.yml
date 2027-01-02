@@ -1,34 +1,123 @@
 name: Release
 
-# A tag v<version> on a commit of main publishes the crates under that version, from here and without a stored key:
-# crates.io trusts this workflow, in this environment.
 on:
   push:
     tags: ["v[0-9]*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
-  publish:
+  prepare:
+    if: github.repository == 'intendednull/funga' && (github.event_name == 'push' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
-    environment: release
     timeout-minutes: 40
     permissions:
       contents: read
-      id-token: write
+      actions: read
+    outputs:
+      manifest: ${{ steps.compare.outputs.manifest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
-      - name: The tag is the version, and the commit is on main
+      - name: Require the exact main revision, full Nightly and CI packages
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "funga-stroma").version')"
-          test "$GITHUB_REF_NAME" = "v$version"
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          args=(--sha "$GITHUB_SHA")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          checks/release-check.sh prepare "$RUNNER_TEMP/release" "${args[@]}"
       - run: checks/advisories.sh
       - run: checks/package.sh
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-        id: auth
-      - run: checks/publish.sh
+      - id: compare
+        run: checks/release-check.sh compare "$RUNNER_TEMP/release" --output "$GITHUB_OUTPUT"
+      - name: Rehearse without publishing access
+        run: checks/publish.sh "$RUNNER_TEMP/release" plan
+
+  publish:
+    needs: prepare
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      actions: read
+    steps:
+      # Fresh runner. No actions, cache, Cargo or build scripts in this job.
+      - name: Retrieve the selected CI archives and the uploader at the checked commit
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.prepare.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --depth=1 --no-tags "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(jq -er .sha <<<"$MANIFEST")" = "$GITHUB_SHA"
+          test "v$(jq -er .version <<<"$MANIFEST")" = "$GITHUB_REF_NAME"
+          mkdir "$RUNNER_TEMP/release"
+          printf '%s\n' "$MANIFEST" > "$RUNNER_TEMP/release/manifest.json"
+          gh run download "$(jq -er .run <<<"$MANIFEST")" -R "$GITHUB_REPOSITORY" \
+            --name packages --dir "$RUNNER_TEMP/release/packages"
+      - name: Upload verified bytes in dependency order
+        env:
+          PUBLISH_KEY: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/registry-key"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "${PUBLISH_KEY:?missing release environment secret}" > "$key"
+          unset PUBLISH_KEY
+          checks/publish.sh "$RUNNER_TEMP/release" publish "$key"
+
+  verify:
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Check the registry index and downloads against CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.prepare.outputs.manifest }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          printf '%s\n' "$MANIFEST" > "$RUNNER_TEMP/release/manifest.json"
+          gh run download "$(jq -er .run <<<"$MANIFEST")" -R "$GITHUB_REPOSITORY" \
+            --name packages --dir "$RUNNER_TEMP/release/packages"
+          checks/publish.sh "$RUNNER_TEMP/release" verify
+      - name: Build an independent consumer from crates.io
+        env:
+          VERSION: ${{ fromJSON(needs.prepare.outputs.manifest).version }}
+        run: checks/tryout.sh "$VERSION"
+
+  release-page:
+    needs: [prepare, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Publish or verify the release page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: checks/release-check.sh page "$RUNNER_TEMP/release" --sha "$GITHUB_SHA" --tag "$GITHUB_REF_NAME"
